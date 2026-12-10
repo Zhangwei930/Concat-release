@@ -42,6 +42,7 @@ mod grading;
 mod host;
 mod i18n;
 mod keymap;
+mod live;
 mod meters;
 mod motion_tiles;
 mod platform;
@@ -3282,6 +3283,9 @@ fn stop_exports() {
     let mut held = None;
     Shell::with(|shell, _| {
         let mut studio = shell.studio.borrow_mut();
+        // Before the server stops, so a request of its waiting on this
+        // thread lets go rather than holding the stop up.
+        live::shut(&studio.host.live_door);
         held = Some((studio.host.exporter.clone(), studio.host.server.take()));
     });
     let Some((exporter, server)) = held else {

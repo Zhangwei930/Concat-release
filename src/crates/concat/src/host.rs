@@ -56,13 +56,18 @@ pub struct Host {
     pub enhancers: Arc<concat_host::Enhancers>,
     pub reversers: Arc<concat_host::Reversers>,
     /// The Concat API on a socket, while the Automation page has it on. Its
-    /// own sessions, apart from the window's: a caller edits projects of
-    /// its own, never the one on screen, which `open_projects` keeps it
-    /// from opening; the export slot is shared, so one export at a time
-    /// holds across the two.
+    /// own sessions, apart from the window's, which `open_projects` keeps
+    /// it from opening; a request for the project on screen is handed to
+    /// the window instead and run on the window's session ("live mode",
+    /// see `crate::live`). The export slot is shared, so one export at a
+    /// time holds across the two.
     pub server: Option<concat_server::Server>,
     /// Which project folders are open, here or over the socket.
     pub open_projects: concat_api::OpenProjects,
+    /// Whether the running server's requests for the project on screen are
+    /// still taken: shut before the server stops, so a request waiting on
+    /// the window lets go at once instead of holding the stop up.
+    pub live_door: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Host {
@@ -93,6 +98,7 @@ impl Host {
             speech: Arc::new(Speech::new()),
             server: None,
             open_projects: concat_api::OpenProjects::default(),
+            live_door: Arc::default(),
         };
         // Every effect's pipeline, compiled while the window opens rather
         // than at the first frame each effect draws.

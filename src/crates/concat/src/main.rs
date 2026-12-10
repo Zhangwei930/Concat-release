@@ -17,19 +17,28 @@ fn main() -> Result<(), slint::PlatformError> {
     // but an exit code (#326). It writes to standard error until the log
     // opens, and to both after.
     concat_host::crash::catch();
-    let launch = launch::parse(std::env::args_os().skip(1));
+    // Argument errors belong to the caller's terminal. A script must be
+    // able to recover without waiting for someone to dismiss an alert.
+    let launch = match launch::parse(std::env::args_os().skip(1)) {
+        Ok(launch) => launch,
+        Err(error) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{error}");
+            std::process::exit(2);
+        }
+    };
     // Before the log, the GPU and the window: all this proves is that the
     // executable and the libraries it links were loaded, and it should
     // prove nothing else. A write that fails - a closed pipe, a GUI build
     // with no standard output - is not a reason to panic.
-    if launch == Ok(Launch::Version) {
+    if launch == Launch::Version {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "concat {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     // The API's contract, for a client generator or the docs: no log, no
     // GPU, nothing on standard output but the document.
-    if launch == Ok(Launch::Schema) {
+    if launch == Launch::Schema {
         use std::io::Write;
         let text = serde_json::to_string_pretty(&concat_api::contract_schema())
             .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
@@ -43,7 +52,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // but its answers.
     // Risky work in a process of its own: its log to standard error, which
     // the window copies into its own, and its answers on standard output.
-    if let Ok(Launch::Worker(job)) = &launch {
+    if let Launch::Worker(job) = &launch {
         let _ = concat_host::logs::open_console(None);
         let table = [
             concat_worker::entry::<concat_host::export_apart::Export>(),
@@ -62,13 +71,13 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(program) = std::env::current_exe() {
         concat_host::export_apart::serve_from(program);
     }
-    if launch == Ok(Launch::ProbeEncoders) {
+    if launch == Launch::ProbeEncoders {
         concat_media::encode::apart::answer();
         return Ok(());
     }
     // Before the log and the window too: what this proves is that whisper's
     // CPU kernels load on this CPU, and nothing else should be in the way.
-    if launch == Ok(Launch::WhisperCpu) {
+    if launch == Launch::WhisperCpu {
         use std::io::Write;
         let cpu = concat_speech::transcribe::cpu_backend().map_err(slint::PlatformError::Other)?;
         let _ = writeln!(std::io::stdout(), "whisper runs on {cpu}");
@@ -78,7 +87,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // for the protocol alone. The engine's log goes to standard error,
     // which the agent's client shows; not to a file, where every agent
     // session would push one of the window's own logs out of the folder.
-    if let Ok(Launch::Mcp(mode)) = launch {
+    if let Launch::Mcp(mode) = launch {
         let mode = mode
             .or_else(|| {
                 std::env::var("CONCAT_MCP_MODE")
@@ -106,12 +115,6 @@ fn main() -> Result<(), slint::PlatformError> {
     // A desktop's console is its standard error, which a packaged build
     // has wired to nowhere; hence the file underneath it.
     concat::open_logging(None);
-    // A failure here is the one this binary would otherwise swallow: with
-    // no console, the runtime's "Error: ..." on standard error is lost.
-    // https://github.com/jub0t/Concat/issues/135
-    let launch = launch
-        .map_err(slint::PlatformError::Other)
-        .inspect_err(concat::report_startup_failure)?;
     match launch {
         Launch::Normal(project) => {
             concat::run_with_project(project).inspect_err(concat::report_startup_failure)

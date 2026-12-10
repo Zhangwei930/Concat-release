@@ -976,10 +976,15 @@ impl SettingsPane {
         // Detached: the address is free again when this returns, and a
         // call or an export the old server was in the middle of is
         // cancelled and finished off the event loop, not waited for on it.
+        // The door for the project on screen shuts first, so a request the
+        // old server has waiting on this thread lets go.
+        crate::live::shut(&studio.host.live_door);
         if let Some(server) = studio.host.server.take() {
             server.stop_detached();
         }
         self.server_error.clear();
+        let door = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        studio.host.live_door = Arc::clone(&door);
         let exporter = studio.host.exporter.clone();
         let open_projects = studio.host.open_projects.clone();
         let dirs = studio.host.dirs.clone();
@@ -1010,11 +1015,19 @@ impl SettingsPane {
                 };
                 // The window's export slot and its register of open
                 // projects, so one export at a time holds across the two
-                // and a caller never edits the project on screen.
+                // and a caller never opens the project on screen behind
+                // the window's back; a request for that project goes to
+                // the window instead, which runs it on its own session.
                 concat_server::Server::start(config, move |events| {
-                    let mut api = concat_api::Api::new(events)?;
-                    api.share_exporter(exporter);
-                    api.share_open_projects(open_projects);
+                    let mut api = concat_api::Api::new(Arc::clone(&events))?;
+                    api.share_exporter(exporter.clone());
+                    api.share_open_projects(open_projects.clone());
+                    api.reach_window_through(crate::live::desk(
+                        events,
+                        exporter,
+                        open_projects,
+                        door,
+                    ));
                     Ok(api)
                 })
             });

@@ -532,6 +532,73 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// The project folder this request reads, edits, saves or renders, if
+    /// it is about one. `None` for a request about no project, about a new
+    /// one it makes (`location`), or about a media file alone. Every
+    /// variant is named, so a method added later says which it is.
+    pub fn project(&self) -> Option<&str> {
+        match self {
+            Request::ProjectOpen { path, .. }
+            | Request::ProjectClose { path, .. }
+            | Request::ProjectGet { path, .. }
+            | Request::ProjectDocument { path, .. }
+            | Request::ProjectSave { path, .. }
+            | Request::ProjectSetVideo { path, .. }
+            | Request::EditApply { path, .. }
+            | Request::EditUndo { path, .. }
+            | Request::EditRedo { path, .. }
+            | Request::MediaImport { path, .. }
+            | Request::TemplateSave { path, .. }
+            | Request::ExportRun { path, .. }
+            | Request::CaptionsTranscribe { path, .. }
+            | Request::CaptionsPlace { path, .. }
+            | Request::CaptionsImport { path, .. }
+            | Request::CaptionsList { path, .. }
+            | Request::CaptionsEdit { path, .. }
+            | Request::ProjectCover { path, .. }
+            | Request::ClipsBounds { path, .. }
+            | Request::SpeechSpeak { path, .. }
+            | Request::ClipsFreeze { path, .. }
+            | Request::ClipsReplace { path, .. }
+            | Request::ClipsReverse { path, .. }
+            | Request::ClipsUseReversed { path, .. }
+            | Request::PreviewFrame { path, .. } => Some(path.as_str()),
+            Request::MediaPeaks { path, .. } => path.as_deref(),
+            Request::Version
+            | Request::ProjectCreate { .. }
+            | Request::ProjectList
+            | Request::MediaProbe { .. }
+            | Request::CatalogueList { .. }
+            | Request::TemplateList
+            | Request::TemplateInstantiate { .. }
+            | Request::ExportCancel { .. }
+            | Request::ExportStatus { .. }
+            | Request::CaptionsStyles { .. }
+            | Request::CaptionsCancel { .. }
+            | Request::MediaFilmstrip { .. }
+            | Request::ShapesList
+            | Request::ModelsList
+            | Request::ModelsDownload { .. }
+            | Request::ModelsDelete { .. }
+            | Request::SpeechCancel { .. }
+            | Request::ReverseCancel { .. } => None,
+        }
+    }
+
+    /// The job this request asks after or stops, if it names one.
+    pub fn job(&self) -> Option<&str> {
+        match self {
+            Request::ExportCancel { job, .. }
+            | Request::ExportStatus { job, .. }
+            | Request::CaptionsCancel { job, .. }
+            | Request::SpeechCancel { job, .. }
+            | Request::ReverseCancel { job, .. } => Some(job.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// One template slot and the file that takes it.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -917,6 +984,14 @@ pub struct VersionInfo {
     /// the list is not served, whatever the build; a name added later is
     /// not a version bump, so a caller ignores names it does not know.
     pub capabilities: Vec<String>,
+    /// The project folders open in the window this API serves, which a
+    /// caller edits in place, on screen ("live mode", #337): a request
+    /// naming one is run by the window on its own session, every edit a
+    /// step of the window's undo, and saving or closing it stays the
+    /// window's. Empty without a window, or with nothing open in it; the
+    /// `live` capability says this API can reach a window at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<String>,
 }
 
 /// The app's directories, as paths.
@@ -1138,6 +1213,12 @@ pub struct JobStatus {
     /// Why it failed, or that it was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
+    /// What a finished transcription heard, as [`Event::CaptionsDone`]
+    /// carried it: for a caller that asks after its jobs in turns rather
+    /// than holding the event stream open, so the words and their times
+    /// are not lost to it. Absent for every other job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<CaptionSegment>>,
 }
 
 impl JobStatus {
@@ -1155,6 +1236,7 @@ impl JobStatus {
             width: None,
             height: None,
             error: None,
+            segments: None,
         }
     }
 }

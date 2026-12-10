@@ -564,6 +564,38 @@ impl Studio {
         self.after_change();
     }
 
+    /// Live mode (#337): lends the session to `run` - an agent's request,
+    /// run on it by the API on the window's side - and takes what comes
+    /// back the way an undo is taken: the document read again, and every
+    /// cache that follows it brought up to date. A gesture half made and
+    /// the words being typed into a title end first, as before any edit;
+    /// a request that changed nothing (a read, a frame) touches nothing.
+    /// `None` with no project open.
+    pub(crate) fn lend_session<R>(
+        &mut self,
+        prepare_edit: bool,
+        run: impl FnOnce(Session) -> (Session, R),
+    ) -> Option<R> {
+        self.session.as_ref()?;
+        if prepare_edit {
+            self.flush_commit();
+            self.echo = None;
+        }
+        let selection = self.selected_ids();
+        let mut session = self.session.take()?;
+        session.set_selection(selection);
+        let before = session.document();
+        let (session, outcome) = run(session);
+        let changed = !Document::ptr_eq(&before, &session.document());
+        self.session = Some(session);
+        if changed {
+            self.words = None;
+            self.refresh_document();
+            self.after_change();
+        }
+        Some(outcome)
+    }
+
     /// Starts a gesture's preview: the echo is a copy of the document the
     /// pointer will change, a pointer per table to make.
     pub fn begin_echo(&mut self) {
@@ -594,6 +626,21 @@ impl Studio {
                 });
             },
         );
+    }
+
+    /// Saves the live session before acknowledging an Automation request.
+    pub(crate) fn save_live(&mut self) -> Result<(), String> {
+        self.flush_commit();
+        let session = self.session.as_mut().ok_or("No project is open")?;
+        if let Err(error) = session.save(None) {
+            self.dirty = true;
+            self.notify(&tf("studio.couldNotSave", &[&error]), true);
+            return Err(error);
+        }
+        self.autosave.stop();
+        self.dirty = false;
+        self.notify(&t("studio.projectSaved"), false);
+        Ok(())
     }
 
     /// Writes the document, on the save lane. `announce` says so on

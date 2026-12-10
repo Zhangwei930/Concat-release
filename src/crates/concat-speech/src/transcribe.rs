@@ -1395,8 +1395,12 @@ impl Transcriber {
         } else {
             lines
         };
-        // Laid out as every recogniser's words are.
-        let words: Vec<Word> = lines.into_iter().flat_map(|line| line.words).collect();
+        // Moved on to where the voice begins and laid out, as every
+        // recogniser's words are: whisper too marks a word after a pause
+        // before it is said, and a caption that lights before the mouth
+        // moves is the one thing a viewer notices first.
+        let mut words: Vec<Word> = lines.into_iter().flat_map(|line| line.words).collect();
+        crate::words::settle(&mut words, &speech);
         Ok(captions(&words, Layout::default()))
     }
 
@@ -1632,20 +1636,34 @@ struct HeardToken {
 
 /// Whisper's tokens as words: a token that starts with a space starts a
 /// word, and one that does not goes on with the word before - the pieces
-/// of a long word, and the punctuation after one. A word runs from its
+/// of a long word, and the punctuation after one. Chinese and Japanese
+/// have no spaces to start a word with, so there a token that begins a
+/// character of theirs starts a word of its own, and so does a letter or
+/// digit straight after one ("做smart"): each keeps its own time, which is
+/// what lets a caption of theirs meet the mouth. A word runs from its
 /// first token's start to its last's end, in seconds of what whisper
 /// heard, as sure as its tokens were on average; its bytes are read as
 /// text once whole, so a character split over two tokens is one again. A
-/// word with no letter or digit in it ("-", "...") goes with the word
-/// before it.
+/// word with no letter or digit in it ("-", "...", "，") goes with the
+/// word before it.
 fn token_words(tokens: &[HeardToken]) -> Vec<Word> {
     // (bytes, start, end, sum of p, tokens)
     let mut pieces: Vec<(Vec<u8>, i64, i64, f32, u32)> = Vec::new();
     for token in tokens {
-        let starts = token
+        let spaced = token
             .bytes
             .first()
             .is_some_and(|byte| byte.is_ascii_whitespace());
+        // A token that begins in the middle of a character goes on with it.
+        let whole = token.bytes.first().is_some_and(|byte| byte & 0xC0 != 0x80);
+        let after_tight = pieces
+            .last()
+            .is_some_and(|piece| ends_tight_letter(&piece.0));
+        let first = String::from_utf8_lossy(&token.bytes).chars().next();
+        let starts = spaced
+            || (whole
+                && (begins_tight_letter(&token.bytes)
+                    || (after_tight && first.is_some_and(char::is_alphanumeric))));
         match pieces.last_mut() {
             Some(piece) if !starts => {
                 piece.0.extend_from_slice(&token.bytes);
@@ -1677,7 +1695,8 @@ fn token_words(tokens: &[HeardToken]) -> Vec<Word> {
         };
         match words.last_mut() {
             Some(last) if !word.text.chars().any(char::is_alphanumeric) => {
-                last.text.push(' ');
+                let between = crate::words::gap(&last.text, &word.text);
+                last.text.push_str(between);
                 last.text.push_str(&word.text);
                 last.end = last.end.max(word.end);
             }
@@ -1687,14 +1706,71 @@ fn token_words(tokens: &[HeardToken]) -> Vec<Word> {
     words
 }
 
+/// Whether a token's bytes begin a letter of a script written without
+/// spaces ([`crate::words::tight`]), punctuation not counted: read from
+/// the character where the token holds all of it, and from its first byte
+/// where whisper split it over tokens - an ideograph's three bytes lead
+/// with 0xE4 to 0xE9, kana's and extension A's with 0xE3 and more, the
+/// supplementary planes' with 0xF0.
+fn begins_tight_letter(bytes: &[u8]) -> bool {
+    match String::from_utf8_lossy(bytes).chars().next() {
+        Some(c) if c != char::REPLACEMENT_CHARACTER => {
+            crate::words::tight(c) && c.is_alphanumeric()
+        }
+        _ => match bytes {
+            [0xE4..=0xE9, ..] | [0xF0, ..] => true,
+            [0xE3, second, ..] => *second >= 0x81,
+            _ => false,
+        },
+    }
+}
+
+/// Whether the bytes so far end in a whole letter of a script written
+/// without spaces: what a letter or digit after them starts a word from.
+fn ends_tight_letter(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).ok().is_some_and(|text| {
+        text.chars()
+            .next_back()
+            .is_some_and(|c| crate::words::tight(c) && c.is_alphanumeric())
+    })
+}
+
+/// A line's words, as a reader would split them: at spaces, and in
+/// Chinese and Japanese, which have none, at every character, the
+/// punctuation after one kept with it and a run of letters or digits
+/// among them ("smart", "2027") kept whole.
+fn split_words(line: &str) -> Vec<String> {
+    let tight_letter = |c: char| crate::words::tight(c) && c.is_alphanumeric();
+    let mut out = Vec::new();
+    for piece in line.split_whitespace() {
+        let mut word = String::new();
+        for c in piece.chars() {
+            let after_tight = word.chars().next_back().is_some_and(tight_letter);
+            let starts =
+                !word.is_empty() && (tight_letter(c) || (after_tight && c.is_alphanumeric()));
+            if starts {
+                out.push(std::mem::take(&mut word));
+            }
+            word.push(c);
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+    }
+    out
+}
+
 /// Whether `words` are the line's words, timed in order: each starting no
-/// earlier than the one before, and not all at one moment.
+/// earlier than the one before, and not all at one moment. The words are
+/// compared without their spacing, which Chinese and Japanese do not have.
 fn timed_well(words: &[Word], line: &str) -> bool {
-    let joined: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
-    let same = joined
-        .join(" ")
-        .split_whitespace()
-        .eq(line.split_whitespace());
+    let squeezed = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let joined: String = words.iter().map(|word| word.text.as_str()).collect();
+    let same = squeezed(&joined) == squeezed(line);
     let ordered = words.windows(2).all(|pair| pair[1].start >= pair[0].start);
     let spread = match (words.first(), words.last()) {
         (Some(first), Some(last)) => last.end > first.start,
@@ -1707,7 +1783,7 @@ fn timed_well(words: &[Word], line: &str) -> bool {
 /// by their length, one after the other. For a line whose words whisper
 /// did not time.
 fn spread(start: f64, end: f64, line: &str) -> Vec<Word> {
-    let words: Vec<&str> = line.split_whitespace().collect();
+    let words = split_words(line);
     let total: usize = words.iter().map(|word| word.chars().count()).sum();
     let span = (end - start).max(0.0);
     let mut at = start;
@@ -1718,7 +1794,7 @@ fn spread(start: f64, end: f64, line: &str) -> Vec<Word> {
             let timed = Word {
                 start: at,
                 end: at + share,
-                text: (*word).to_owned(),
+                text: word.clone(),
                 confidence: 0.5,
                 keyword: false,
             };
@@ -1958,6 +2034,46 @@ mod tests {
             t1,
             p: 0.5,
         }
+    }
+
+    /// Chinese has no spaces for a token to start a word with: each of its
+    /// characters is a word of its own, timed by its own token - what lets
+    /// its captions meet the mouth - the punctuation after one kept with it,
+    /// a character whisper split over two tokens one again, and a run of
+    /// letters straight after one a word too.
+    #[test]
+    fn chinese_tokens_are_timed_words_of_their_own() {
+        let zhen = "真".as_bytes();
+        let words = token_words(&[
+            token(" 大家".as_bytes(), 0, 30),
+            token("好".as_bytes(), 30, 50),
+            token("，".as_bytes(), 50, 52),
+            token("我".as_bytes(), 60, 70),
+            token(&zhen[..2], 80, 85),
+            token(&zhen[2..], 85, 90),
+            token("做".as_bytes(), 100, 110),
+            token(b"smart", 110, 130),
+            token(b" housing", 130, 150),
+        ]);
+        let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["大家", "好，", "我", "真", "做", "smart", "housing"]
+        );
+        let zhen = &words[3];
+        assert!((zhen.start - 0.80).abs() < 1e-9, "{zhen:?}");
+        assert!((zhen.end - 0.90).abs() < 1e-9, "{zhen:?}");
+        assert!(timed_well(&words, "大家好，我真做smart housing"));
+        assert!(
+            !timed_well(&words, "大家好，我是做smart housing"),
+            "other words"
+        );
+        assert_eq!(
+            split_words("同时，我们做smart housing 2027年"),
+            [
+                "同", "时，", "我", "们", "做", "smart", "housing", "2027", "年"
+            ]
+        );
     }
 
     /// A word is its tokens, from the first's start to the last's end: the
