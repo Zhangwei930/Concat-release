@@ -39,14 +39,23 @@ On Windows, write the path with doubled backslashes in JSON: `"C:\\Program Files
 
 `concat --mcp` works one of two ways, and the `concat_version` tool says which (`mcp.mode`):
 
-- **Through the window** (`window`). When Concat is open with **Settings > Automation > Scripts and apps** on, the window writes where its server is, and its token, to `automation.json` in Concat's config folder (readable only by you). The MCP server finds it and goes through the window's server. This is the safer way while you are editing: the agent cannot open the project you have on screen and save over it, and exports take turns with yours.
+- **Through the window** (`window`). When Concat is open with **Settings > Automation > Scripts and apps** on, the window writes where its server is, and its token, to `automation.json` in Concat's config folder (readable only by you). The MCP server finds it and goes through the window's server. This is the safer way while you are editing: the project you have on screen is edited by the window itself, never opened behind its back and saved over, and exports take turns with yours.
 - **On its own** (`headless`). Otherwise the MCP server runs Concat's engine itself, with no window. Nothing has to be open. Every Concat process locks the project folders it has open (`concat.lock`, let go on close or when the process dies), so a project open in the window is refused here with a note to turn on Automation and use `--mcp window`, and the window refuses a project an agent has open.
 
 Choose explicitly with `--mcp window` (fail rather than run on its own) or `--mcp headless`; the default is `--mcp auto`. To reach a server elsewhere, set `CONCAT_API_ADDRESS` (e.g. `127.0.0.1:7420`) and `CONCAT_API_TOKEN` in the client's `env` for the server.
 
 Either way the agent writes files - projects, exports, frames - only under your home folder. Set `CONCAT_MCP_ROOTS` (a path list, `:`-separated, `;` on Windows) to allow other folders in headless mode.
 
-The agent edits projects of its own; it does not edit the project open in the window while you watch. That ("live mode") is planned in [#337](https://github.com/jub0t/Concat/issues/337).
+### Live mode: the project on screen
+
+Through the window, the agent can also edit the project you have open, while you watch ([#337](https://github.com/jub0t/Concat/issues/337)). `concat_version` lists it under `live`; the agent opens it with `project_open` like any other. Each of its requests is then handed to the window and run on the window's own copy of the project, so:
+
+- every edit shows on the timeline and in the monitor as it is made;
+- every edit is a step of the window's undo: ⌘Z / Ctrl+Z takes back what the agent did;
+- it is autosaved like your own edits, and `project_save` is the window's save. Renaming happens in the window;
+- `project_close` only lets go: the project stays open on your screen.
+
+The agent's other projects are still its own, apart from the window, as before.
 
 ## What the agent can do
 

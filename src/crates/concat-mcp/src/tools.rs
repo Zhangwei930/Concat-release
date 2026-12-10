@@ -32,6 +32,9 @@ const POLL: Duration = Duration::from_millis(250);
 /// How long `export_wait` waits when told nothing, and at most.
 const WAIT_DEFAULT: f64 = 60.0;
 const WAIT_LONGEST: f64 = 600.0;
+/// How long `captions_transcribe` waits when told nothing: a few minutes
+/// of speech is heard in well under this on any machine Concat runs on.
+const TRANSCRIBE_DEFAULT: f64 = 300.0;
 /// How many stages an export has, for one progress figure across them.
 const STAGES: usize = 5;
 
@@ -75,6 +78,8 @@ pub enum Action {
     Captions,
     /// `export.status` until the job ends or the time is up.
     ExportWait,
+    /// `captions.transcribe`, then its job waited for, and what was heard.
+    Transcribe,
     /// `updateClip` with only a mask.
     Mask,
     /// `preview.frame`, as an image.
@@ -169,7 +174,7 @@ pub fn catalogue() -> Vec<Tool> {
         Tool {
             name: "concat_version",
             title: "Concat version",
-            description: "What this Concat speaks: the API version, the build, its capabilities, and how this MCP server reaches it (`mcp.mode`: \"window\" when it goes through the open Concat window's server, \"headless\" when it runs the editor engine itself). Call it first if unsure what is available.",
+            description: "What this Concat speaks: the API version, the build, its capabilities, and how this MCP server reaches it (`mcp.mode`: \"window\" when it goes through the open Concat window's server, \"headless\" when it runs the editor engine itself). Through the window, `live` lists the projects open on its screen: those are edited in place, with the person watching. Call it first if unsure what is available.",
             read_only: true,
             destructive: false,
             idempotent: true,
@@ -193,7 +198,7 @@ pub fn catalogue() -> Vec<Tool> {
         method(
             "project_open",
             "Open a project",
-            "Opens a project folder so it can be read and edited. Opening one already open returns it as it stands, unsaved edits included. Refused when the Concat window has that project open. Returns the project summary.",
+            "Opens a project folder so it can be read and edited. Opening one already open returns it as it stands, unsaved edits included. A project open in the Concat window (`live` in concat_version) is opened in place when this server goes through that window: every edit then shows on screen at once and is a step of the window's own undo. Without the window's server it is refused. Returns the project summary.",
             "project.open",
             Summary,
         )
@@ -201,7 +206,7 @@ pub fn catalogue() -> Vec<Tool> {
         method(
             "project_save",
             "Save a project",
-            "Writes an open project's document to its folder; edits are only in memory until this is called. `name` renames the project as it saves.",
+            "Writes an open project's document to its folder; edits are only in memory until this is called. `name` renames the project as it saves. A project on the window's screen is saved as the window saves it (it also autosaves), and is renamed only in the window.",
             "project.save",
             Raw,
         )
@@ -209,7 +214,7 @@ pub fn catalogue() -> Vec<Tool> {
         method(
             "project_close",
             "Close a project",
-            "Closes an open project. With `save: true` it is saved first; otherwise unsaved edits are dropped.",
+            "Closes an open project. With `save: true` it is saved first; otherwise unsaved edits are dropped. A project on the window's screen stays open there: closing it only lets go, and drops nothing.",
             "project.close",
             Raw,
         )
@@ -396,12 +401,43 @@ pub fn catalogue() -> Vec<Tool> {
         Tool {
             name: "captions_add",
             title: "Add captions",
-            description: "Places a run of captions in one undoable step: one title per entry, from `start` to `end` seconds, on a caption lane of their own above the picture (its id is `createdId`; restyle them all at once with `edit_apply` and a `setCaptionLook` command). `style` applies to all of them (its `content` is ignored); without one they look like the window's captions - Hanken Grotesk, weight 600, 0.04 of the frame high. `offsetY` is where they sit, as a fraction of frame height from the centre: 0.35 (the default) is near the bottom, 0 the middle, -0.35 the top.",
+            description: "Places a run of captions in one undoable step: one title per entry, from `start` to `end` seconds, on a caption lane of their own above the picture (its id is `createdId`; restyle them all at once with `edit_apply` and a `setCaptionLook` command). `style` applies to all of them (its `content` is ignored); without one they look like the window's captions - Hanken Grotesk, weight 600, 0.04 of the frame high. `offsetY` is where they sit, as a fraction of frame height from the centre: 0.35 (the default) is near the bottom, 0 the middle, -0.35 the top. For the words someone says, do not guess the times: hear them with `captions_transcribe` and lay them with `captions_place`, so each caption meets the mouth.",
             read_only: false,
             destructive: false,
             idempotent: false,
             action: Action::Captions,
         },
+        Tool {
+            name: "captions_transcribe",
+            title: "Hear what is said",
+            description: "Hears the speech in one clip (`clipId`: a video or sound clip) with a downloaded speech model (`model`: a transcriber id from `models_list`; `language` such as \"zh\" or \"en\", found by ear when absent), waits for it - up to `timeoutSeconds` (300 by default, 600 at most) - and returns what was said as `segments`: each with `start` and `end` in seconds of the clip's own sound, its `text`, and its `words`, each timed. The times are the speech's own, so captions laid from them meet the mouth in any video. Nothing is placed: read the words, correct any a segment got wrong (its `text` and its `words` together), then lay them with `captions_place`. If it is still running when the time is up, follow its `job` with `export_wait`.",
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            action: Action::Transcribe,
+        },
+        method(
+            "captions_place",
+            "Place heard captions",
+            "Lays what `captions_transcribe` heard - or a corrected copy of its `segments` - on the timeline as captions over `clipId`, each line where it was said and each word timed, in one undo step. This is how spoken words become captions: their times come from the sound, not from a guess. `placement` \"top\", \"middle\" or \"bottom\" (bottom when absent), `size` \"small\", \"medium\" or \"large\", `style` a caption style id (\"concat.classic\" when absent).",
+            "captions.place",
+            Summary,
+        ),
+        method(
+            "models_list",
+            "List speech models",
+            "Every speech model on offer - for hearing (`transcriber`: what `captions_transcribe` takes as `model`) and for reading aloud (`speech`) - with the languages each knows, its size and whether it is downloaded.",
+            "models.list",
+            Raw,
+        )
+        .reading(),
+        method(
+            "models_download",
+            "Download a speech model",
+            "Downloads one model (`kind` \"transcriber\" or \"speech\", `id` from `models_list`) as a job; follow it with `export_wait`. Downloaded once, it works offline from then on.",
+            "models.download",
+            Raw,
+        ),
         command(
             "keyframe_set",
             "Set a keyframe",
@@ -496,8 +532,8 @@ pub fn catalogue() -> Vec<Tool> {
         .reading(),
         Tool {
             name: "export_wait",
-            title: "Wait for an export",
-            description: "Waits for an export job to end, up to `timeoutSeconds` (60 by default, 600 at most), reporting progress as it goes, and returns its status as `export_status` does. If it is still running when the time is up, call it again.",
+            title: "Wait for a job",
+            description: "Waits for a job - an export, a transcription, a model download - to end, up to `timeoutSeconds` (60 by default, 600 at most), reporting progress as it goes, and returns its status as `export_status` does; a finished transcription's status carries its `segments`. If it is still running when the time is up, call it again.",
             read_only: true,
             destructive: false,
             idempotent: true,
@@ -666,6 +702,17 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
             });
             Some(schema)
         }
+        Action::Transcribe => {
+            let mut schema = schemas.method("captions.transcribe")?;
+            schema["properties"]["timeoutSeconds"] = json!({
+                "type": "number",
+                "minimum": 0,
+                "maximum": WAIT_LONGEST,
+                "default": TRANSCRIBE_DEFAULT,
+                "description": "How long to wait for the hearing, in seconds.",
+            });
+            Some(schema)
+        }
         Action::PreviewFrame => schemas.method("preview.frame"),
         Action::Mask => {
             let update = schemas.command("updateClip")?;
@@ -776,6 +823,7 @@ fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, A
             Ok(Outcome::json(summary::view(&result)))
         }
         Action::ExportWait => export_wait(arguments, backend, context.cancelled, context.progress),
+        Action::Transcribe => transcribe(arguments, backend, context.cancelled, context.progress),
         Action::PreviewFrame => preview(arguments, backend),
         Action::Mask => {
             let result = backend.call(mask(arguments)?)?;
@@ -879,6 +927,24 @@ fn captions(mut arguments: Value) -> Result<Request, ApiError> {
     )
 }
 
+/// The `timeoutSeconds` taken out of `arguments`: `default` when absent,
+/// [`WAIT_LONGEST`] at most.
+fn take_timeout(arguments: &mut Value, default: f64) -> Result<f64, ApiError> {
+    match arguments
+        .as_object_mut()
+        .and_then(|fields| fields.remove("timeoutSeconds"))
+    {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => Ok(value
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .ok_or_else(|| {
+                ApiError::invalid("invalid arguments: `timeoutSeconds` is a number of seconds")
+            })?
+            .min(WAIT_LONGEST)),
+    }
+}
+
 /// `export_wait`: the job's status once it has ended, or when the time is
 /// up, with progress reported on the way.
 fn export_wait(
@@ -887,19 +953,59 @@ fn export_wait(
     cancelled: &AtomicBool,
     progress: Option<&dyn Fn(f64, f64, String)>,
 ) -> Result<Outcome, ApiError> {
-    let timeout = match arguments
-        .as_object_mut()
-        .and_then(|fields| fields.remove("timeoutSeconds"))
-    {
-        None | Some(Value::Null) => WAIT_DEFAULT,
-        Some(value) => value
-            .as_f64()
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-            .ok_or_else(|| {
-                ApiError::invalid("invalid arguments: `timeoutSeconds` is a number of seconds")
-            })?
-            .min(WAIT_LONGEST),
-    };
+    let timeout = take_timeout(&mut arguments, WAIT_DEFAULT)?;
+    wait_job(arguments, timeout, backend, cancelled, progress).map(Outcome::json)
+}
+
+/// `captions_transcribe`: the hearing begun, its job waited for, and what
+/// was heard handed back - the segments with their own times, which is
+/// what makes captions meet the mouth.
+fn transcribe(
+    mut arguments: Value,
+    backend: &mut dyn Backend,
+    cancelled: &AtomicBool,
+    progress: Option<&dyn Fn(f64, f64, String)>,
+) -> Result<Outcome, ApiError> {
+    let timeout = take_timeout(&mut arguments, TRANSCRIBE_DEFAULT)?;
+    let clip = arguments.get("clipId").cloned().unwrap_or(Value::Null);
+    let started = backend.call(request("captions.transcribe", arguments)?)?;
+    let job = started
+        .get("job")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::failed("the transcription began without naming its job"))?
+        .to_owned();
+    let status = wait_job(json!({ "job": job }), timeout, backend, cancelled, progress)?;
+    match status["state"].as_str().unwrap_or_default() {
+        "done" => Ok(Outcome::json(json!({
+            "job": job,
+            "clipId": clip,
+            "state": "done",
+            "segments": status.get("segments").cloned().unwrap_or_else(|| json!([])),
+        }))),
+        "running" => Ok(Outcome::json(json!({
+            "job": job,
+            "clipId": clip,
+            "state": "running",
+            "note": "still hearing: follow `job` with export_wait; its status carries the segments once done",
+        }))),
+        _ => Err(status
+            .get("error")
+            .cloned()
+            .and_then(|error| serde_json::from_value::<ApiError>(error).ok())
+            .unwrap_or_else(|| ApiError::failed("the transcription did not finish"))),
+    }
+}
+
+/// A job's status once it has ended, or when the time is up (with a note
+/// saying so), with progress reported on the way. `arguments` name the
+/// job, as `export.status` takes it.
+fn wait_job(
+    arguments: Value,
+    timeout: f64,
+    backend: &mut dyn Backend,
+    cancelled: &AtomicBool,
+    progress: Option<&dyn Fn(f64, f64, String)>,
+) -> Result<Value, ApiError> {
     let status = request("export.status", arguments)?;
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let mut reported = -1.0_f64;
@@ -932,17 +1038,17 @@ fn export_wait(
             }
         }
         if !running {
-            return Ok(Outcome::json(current));
+            return Ok(current);
         }
         if cancelled.load(Ordering::Relaxed) {
             return Err(ApiError::new(
                 ErrorCode::Cancelled,
-                "stopped waiting; the export goes on",
+                "stopped waiting; the job goes on",
             ));
         }
         if Instant::now() >= until {
             current["note"] = json!("still running: call export_wait again, or export_status");
-            return Ok(Outcome::json(current));
+            return Ok(current);
         }
         std::thread::sleep(POLL);
     }
@@ -1087,6 +1193,19 @@ mod tests {
                 json!({ "path": "/tmp/Cut", "captions": [{ "start": 0.0, "end": 1.5, "text": "Hi" }], "style": { "color": "#ffff00" }, "offsetY": 0.3 }),
             ),
             (
+                "captions_transcribe",
+                json!({ "path": "/tmp/Cut", "clipId": "c1", "model": "base", "language": "zh", "timeoutSeconds": 5 }),
+            ),
+            (
+                "captions_place",
+                json!({ "path": "/tmp/Cut", "clipId": "c1", "segments": [{ "start": 0.4, "end": 1.6, "text": "你好", "words": [{ "start": 0.4, "end": 1.6, "text": "你好" }] }], "placement": "bottom" }),
+            ),
+            ("models_list", json!({})),
+            (
+                "models_download",
+                json!({ "kind": "transcriber", "id": "base" }),
+            ),
+            (
                 "keyframe_set",
                 json!({ "path": "/tmp/Cut", "clipId": "c1", "property": "scale", "at": 0.0, "value": 1.0, "ease": [0.42, 0.0, 0.58, 1.0] }),
             ),
@@ -1206,6 +1325,13 @@ mod tests {
                         .as_object_mut()
                         .map(|fields| fields.remove("timeoutSeconds"));
                     request("export.status", sample)
+                }
+                Action::Transcribe => {
+                    let mut sample = sample.clone();
+                    sample
+                        .as_object_mut()
+                        .map(|fields| fields.remove("timeoutSeconds"));
+                    request("captions.transcribe", sample)
                 }
                 Action::PreviewFrame => request("preview.frame", sample.clone()),
                 Action::Mask => mask(sample.clone()),

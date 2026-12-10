@@ -31,6 +31,8 @@
 #[cfg(feature = "schema")]
 mod contract;
 mod job;
+#[cfg(test)]
+mod live_tests;
 pub mod message;
 #[cfg(test)]
 mod project_close_tests;
@@ -231,13 +233,39 @@ impl OpenProjects {
             .get(&key)
             .map(|claim| claim.holder)
     }
+
+    /// The folders `holder` has open, by canonical path.
+    pub fn held_by(&self, holder: Holder) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, claim)| claim.holder == holder)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
 }
+
+/// The way to the project on the window's screen ("live mode", #337): a
+/// request for it is handed to the window, run there by the window on its
+/// own session ([`Api::dispatch_lent`]), and the response handed back.
+/// Called on the API's thread, which it holds until the window answers.
+pub type WindowDesk = Arc<dyn Fn(Request) -> Response + Send + Sync>;
+
+/// What the jobs begun on the window's side are named from, so they never
+/// share a name with this API's own (`j1`, `j2`...) and a question about
+/// one finds its way back to the window.
+pub const WINDOW_JOBS: &str = "w";
 
 /// The dispatcher: the open sessions and the services behind them.
 pub struct Api {
     dirs: AppDirs,
     /// Open projects by canonical folder path.
     sessions: BTreeMap<String, Session>,
+    /// The window this API is embedded in, where a request for the project
+    /// on screen goes ([`WindowDesk`]); `None` alone, or on the window's
+    /// own side.
+    desk: Option<WindowDesk>,
     /// Where this API may write: a created project, an instantiated
     /// template, an export or a preview file lands under one of these.
     /// Empty means anywhere, for the process's own owner at a terminal.
@@ -322,6 +350,7 @@ impl Api {
             monitor: Monitor::new(),
             exporter: Exporter::new(),
             sessions: BTreeMap::new(),
+            desk: None,
             roots: Vec::new(),
             open: OpenProjects::default(),
             events,
@@ -384,6 +413,22 @@ impl Api {
     /// round.
     pub fn share_open_projects(&mut self, open: OpenProjects) {
         self.open = open;
+    }
+
+    /// From now on hands every request for a project the window has open
+    /// to `desk`, so a caller edits that project in place, on screen
+    /// ("live mode", #337), instead of being refused it. Said with the
+    /// `live` capability, and [`VersionInfo::live`] names the projects.
+    pub fn reach_window_through(&mut self, desk: WindowDesk) {
+        self.desk = Some(desk);
+        self.add_capability("live");
+    }
+
+    /// Names this API's jobs from [`WINDOW_JOBS`]: for the API on the
+    /// window's side of a [`WindowDesk`], whose jobs run beside the
+    /// server's own and must never share a name with them.
+    pub fn name_jobs_for_window(&mut self) {
+        self.jobs.prefix = WINDOW_JOBS;
     }
 
     /// Confines every write to `roots`: from here on a created project, an
@@ -455,7 +500,62 @@ impl Api {
     /// it begins reports through the sink from then on.
     pub fn dispatch(&mut self, request: Request) -> Response {
         self.jobs.reap(&self.book);
+        if let Some(desk) = &self.desk
+            && self.for_window(&request)
+        {
+            return desk(request);
+        }
         self.run(request).into()
+    }
+
+    /// Whether `request` is the window's to run: it names a folder the
+    /// window holds and this API does not, or a job begun on the window's
+    /// side.
+    fn for_window(&self, request: &Request) -> bool {
+        if let Some(job) = request.job() {
+            return job.starts_with(WINDOW_JOBS);
+        }
+        request.project().is_some_and(|path| {
+            self.open.holder(path) == Some(Holder::Window)
+                && !self.sessions.contains_key(&key_of(path))
+        })
+    }
+
+    /// Runs `request` on a session held elsewhere - the window's, lent for
+    /// this one call - and gives the session back with the response: the
+    /// window's side of a [`WindowDesk`]. The session is this API's for the
+    /// call alone: a request naming another folder is refused rather than
+    /// opened here, and so is closing it, which is the window's to do.
+    pub fn dispatch_lent(&mut self, session: Session, request: Request) -> (Session, Response) {
+        let key = key_of(session.path());
+        if let Some(path) = request.project()
+            && key_of(path) != key
+        {
+            let error = ApiError::new(
+                ErrorCode::Refused,
+                format!(
+                    "{path} is not the project open in the window, {}",
+                    session.path()
+                ),
+            );
+            return (session, Response::Error(error));
+        }
+        if matches!(request, Request::ProjectClose { .. }) {
+            let error = ApiError::new(
+                ErrorCode::Refused,
+                "The project on screen is closed in the window",
+            );
+            return (session, Response::Error(error));
+        }
+        // Over anything of this API's own by that name: there is none, as
+        // nothing here opens a folder the window holds.
+        self.sessions.insert(key.clone(), session);
+        let response = self.dispatch(request);
+        let session = self
+            .sessions
+            .remove(&key)
+            .expect("only a close takes a session out, and a close was refused above");
+        (session, response)
     }
 
     fn run(&mut self, request: Request) -> Result<Reply, ApiError> {
@@ -678,6 +778,10 @@ impl Api {
                 }
                 capabilities
             },
+            live: match self.desk {
+                Some(_) => self.open.held_by(Holder::Window),
+                None => Vec::new(),
+            },
         }
     }
 
@@ -731,7 +835,7 @@ impl Api {
             // go through that window instead of around it.
             let how = match &refusal {
                 Refusal::Elsewhere(owner) if owner.role == "window" => {
-                    ". To work on it from an agent, turn on Settings > Automation in that window and run the agent with `concat --mcp window`; the project on screen stays the window's until live mode lands"
+                    ". To work on it from an agent, turn on Settings > Automation in that window and run the agent with `concat --mcp window`; it is then edited in place, on screen"
                 }
                 Refusal::Elsewhere(_) => ". Close it there first",
                 Refusal::Here(_) => "",
@@ -2029,6 +2133,9 @@ fn halt_error(halt: Halt, cancelled: &str) -> ApiError {
 /// each.
 #[derive(Default)]
 struct Jobs {
+    /// What every name starts with: `j`, unless this is the window's side
+    /// of a [`WindowDesk`] ([`WINDOW_JOBS`]).
+    prefix: &'static str,
     minted: u64,
     running: Vec<(String, concat_host::jobs::sched::Ticket)>,
 }
@@ -2037,7 +2144,12 @@ impl Jobs {
     /// The next name.
     fn mint(&mut self) -> String {
         self.minted += 1;
-        format!("j{}", self.minted)
+        let prefix = if self.prefix.is_empty() {
+            "j"
+        } else {
+            self.prefix
+        };
+        format!("{prefix}{}", self.minted)
     }
 
     /// Forgets the jobs that have ended. One that ended without its last

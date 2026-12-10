@@ -138,9 +138,46 @@ fn ends_sentence(word: &str) -> bool {
     trimmed.ends_with(['.', '!', '?', '…', '。', '！', '？'])
 }
 
-/// Characters of a line, as a reader counts them.
+/// Characters of a line, as a reader counts them: one written without
+/// spaces (a Chinese or Japanese one, [`tight`]) is as wide as two, as it
+/// is on screen, so a line of them fits where a line of letters does.
 fn chars(text: &str) -> usize {
-    text.chars().count()
+    text.chars().map(|c| if tight(c) { 2 } else { 1 }).sum()
+}
+
+/// Whether `c` belongs to a script written without spaces between its
+/// words - Chinese and Japanese ideographs, kana, and the full-width
+/// punctuation set among them - so the words either side of it are joined
+/// with nothing between, and each of its characters can be a timed word
+/// of its own. Hangul is not: Korean is written with spaces.
+pub(crate) fn tight(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x3000..=0x303F // CJK punctuation
+            | 0x3040..=0x30FF // kana
+            | 0x3400..=0x4DBF // ideographs, extension A
+            | 0x4E00..=0x9FFF // ideographs
+            | 0xF900..=0xFAFF // compatibility ideographs
+            | 0xFF00..=0xFFEF // full-width forms
+            | 0x20000..=0x2FA1F // ideographs, the supplementary planes
+    )
+}
+
+/// What goes between two words on a line: nothing where either side is
+/// written without spaces ([`tight`]), so Chinese reads "大家好" and not
+/// "大 家 好", and a space between any others.
+pub(crate) fn gap(before: &str, after: &str) -> &'static str {
+    let joined = before.trim_end().chars().next_back().is_some_and(tight)
+        || after.trim_start().chars().next().is_some_and(tight);
+    if joined { "" } else { " " }
+}
+
+/// The width of the gap after each word of `words` but the last.
+fn gaps(words: &[&Word]) -> Vec<usize> {
+    words
+        .windows(2)
+        .map(|pair| gap(&pair[0].text, &pair[1].text).len())
+        .collect()
 }
 
 /// The captions `words` make, in order, laid out as `layout` says. A
@@ -212,14 +249,20 @@ impl Room {
     }
 
     /// How many lines `lengths` take filled one after the other, each as
-    /// full as it goes: the fewest they can take.
-    fn lines_for(&self, lengths: &[usize]) -> usize {
+    /// full as it goes: the fewest they can take. `gaps` are the widths
+    /// between them ([`gap`]): a space, or nothing in Chinese.
+    fn lines_for(&self, lengths: &[usize], gaps: &[usize]) -> usize {
         let mut lines = 0;
         let (mut count, mut chars) = (0, 0);
-        for &length in lengths {
-            if count > 0 && self.holds(count + 1, chars + 1 + length) {
+        for (index, &length) in lengths.iter().enumerate() {
+            let between = index
+                .checked_sub(1)
+                .and_then(|before| gaps.get(before))
+                .copied()
+                .unwrap_or(1);
+            if count > 0 && self.holds(count + 1, chars + between + length) {
                 count += 1;
-                chars += 1 + length;
+                chars += between + length;
             } else {
                 lines += 1;
                 count = 1;
@@ -243,6 +286,7 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
     }
     let room = Room::of(layout);
     let lengths: Vec<usize> = phrase.iter().map(|word| chars(word.text.trim())).collect();
+    let gaps = gaps(phrase);
     // best[j]: the fewest screens and least cost for the first j words,
     // and where the last of them starts. Of two as good, the one whose
     // last screen starts later: the earlier ones fuller.
@@ -251,12 +295,12 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
     for end in 1..=n {
         let mut length = 0;
         for start in (0..end).rev() {
-            length += lengths[start] + usize::from(start + 1 < end);
+            length += lengths[start] + if start + 1 < end { gaps[start] } else { 0 };
             let seconds = phrase[end - 1].end - phrase[start].start;
             let one = end - start == 1;
             if !one
                 && (seconds > layout.max_seconds
-                    || room.lines_for(&lengths[start..end]) > room.lines)
+                    || room.lines_for(&lengths[start..end], &gaps[start..end - 1]) > room.lines)
             {
                 break;
             }
@@ -304,7 +348,8 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
 /// leans on the next where another break holds.
 fn line_breaks(lengths: &[usize], words: &[&Word], room: &Room) -> Vec<usize> {
     let n = lengths.len();
-    let lines = room.lines_for(lengths);
+    let gaps = gaps(words);
+    let lines = room.lines_for(lengths, &gaps);
     if lines <= 1 {
         return Vec::new();
     }
@@ -316,7 +361,7 @@ fn line_breaks(lengths: &[usize], words: &[&Word], room: &Room) -> Vec<usize> {
         for end in 1..=n {
             let mut length = 0;
             for start in (0..end).rev() {
-                length += lengths[start] + usize::from(start + 1 < end);
+                length += lengths[start] + if start + 1 < end { gaps[start] } else { 0 };
                 if !room.holds(end - start, length) {
                     break;
                 }
@@ -355,7 +400,11 @@ fn segment_of(words: &[&Word], breaks: &[usize]) -> Segment {
     let mut text = String::new();
     for (index, word) in words.iter().enumerate() {
         if index > 0 {
-            text.push(if breaks.contains(&index) { '\n' } else { ' ' });
+            if breaks.contains(&index) {
+                text.push('\n');
+            } else {
+                text.push_str(gap(&words[index - 1].text, &word.text));
+            }
         }
         text.push_str(word.text.trim());
     }
@@ -430,6 +479,51 @@ pub fn settle(words: &mut [Word], speech: &[(f64, f64)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chinese and Japanese have no spaces: their words are laid into a
+    /// caption with nothing between them, a run of letters among them keeps
+    /// its own spaces, and a line of them counts as wide as it shows.
+    #[test]
+    fn words_of_a_script_without_spaces_are_joined_without_them() {
+        let words: Vec<Word> = [
+            "同", "时，", "我", "们", "也", "在", "做", "smart", "housing",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, text)| Word {
+            start: index as f64 * 0.2,
+            end: index as f64 * 0.2 + 0.15,
+            text: (*text).to_owned(),
+            confidence: 1.0,
+            keyword: false,
+        })
+        .collect();
+        let laid = captions(&words, Layout::default());
+        let shown: Vec<&str> = laid.iter().map(|caption| caption.text.as_str()).collect();
+        let shown = shown.join("\n");
+        let squeezed: String = shown.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(squeezed, "同时，我们也在做smarthousing", "{shown:?}");
+        let chars: Vec<char> = shown.chars().collect();
+        for (at, c) in chars.iter().enumerate() {
+            if *c == ' ' {
+                let either = [chars.get(at.wrapping_sub(1)), chars.get(at + 1)];
+                assert!(
+                    !either.iter().flatten().any(|c| tight(**c)),
+                    "a space beside Chinese: {shown:?}"
+                );
+            }
+        }
+        assert!(shown.contains("smart housing") || shown.contains("smart\nhousing"));
+        assert_eq!(gap("好", "我"), "");
+        assert_eq!(gap("做", "smart"), "");
+        assert_eq!(gap("smart", "housing"), " ");
+        assert_eq!(chars_of("大家好"), 6);
+        assert_eq!(chars_of("abc"), 3);
+    }
+
+    fn chars_of(text: &str) -> usize {
+        super::chars(text)
+    }
 
     fn heard(start: f64, end: f64) -> Word {
         Word {

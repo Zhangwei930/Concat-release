@@ -120,7 +120,14 @@ impl Book {
                 status.stage = Some(stage.clone());
                 status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
             }
-            Event::CaptionsDone { .. } | Event::ModelsDone { .. } => {
+            // What was heard is kept with the job, so a caller asking in
+            // turns gets the words and their times as a listener does.
+            Event::CaptionsDone { segments, .. } => {
+                status.state = JobState::Done;
+                status.fraction = 1.0;
+                status.segments = Some(segments.clone());
+            }
+            Event::ModelsDone { .. } => {
                 status.state = JobState::Done;
                 status.fraction = 1.0;
             }
@@ -239,6 +246,33 @@ mod tests {
         assert_eq!((done.width, done.height), (Some(16), Some(9)));
         assert_eq!(book.cancel_all(), 0, "a finished job has no flag to raise");
         assert!(book.status("j2").is_none());
+    }
+
+    #[test]
+    fn a_finished_transcription_keeps_what_was_heard() {
+        let book = Book::default();
+        begun(&book, "j1");
+        assert!(book.status("j1").expect("known").segments.is_none());
+        let segments = vec![crate::message::CaptionSegment {
+            start: 0.4,
+            end: 1.6,
+            text: "你好".to_owned(),
+            words: Some(vec![crate::message::CaptionWord {
+                start: 0.4,
+                end: 1.6,
+                text: "你好".to_owned(),
+                keyword: false,
+            }]),
+        }];
+        book.record(&Event::CaptionsDone {
+            job: "j1".to_owned(),
+            path: "/p".to_owned(),
+            clip_id: "c1".to_owned(),
+            segments: segments.clone(),
+        });
+        let done = book.status("j1").expect("still known");
+        assert_eq!(done.state, JobState::Done);
+        assert_eq!(done.segments, Some(segments), "the words and their times");
     }
 
     #[test]
