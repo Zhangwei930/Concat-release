@@ -183,7 +183,7 @@ impl Ed<'_> {
             .map(|range| Ok((range.media, Some(self.window(range)?))))
             .collect::<Result<Vec<_>, CommandError>>()?;
         if pieces.is_empty() {
-            return Ok(());
+            return refuse("There are no ranges to lay.");
         }
         if lane.is_none() {
             self.add_timeline()?;

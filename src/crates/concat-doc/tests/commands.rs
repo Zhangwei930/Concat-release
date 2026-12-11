@@ -788,6 +788,19 @@ fn clip_ranges_keep_inside_their_files() {
             "{why}: {refused:?}"
         );
     }
+    let none = try_exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: Vec::new(),
+            start: Tick::ZERO,
+            lane: None,
+            ripple: false,
+        },
+    );
+    assert!(
+        matches!(none, Err(CommandError::Refused(_))),
+        "no ranges: {none:?}"
+    );
     assert_eq!(m(&h).items.len(), before, "nothing was added");
 }
 
