@@ -150,7 +150,7 @@ fn chars(text: &str) -> usize {
 /// punctuation set among them - so the words either side of it are joined
 /// with nothing between, and each of its characters can be a timed word
 /// of its own. Hangul is not: Korean is written with spaces.
-pub fn tight(c: char) -> bool {
+pub(crate) fn tight(c: char) -> bool {
     matches!(
         u32::from(c),
         0x3000..=0x303F // CJK punctuation

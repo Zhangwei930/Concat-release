@@ -2596,7 +2596,7 @@ fn segment_words(
         })
         .collect();
     let kept = words_onto(&said, &timed, &segment.text);
-    let tokens = timed_tokens(&segment.text);
+    let tokens = concat_doc::model::word_spans(&segment.text);
     // Each of the text's words with its times and whether it is a
     // keyword, where a kept word covers it: a share of that word's time
     // by where in it the token sits.
@@ -2657,45 +2657,6 @@ fn segment_words(
             start = end;
         }
         at = gap_end;
-    }
-    out
-}
-
-/// The words of `text` a caption's words are timed by, each with the
-/// characters it starts at and ends one past: what whitespace parts,
-/// and each character of a script written without spaces on its own,
-/// the punctuation after it with it.
-fn timed_tokens(text: &str) -> Vec<(String, u32, u32)> {
-    use concat_speech::words::tight;
-    let mut out: Vec<(String, u32, u32)> = Vec::new();
-    for (word, from, _) in concat_doc::model::word_spans(text) {
-        let mut run = String::new();
-        let mut run_from = from;
-        let mut after_tight = false;
-        for (c, at) in word.chars().zip(from..) {
-            if tight(c) && c.is_alphanumeric() {
-                if !run.is_empty() {
-                    out.push((std::mem::take(&mut run), run_from, at));
-                }
-                out.push((c.to_string(), at, at + 1));
-                after_tight = true;
-            } else if after_tight && run.is_empty() && !c.is_alphanumeric() {
-                if let Some(last) = out.last_mut() {
-                    last.0.push(c);
-                    last.2 = at + 1;
-                }
-            } else {
-                if run.is_empty() {
-                    run_from = at;
-                }
-                run.push(c);
-                after_tight = false;
-            }
-        }
-        if !run.is_empty() {
-            let to = run_from + run.chars().count() as u32;
-            out.push((run, run_from, to));
-        }
     }
     out
 }
@@ -3698,6 +3659,115 @@ mod tests {
             place(&mut api, "大家号", heard),
             ("大家号".to_owned(), each.to_vec())
         );
+
+        // Placed, then a character corrected in the list: the list reads
+        // a word a character, and each keeps its time.
+        let request: Request = serde_json::from_value(json!({
+            "method": "captions.place", "path": path, "clipId": clip_id,
+            "segments": [{ "start": 0.0, "end": 1.0, "text": "大家好", "words": [
+                { "start": 0.0, "end": 0.25, "text": "大" },
+                { "start": 0.25, "end": 0.5, "text": "家" },
+                { "start": 0.5, "end": 1.0, "text": "好" }
+            ] }]
+        }))
+        .expect("parses");
+        ok(api.dispatch(request));
+        let listed = |api: &mut Api| {
+            let request: Request =
+                serde_json::from_value(json!({ "method": "captions.list", "path": path }))
+                    .expect("parses");
+            let rows = serde_json::to_value(ok(api.dispatch(request))).expect("serialises");
+            let row = rows[0].clone();
+            let words: Vec<(String, f64, f64)> = row["words"]
+                .as_array()
+                .expect("words")
+                .iter()
+                .map(|w| {
+                    let at = |key: &str| w[key].as_f64().expect("timed") - 2.0;
+                    (
+                        w["text"].as_str().unwrap().to_owned(),
+                        at("start"),
+                        at("end"),
+                    )
+                })
+                .collect();
+            (row["id"].as_str().unwrap().to_owned(), words)
+        };
+        let times = |words: &[(String, f64, f64)]| -> Vec<(f64, f64)> {
+            let round = |x: f64| (x * 1e6).round() / 1e6;
+            words.iter().map(|w| (round(w.1), round(w.2))).collect()
+        };
+        let texts = |words: &[(String, f64, f64)]| -> Vec<String> {
+            words.iter().map(|w| w.0.clone()).collect()
+        };
+        let (id, words) = listed(&mut api);
+        assert_eq!(texts(&words), ["大", "家", "好"]);
+        assert_eq!(times(&words), [(0.0, 0.25), (0.25, 0.5), (0.5, 1.0)]);
+        let request: Request = serde_json::from_value(json!({
+            "method": "captions.edit", "path": path,
+            "edits": [{ "op": "setText", "id": id, "text": "大家号" }]
+        }))
+        .expect("parses");
+        ok(api.dispatch(request));
+        let (_, words) = listed(&mut api);
+        assert_eq!(texts(&words), ["大", "家", "号"]);
+        assert_eq!(times(&words), [(0.0, 0.25), (0.25, 0.5), (0.5, 1.0)]);
+    }
+
+    /// Captions heard in a clip go on its timeline: placed while a rough
+    /// cut made from it is showing, they are not in the cut.
+    #[test]
+    fn captions_go_on_the_timeline_of_their_clip() {
+        let (mut api, scratch, _) = api();
+        let path = project(&mut api, &scratch, "Two timelines");
+        let talk = NewMedia {
+            path: "/nowhere/talk.mp4".to_owned(),
+            name: "talk.mp4".to_owned(),
+            duration: Some(60.0),
+            kind: MediaKind::Video,
+            has_audio: true,
+            ..still("/nowhere/talk.mp4")
+        };
+        let media_id = view(ok(api.dispatch(Request::EditApply {
+            path: path.clone(),
+            command: Box::new(Command::AddMedia { item: talk }),
+        })))
+        .created_id
+        .expect("minted");
+        ok(api.dispatch(Request::EditApply {
+            path: path.clone(),
+            command: Box::new(Command::AddClipAtFirstFree {
+                media_id: media_id.clone(),
+                start: 20.0,
+            }),
+        }));
+        let (original, item) = clips(&api, &path).remove(0);
+        let request: Request = serde_json::from_value(json!({
+            "method": "edit.apply", "path": path,
+            "command": { "op": "addClipRanges", "start": 0.0,
+                         "ranges": [{ "mediaId": media_id, "from": 30.0, "to": 33.5 }] }
+        }))
+        .expect("parses");
+        ok(api.dispatch(request));
+        let document = doc(&api, &path);
+        let recording = document.lanes.get(item.lane).expect("a lane").sequence;
+        assert_ne!(document.view.showing, Some(recording), "the cut shows");
+        let request: Request = serde_json::from_value(json!({
+            "method": "captions.place", "path": path, "clipId": original.to_string(),
+            "sourceStart": 0.0, "segments": [{ "start": 1.0, "end": 2.0, "text": "hello" }]
+        }))
+        .expect("parses");
+        ok(api.dispatch(request));
+        let document = doc(&api, &path);
+        let caption = document
+            .items
+            .iter()
+            .find(|(_, item)| matches!(item.content, dm::Content::Title(_)))
+            .map(|(_, item)| item.as_ref().clone())
+            .expect("a caption");
+        let on = document.lanes.get(caption.lane).expect("a lane").sequence;
+        assert_eq!(on, recording, "on the recording's timeline");
+        assert!((secs(caption.start) - 21.0).abs() < 1e-6);
     }
 
     /// Captions heard before a trim land where the clip now plays what

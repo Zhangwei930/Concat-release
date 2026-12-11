@@ -151,10 +151,20 @@ impl Ed<'_> {
                     }
                 }
             }
-            // The top lane when nothing is on it and it is shown, so a
+            // On the timeline of the clip they were heard in - which need
+            // not be the one showing - or with none the one showing; the
+            // top lane when nothing is on it and it is shown, so a
             // timeline with an empty lane up there does not grow another.
             None => {
-                let sequence = self.showing()?;
+                let heard_in = cues
+                    .iter()
+                    .find_map(|cue| cue.heard)
+                    .and_then(|clip| self.d.items.get(clip))
+                    .map(|clip| clip.lane);
+                let sequence = match heard_in {
+                    Some(lane) => self.sequence_of(lane)?,
+                    None => self.showing()?,
+                };
                 let empty_top = lanes(self.d, sequence).last().copied().filter(|lane| {
                     self.d.lanes.get(*lane).is_some_and(|l| l.visible)
                         && self.d.items.index().on_lane(*lane).next().is_none()
