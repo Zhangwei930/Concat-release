@@ -400,6 +400,37 @@ pub fn realign_words(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord
     }
 }
 
+/// `words` timed over `content` a timed word to each of its words (see
+/// [`word_spans`]): one timed over several - "大家好" timed whole, as a
+/// project saved before Chinese was a word a character keeps it - shares
+/// its time among them by where in it they are, each keeping its keyword.
+/// The rest as they are.
+pub fn word_by_word(content: &str, words: &[TimedWord]) -> Vec<TimedWord> {
+    let spans = word_spans(content);
+    let mut out = Vec::with_capacity(words.len());
+    for word in words {
+        let inside: Vec<(u32, u32)> = spans
+            .iter()
+            .filter(|(_, from, to)| *from >= word.from && *to <= word.to)
+            .map(|(_, from, to)| (*from, *to))
+            .collect();
+        if inside.len() < 2 {
+            out.push(*word);
+            continue;
+        }
+        let width = f64::from(word.to - word.from);
+        let at = |c: u32| word.start + (word.end - word.start) * f64::from(c - word.from) / width;
+        out.extend(inside.into_iter().map(|(from, to)| TimedWord {
+            start: at(from),
+            end: at(to),
+            from,
+            to,
+            ..*word
+        }));
+    }
+    out
+}
+
 /// [`realign_words`] word for word: the longest run of the old words
 /// found in order among the new.
 fn by_words(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {

@@ -880,11 +880,14 @@ impl SettingsPane {
             (None, false) => server_edit::Server::Off,
         };
         let step = server_edit::step(state, &plan);
+        // The server's jobs and those an agent began through the window's
+        // side, which a restart stops alike.
         let jobs = studio
             .host
             .server
             .as_ref()
-            .map_or(0, concat_server::Server::running_jobs);
+            .map_or(0, concat_server::Server::running_jobs)
+            + crate::live::running_jobs();
         if step == server_edit::Step::Restart && jobs > 0 && !stop_jobs {
             log::info!("settings: Apply asks first, {jobs} running jobs would stop");
             studio.confirm = Some(crate::studio::Confirm::StopServerJobs { jobs });

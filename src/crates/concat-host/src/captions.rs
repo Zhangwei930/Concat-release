@@ -13,7 +13,7 @@
 use concat_doc::commands::{Command, Cue, played_at};
 use concat_doc::model::{
     CaptionLook, Content, Item, ItemId, LaneId, Model, SequenceId, TimedWord, Title, realign_words,
-    word_spans,
+    word_by_word, word_spans,
 };
 use concat_doc::{Tick, TickLen};
 
@@ -286,10 +286,6 @@ fn timed(
         let (Some(from), Some(to)) = (at(word.start), at(word.end)) else {
             continue;
         };
-        let (low, high) = (from.min(to), from.max(to));
-        if window.is_some_and(|(first, last)| (high <= first && low < first) || low >= last) {
-            continue;
-        }
         if !joined.is_empty() {
             joined.push(' ');
             count += 1;
@@ -298,17 +294,37 @@ fn timed(
         joined.push_str(said);
         said_words.push(said);
         count += said.chars().count() as u32;
-        let start = (from.min(to) - cue_start).max(0.0);
+        // From the cue's start, before it too: a word the clip no longer
+        // shows is found in the text like the rest, and left out after.
         words.push(TimedWord {
-            start,
-            end: (from.max(to) - cue_start).max(start),
+            start: from.min(to) - cue_start,
+            end: from.max(to) - cue_start,
             from: first,
             to: count,
             keyword: word.keyword,
         });
     }
     debug_assert_eq!(joined, said_words.join(" "));
+    // Each word found where it is in the text first - "go go now" with
+    // the first "go" trimmed away keeps the second's place - then those
+    // the window no longer shows left out.
     words_onto(&said_words, &words, text)
+        .into_iter()
+        .filter(|word| {
+            window.is_none_or(|(first, last)| {
+                let (first, last) = (first - cue_start, last - cue_start);
+                !((word.end <= first && word.start < first) || word.start >= last)
+            })
+        })
+        .map(|word| {
+            let start = word.start.max(0.0);
+            TimedWord {
+                start,
+                end: word.end.max(start),
+                ..word
+            }
+        })
+        .collect()
 }
 
 /// Words heard - `said`, each timed by its `words` entry over the
@@ -329,29 +345,7 @@ pub fn words_onto(said: &[&str], words: &[TimedWord], text: &str) -> Vec<TimedWo
             .collect(),
         None => realign_words(&said.join(" "), words, text),
     };
-    let spans = word_spans(text);
-    let mut out = Vec::with_capacity(moved.len());
-    for word in moved {
-        let inside: Vec<(u32, u32)> = spans
-            .iter()
-            .filter(|(_, from, to)| *from >= word.from && *to <= word.to)
-            .map(|(_, from, to)| (*from, *to))
-            .collect();
-        if inside.len() < 2 {
-            out.push(word);
-            continue;
-        }
-        let width = f64::from(word.to - word.from);
-        let at = |c: u32| word.start + (word.end - word.start) * f64::from(c - word.from) / width;
-        out.extend(inside.into_iter().map(|(from, to)| TimedWord {
-            start: at(from),
-            end: at(to),
-            from,
-            to,
-            ..word
-        }));
-    }
-    out
+    word_by_word(text, &moved)
 }
 
 /// Where each of `words` is in `text`, one after another with nothing
@@ -472,10 +466,12 @@ pub fn caption_rows(model: &Model, sequence: SequenceId, lane: Option<LaneId>) -
                 continue;
             };
             let zero = (item.start.get() - item.offset.get()) as f64 / TICKS as f64;
+            // A word each, a caption saved with several timed as one too.
+            let timed_words = word_by_word(&title.content, &title.words);
             let words = word_spans(&title.content)
                 .into_iter()
                 .map(|(text, from, _)| {
-                    let timed = title.words.iter().find(|w| w.from == from);
+                    let timed = timed_words.iter().find(|w| w.from == from);
                     CaptionWord {
                         text,
                         start: timed.map(|w| zero + w.start),
@@ -761,6 +757,20 @@ mod tests {
             .collect();
         assert_eq!(times.len(), 1);
         assert_eq!((times[0].2, times[0].3), (0, 5));
+        // A word said twice, the first trimmed away: the line says the
+        // second where it is, not the first.
+        let twice = Heard {
+            words: vec![
+                word(4.6, 5.0, "go"),
+                word(5.5, 5.9, "go"),
+                word(6.0, 6.4, "now"),
+            ],
+            ..heard(4.6, 6.4, "go go now")
+        };
+        let cues = heard_cues(&[twice], None, &steady(0.0, 1.0), shows);
+        assert_eq!(cues[0].words, "go now");
+        let kept: Vec<(u32, u32)> = cues[0].times.iter().map(|w| (w.from, w.to)).collect();
+        assert_eq!(kept, [(0, 2), (3, 6)]);
         // Inside the clip, a word heard with no length at a line's start
         // and one heard running past its end keep their times.
         let whole = Heard {

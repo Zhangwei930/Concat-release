@@ -504,8 +504,8 @@ pub fn settle(words: &mut [Word], speech: &[(f64, f64)]) {
     }
 }
 
-/// Runs of words heard with no length - whisper times a line it is
-/// unsure of at one instant, so its caption would flash - given the voice
+/// Runs of words heard with no length at one instant - whisper times a
+/// line it is unsure of so, and its caption would flash - given the voice
 /// they were said in: of the stretch of `speech` nearest where they were
 /// heard, between the words either side of them, what runs from the end
 /// of the word before (or the stretch's start) to the stretch's end (or
@@ -520,10 +520,15 @@ fn give_length(words: &mut [Word], speech: &[(f64, f64)]) {
             at += 1;
             continue;
         }
-        let run_end = (at..words.len())
-            .find(|&next| heard_long(&words[next]))
-            .unwrap_or(words.len());
+        // One run is the words heard at one instant: a line whisper was
+        // unsure of. Words heard with no length at another instant - in
+        // another stretch of speech - are a run of their own.
         let heard = words[at].start;
+        let run_end = (at..words.len())
+            .find(|&next| {
+                heard_long(&words[next]) || (words[next].start - heard).abs() >= NO_LENGTH
+            })
+            .unwrap_or(words.len());
         let before = at
             .checked_sub(1)
             .map_or(f64::NEG_INFINITY, |b| words[b].end);
@@ -601,6 +606,12 @@ mod tests {
         let (two, one) = (times[1].1 - times[1].0, times[2].1 - times[2].0);
         assert!((two - 2.0 * one).abs() < 0.003, "by characters: {times:?}");
         assert_eq!(times[5].0, 14.6, "the next after the pause, with its voice");
+        // Two heard with no length at instants five seconds apart are runs
+        // of their own, each given the voice it was said in.
+        let mut apart = vec![word(10.2, 10.2, "a"), word(15.2, 15.2, "b")];
+        settle(&mut apart, &[(10.0, 10.5), (15.0, 15.6)]);
+        assert!(apart[0].start >= 10.0 && apart[0].end <= 10.5, "{apart:?}");
+        assert!(apart[1].start >= 15.0 && apart[1].end <= 15.6, "{apart:?}");
         // With no voice there, the times stand.
         let mut alone = vec![word(5.0, 5.0, "嗯")];
         settle(&mut alone, &[(10.0, 11.0)]);
