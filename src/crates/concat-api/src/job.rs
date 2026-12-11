@@ -122,10 +122,15 @@ impl Book {
             }
             // What was heard is kept with the job, so a caller asking in
             // turns gets the words and their times as a listener does.
-            Event::CaptionsDone { segments, .. } => {
+            Event::CaptionsDone {
+                segments,
+                source_start,
+                ..
+            } => {
                 status.state = JobState::Done;
                 status.fraction = 1.0;
                 status.segments = Some(segments.clone());
+                status.source_start = Some(*source_start);
             }
             Event::ModelsDone { .. } => {
                 status.state = JobState::Done;
@@ -268,11 +273,13 @@ mod tests {
             job: "j1".to_owned(),
             path: "/p".to_owned(),
             clip_id: "c1".to_owned(),
+            source_start: 12.5,
             segments: segments.clone(),
         });
         let done = book.status("j1").expect("still known");
         assert_eq!(done.state, JobState::Done);
         assert_eq!(done.segments, Some(segments), "the words and their times");
+        assert_eq!(done.source_start, Some(12.5), "and where they count from");
     }
 
     #[test]

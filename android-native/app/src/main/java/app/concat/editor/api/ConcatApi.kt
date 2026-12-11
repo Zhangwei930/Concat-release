@@ -221,12 +221,14 @@ class ConcatApi(val engine: EngineBridge) {
     }
 
     /** Puts [segments] over [clipId] as titles, one undo step. */
+    /** [sourceStart]: `captions.done`'s, so a clip trimmed or moved since is captioned where it now plays the words; null counts from its in-point now. */
     /** [style]: one of `captions.styles`' ids; [layout]: words on screen over the style's own, or null for the style's. */
     suspend fun captionsPlace(
-        path: String, clipId: String, segments: List<CaptionSegment>, placement: String, size: String, style: String, layout: JSONObject?,
+        path: String, clipId: String, segments: List<CaptionSegment>, sourceStart: Double?, placement: String, size: String, style: String, layout: JSONObject?,
     ) = view(
         method("captions.place").put("path", path).put("clipId", clipId)
             .put("segments", JSONArray().apply { segments.forEach { put(it.toJson()) } })
+            .apply { if (sourceStart != null) put("sourceStart", sourceStart) }
             .put("placement", placement).put("size", size).put("style", style)
             .apply { if (layout != null) put("layout", layout) },
     )

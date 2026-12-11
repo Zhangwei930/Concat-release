@@ -416,7 +416,7 @@ pub fn catalogue() -> Vec<Tool> {
         Tool {
             name: "captions_transcribe",
             title: "Hear what is said",
-            description: "Hears the speech in one clip (`clipId`: a video or sound clip) with a downloaded speech model (`model`: a transcriber id from `models_list`; `language` such as \"zh\" or \"en\", found by ear when absent), waits for it - up to `timeoutSeconds` (300 by default, 600 at most) - and returns what was said as `segments`: each with `start` and `end` in seconds of the clip's own sound, its `text`, and its `words`, each timed. The times are the speech's own, so captions laid from them meet the mouth in any video. Nothing is placed: read the words, correct any a segment got wrong (its `text` and its `words` together), then lay them with `captions_place`. If it is still running when the time is up, follow its `job` with `export_wait`.",
+            description: "Hears the speech in one clip (`clipId`: a video or sound clip) with a downloaded speech model (`model`: a transcriber id from `models_list`; `language` such as \"zh\" or \"en\", found by ear when absent), waits for it - up to `timeoutSeconds` (300 by default, 600 at most) - and returns what was said as `segments`: each with `start` and `end` in seconds of the clip's own sound, counted from `sourceStart` (the second of the clip's file the hearing began at), its `text`, and its `words`, each timed. The times are the speech's own, so captions laid from them meet the mouth in any video. Nothing is placed: read the words, correct any a segment got wrong (its `text` and its `words` together), then lay them with `captions_place`, handing it this `sourceStart`. If it is still running when the time is up, follow its `job` with `export_wait`.",
             read_only: true,
             destructive: false,
             idempotent: false,
@@ -425,7 +425,7 @@ pub fn catalogue() -> Vec<Tool> {
         method(
             "captions_place",
             "Place heard captions",
-            "Lays what `captions_transcribe` heard - or a corrected copy of its `segments` - on the timeline as captions over `clipId`, each line where it was said and each word timed, in one undo step. This is how spoken words become captions: their times come from the sound, not from a guess. `placement` \"top\", \"middle\" or \"bottom\" (bottom when absent), `size` \"small\", \"medium\" or \"large\", `style` a caption style id (\"concat.classic\" when absent).",
+            "Lays what `captions_transcribe` heard - or a corrected copy of its `segments` - on the timeline as captions over `clipId`, each line where it was said and each word timed, in one undo step. This is how spoken words become captions: their times come from the sound, not from a guess. Pass the `sourceStart` the transcription returned: then a clip trimmed, moved or re-timed since it was heard is captioned where it now plays each moment (without it the times count from the clip's in-point as it is now). `placement` \"top\", \"middle\" or \"bottom\" (bottom when absent), `size` \"small\", \"medium\" or \"large\", `style` a caption style id (\"concat.classic\" when absent).",
             "captions.place",
             Summary,
         ),
@@ -986,6 +986,7 @@ fn transcribe(
             "job": job,
             "clipId": clip,
             "state": "done",
+            "sourceStart": status.get("sourceStart").cloned().unwrap_or(Value::Null),
             "segments": status.get("segments").cloned().unwrap_or_else(|| json!([])),
         }))),
         "running" => Ok(Outcome::json(json!({

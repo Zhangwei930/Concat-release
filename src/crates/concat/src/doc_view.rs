@@ -398,6 +398,16 @@ pub fn in_point_s(item: &Item) -> f64 {
     secs(in_point(item))
 }
 
+/// The second of its file a clip's window starts at from its low end,
+/// where a transcription of it begins: its in-point, or for a clip that
+/// plays backwards the far end of what it covers.
+pub fn heard_from_s(item: &Item) -> f64 {
+    covered(item).map_or_else(
+        || in_point_s(item),
+        |(from, span)| secs(from) + dur_secs(span).min(0.0),
+    )
+}
+
 /// The source an item's window covers, from its in-point, signed: below
 /// zero when it plays in reverse.
 pub fn covered(item: &Item) -> Option<(Tick, TickDur)> {
@@ -1560,6 +1570,29 @@ mod tests {
         assert_eq!(len_secs(len(2.25)), 2.25);
         assert_eq!(tick(f64::NAN), Tick::ZERO);
         assert_eq!(len(0.0), TickLen::ONE);
+    }
+
+    /// A clip played backwards is heard from the low end of what it
+    /// covers, not on from its in-point past the window.
+    #[test]
+    fn a_clip_is_heard_from_the_low_end_of_its_window() {
+        use concat_doc::model::{Content, MediaCut, Speed};
+        let lane: concat_doc::model::LaneId = "t1".parse().expect("a lane");
+        let clip = |src_in: f64, speed: Speed, offset: f64| {
+            let mut cut = MediaCut::whole("m1".parse().expect("a file"));
+            cut.time = TimeMap::Linear {
+                src_in: tick(src_in),
+                speed,
+            };
+            let mut item = Item::new(lane, tick(12.0), len(4.0), Content::Media(cut));
+            item.offset = tick(offset);
+            item
+        };
+        let forward = clip(0.0, Speed::NORMAL, 2.0);
+        assert_eq!(heard_from_s(&forward), 2.0);
+        let backwards = clip(10.0, Speed::new(-1, 1).expect("a pace"), 0.0);
+        assert_eq!(in_point_s(&backwards), 10.0);
+        assert_eq!(heard_from_s(&backwards), 6.0, "it plays 10 s down to 6 s");
     }
 
     #[test]

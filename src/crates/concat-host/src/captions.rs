@@ -29,6 +29,13 @@ pub const CAPTION_SIZES: [f64; 3] = [0.04, 0.05, 0.065];
 /// flicker.
 const SHORTEST: f64 = 0.2;
 
+/// The least of a stretch a trim may leave and it still be captioned: a
+/// tenth of a second.
+const SHOWN_LEAST: TickLen = match TickLen::new(concat_doc::TICKS_PER_SECOND / 10) {
+    Some(len) => len,
+    None => panic!("a tenth of a second is a length"),
+};
+
 /// How heard words are laid into captions: a screen - one caption - is up
 /// to `lines` lines, each of up to `chars_per_line` characters and
 /// `words_per_line` words, up for `max_seconds` at the most. A word too
@@ -158,18 +165,29 @@ pub fn played_in(clip: &Item, source_start: f64) -> impl Fn(f64) -> Option<f64> 
     move |seconds| played_at(clip, source_start + seconds)
 }
 
+/// The span of the timeline a clip shows: where it starts and ends.
+/// What was heard in it outside that span - trimmed away since - is not
+/// captioned.
+pub fn shown(clip: &Item) -> Option<(Tick, Tick)> {
+    Some((clip.start, clip.end()?))
+}
+
 /// The cues for what was heard in a clip, each moment of it on the
 /// timeline where `at` says the clip plays it (see [`played_in`]): one a
 /// stretch, where it was said and never shorter than a word can be
 /// read, each word timed from the cue's start. Stretches with no words,
-/// or that the clip does not play, are left out. A stretch whose text
-/// was corrected keeps the times of the words still in it. Each cue is
-/// heard in `clip`, when it is named, so it stays with the clip as the
-/// clip is edited.
+/// or that the clip does not play, are left out. With `shows` (see
+/// [`shown`]), only what the clip still shows is captioned: a stretch
+/// trimmed away is left out, and one a trim cuts through is held to what
+/// is left of it, its words outside losing their times. A stretch whose
+/// text was corrected keeps the times of the words still in it. Each cue
+/// is heard in `clip`, when it is named, so it stays with the clip as
+/// the clip is edited.
 pub fn heard_cues(
     heard: &[Heard],
     clip: Option<ItemId>,
     at: &dyn Fn(f64) -> Option<f64>,
+    shows: Option<(Tick, Tick)>,
 ) -> Vec<Cue> {
     heard
         .iter()
@@ -178,15 +196,32 @@ pub fn heard_cues(
             let (from, to) = (at(stretch.start)?, at(stretch.end)?);
             // A clip played backwards plays the stretch's end first.
             let (low, high) = (from.min(to), from.max(to));
-            let start = Tick::from_display_seconds(low.max(0.0))?;
-            let seconds = (high - low).max(SHORTEST);
-            let len = TickLen::try_from(Tick::from_display_seconds(seconds)?.get()).ok()?;
+            let mut start = Tick::from_display_seconds(low.max(0.0))?;
+            let mut end = Tick::from_display_seconds(high.max(low + SHORTEST).max(0.0))?;
+            if let Some((first, last)) = shows {
+                start = start.max(first);
+                end = end.min(last);
+            }
+            let len = TickLen::new(end.get() - start.get())?;
+            // What a trim left of a stretch too short to read is a flicker.
+            if shows.is_some() && len < SHOWN_LEAST {
+                return None;
+            }
             let text = stretch.text.trim();
+            let seconds = concat_doc::TickDur::from(len).display_seconds();
+            let times = timed(stretch, text, at, start.display_seconds())
+                .into_iter()
+                .filter(|word| word.end > 0.0 && word.start < seconds)
+                .map(|word| TimedWord {
+                    end: word.end.min(seconds),
+                    ..word
+                })
+                .collect();
             Some(Cue {
                 start,
                 len,
                 words: text.to_owned(),
-                times: timed(stretch, text, at, start.display_seconds()),
+                times,
                 heard: clip,
             })
         })
@@ -205,6 +240,7 @@ fn timed(
 ) -> Vec<TimedWord> {
     let mut joined = String::new();
     let mut words = Vec::with_capacity(stretch.words.len());
+    let mut said_words: Vec<&str> = Vec::with_capacity(stretch.words.len());
     let mut count = 0u32;
     for word in &stretch.words {
         let said = word.text.trim();
@@ -220,6 +256,7 @@ fn timed(
         }
         let first = count;
         joined.push_str(said);
+        said_words.push(said);
         count += said.chars().count() as u32;
         let start = (from.min(to) - cue_start).max(0.0);
         words.push(TimedWord {
@@ -230,7 +267,127 @@ fn timed(
             keyword: word.keyword,
         });
     }
-    realign_words(&joined, &words, text)
+    debug_assert_eq!(joined, said_words.join(" "));
+    words_onto(&said_words, &words, text)
+}
+
+/// Words heard - `said`, each timed by its `words` entry over the
+/// characters of `said` joined with a space between - moved onto
+/// `text`. Where `text` is the words as heard, spaced or not (Chinese
+/// and Japanese run their words together), each keeps its times on its
+/// own characters. Where it was corrected, the words still there keep
+/// theirs, matched word by word where spaces part them and character by
+/// character where they run together, whichever keeps more.
+pub fn words_onto(said: &[&str], words: &[TimedWord], text: &str) -> Vec<TimedWord> {
+    if let Some(spans) = words_in_order(said, text) {
+        return words
+            .iter()
+            .zip(spans)
+            .map(|(word, (from, to))| TimedWord { from, to, ..*word })
+            .collect();
+    }
+    let by_words = realign_words(&said.join(" "), words, text);
+    let by_characters = by_characters(said, words, text);
+    if by_characters.len() > by_words.len() {
+        by_characters
+    } else {
+        by_words
+    }
+}
+
+/// Where each of `words` is in `text`, one after another with nothing
+/// but whitespace between: the characters each starts at and ends one
+/// past. `None` when the text is not the words as they were heard.
+pub fn words_in_order(words: &[&str], text: &str) -> Option<Vec<(u32, u32)>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut at = 0usize;
+    let mut out = Vec::with_capacity(words.len());
+    for word in words {
+        while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+            at += 1;
+        }
+        let word: Vec<char> = word.chars().collect();
+        if chars.get(at..at + word.len())? != word.as_slice() {
+            return None;
+        }
+        out.push((at as u32, (at + word.len()) as u32));
+        at += word.len();
+    }
+    chars[at..].iter().all(|c| c.is_whitespace()).then_some(out)
+}
+
+/// `timed`'s words moved onto a corrected `text` character by
+/// character: the longest run of the heard characters found in order in
+/// it, and a word keeps its times where every character of it is found
+/// there, one after the next. Spaces are passed over on both sides, so
+/// a sentence of Chinese with one character changed keeps the rest of
+/// its words.
+fn by_characters(said: &[&str], words: &[TimedWord], text: &str) -> Vec<TimedWord> {
+    // (character, its word) heard; (character, its place) in the text.
+    let heard: Vec<(char, usize)> = said
+        .iter()
+        .enumerate()
+        .flat_map(|(index, word)| word.chars().map(move |c| (c, index)))
+        .filter(|(c, _)| !c.is_whitespace())
+        .collect();
+    let now: Vec<(char, u32)> = text
+        .chars()
+        .zip(0u32..)
+        .filter(|(c, _)| !c.is_whitespace())
+        .collect();
+    let (n, m) = (heard.len(), now.len());
+    // A caption is a line or two; a run past this is no caption.
+    if n == 0 || m == 0 || n.saturating_mul(m) > 1 << 22 {
+        return Vec::new();
+    }
+    let at = |i: usize, j: usize| i * (m + 1) + j;
+    let mut longest = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            longest[at(i, j)] = if heard[i].0 == now[j].0 {
+                longest[at(i + 1, j + 1)] + 1
+            } else {
+                longest[at(i + 1, j)].max(longest[at(i, j + 1)])
+            };
+        }
+    }
+    // Where in `now` each heard character went, if it was found.
+    let mut found: Vec<Option<usize>> = vec![None; n];
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if heard[i].0 == now[j].0 {
+            found[i] = Some(j);
+            i += 1;
+            j += 1;
+        } else if longest[at(i + 1, j)] >= longest[at(i, j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let places: Vec<Option<usize>> = heard
+            .iter()
+            .zip(&found)
+            .filter(|((_, of), _)| *of == index)
+            .map(|(_, place)| *place)
+            .collect();
+        let Some(places) = places.into_iter().collect::<Option<Vec<usize>>>() else {
+            continue;
+        };
+        let (Some(&first), Some(&last)) = (places.first(), places.last()) else {
+            continue;
+        };
+        if places.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+            out.push(TimedWord {
+                from: now[first].1,
+                to: now[last].1 + 1,
+                ..*word
+            });
+        }
+    }
+    out
 }
 
 /// A caption lane's look: the kept look where there is one (family,
@@ -439,7 +596,12 @@ mod tests {
                 ..heard(8.5, 9.8, "and stopped")
             },
         ];
-        let cues = heard_cues(&said, Some(clip), &played_in(&item, source_start));
+        let cues = heard_cues(
+            &said,
+            Some(clip),
+            &played_in(&item, source_start),
+            shown(&item),
+        );
         assert_eq!(cues.len(), 3);
         // The source second the clip shows at a timeline second.
         let shows = |seconds: f64| {
@@ -470,6 +632,7 @@ mod tests {
             &[heard(2.0, 4.0, " hello "), heard(5.0, 5.05, "hi")],
             None,
             &steady(10.0, 2.0),
+            None,
         );
         assert_eq!(cues[0].start.display_seconds(), 11.0);
         assert_eq!(secs(cues[0].len), 1.0);
@@ -496,7 +659,12 @@ mod tests {
             ],
             ..heard(2.0, 5.0, "we went home.")
         };
-        let cues = heard_cues(std::slice::from_ref(&stretch), None, &steady(10.0, 2.0));
+        let cues = heard_cues(
+            std::slice::from_ref(&stretch),
+            None,
+            &steady(10.0, 2.0),
+            None,
+        );
         let times: Vec<(f64, f64, u32, u32)> = cues[0]
             .times
             .iter()
@@ -510,14 +678,61 @@ mod tests {
             text: "we walked home.".to_owned(),
             ..stretch
         };
-        let cues = heard_cues(&[corrected], None, &steady(10.0, 2.0));
+        let cues = heard_cues(&[corrected], None, &steady(10.0, 2.0), None);
         let kept: Vec<(u32, u32)> = cues[0].times.iter().map(|w| (w.from, w.to)).collect();
         assert_eq!(kept, [(0, 2), (10, 15)]);
     }
 
+    /// Words heard run together, as Chinese is written, keep their own
+    /// times: each on its own characters of the caption, and those still
+    /// there after a correction keep theirs.
+    #[test]
+    fn words_run_together_keep_their_times() {
+        let word = |start: f64, end: f64, text: &str| HeardWord {
+            start,
+            end,
+            text: text.to_owned(),
+            keyword: false,
+        };
+        let stretch = Heard {
+            words: vec![
+                word(1.0, 1.25, "大"),
+                word(1.25, 1.5, "家"),
+                word(1.5, 2.0, "好"),
+            ],
+            ..heard(1.0, 2.0, "大家好")
+        };
+        let spans = |cues: &[Cue]| -> Vec<(f64, f64, u32, u32)> {
+            cues[0]
+                .times
+                .iter()
+                .map(|w| (w.start, w.end, w.from, w.to))
+                .collect()
+        };
+        let cues = heard_cues(
+            std::slice::from_ref(&stretch),
+            None,
+            &steady(0.0, 1.0),
+            None,
+        );
+        assert_eq!(cues[0].words, "大家好");
+        assert_eq!(
+            spans(&cues),
+            [(0.0, 0.25, 0, 1), (0.25, 0.5, 1, 2), (0.5, 1.0, 2, 3)]
+        );
+        // A word of two characters, and one corrected.
+        let stretch = Heard {
+            words: vec![word(1.0, 1.5, "大家"), word(1.5, 2.0, "好")],
+            text: "大家号".to_owned(),
+            ..stretch
+        };
+        let cues = heard_cues(&[stretch], None, &steady(0.0, 1.0), None);
+        assert_eq!(spans(&cues), [(0.0, 0.5, 0, 2)]);
+    }
+
     #[test]
     fn a_stretch_with_no_words_is_left_out() {
-        assert!(heard_cues(&[heard(0.0, 1.0, "   ")], None, &steady(0.0, 1.0)).is_empty());
+        assert!(heard_cues(&[heard(0.0, 1.0, "   ")], None, &steady(0.0, 1.0), None).is_empty());
         assert!(place_captions(Vec::new(), (0.0, 0.05), None).is_none());
     }
 
@@ -537,6 +752,7 @@ mod tests {
             ],
             None,
             &steady(0.0, 1.0),
+            None,
         );
         let command = place_captions(cues, (CAPTION_OFFSETS[0], CAPTION_SIZES[1]), None)
             .expect("words to place");

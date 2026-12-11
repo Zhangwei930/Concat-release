@@ -125,6 +125,8 @@ data class CaptionsUi(
     val stage: String = "",
     val fraction: Float = 0f,
     val segments: List<CaptionSegment> = emptyList(),
+    /** The second of the clip's file the heard times count from, as `captions.done` gave it. */
+    val sourceStart: Double? = null,
     val error: String? = null,
 )
 
@@ -155,10 +157,14 @@ class CaptionsViewModel(application: Application, private val path: String) : An
             "captions.done" -> {
                 tracker.stop()
                 val segments = CaptionSegment.list(event.optJSONArray("segments"))
+                // Kept with the words: the clip may be trimmed or moved
+                // before they are placed, and they still land where said.
+                val sourceStart = event.optDouble("sourceStart").takeIf { it.isFinite() }
                 _ui.update {
                     it.copy(
                         step = if (segments.isEmpty()) CaptionsStep.Setup else CaptionsStep.Review,
                         segments = segments,
+                        sourceStart = sourceStart,
                         error = if (segments.isEmpty()) t(R.string.phoneCaptions_nothingSaid) else null,
                     )
                 }
@@ -218,7 +224,7 @@ class CaptionsViewModel(application: Application, private val path: String) : An
         ui.copy(segments = ui.segments.mapIndexed { i, segment -> if (i == index) segment.copy(text = text) else segment })
     }
 
-    fun discard() = _ui.update { it.copy(step = CaptionsStep.Setup, segments = emptyList()) }
+    fun discard() = _ui.update { it.copy(step = CaptionsStep.Setup, segments = emptyList(), sourceStart = null) }
 
     /** The words, as corrected, over their clip as titles. */
     fun place(editor: EditorViewModel, done: () -> Unit) {
@@ -226,8 +232,10 @@ class CaptionsViewModel(application: Application, private val path: String) : An
         val clip = now.clipId ?: return
         val segments = now.segments.filter { it.text.isNotBlank() }
         if (segments.isEmpty()) return
-        editor.edit(t(R.string.captions_captions)) { api.captionsPlace(path, clip, segments, "bottom", "medium", now.style, captionLayout(now.layout)) }
-        _ui.update { it.copy(step = CaptionsStep.Setup, segments = emptyList()) }
+        editor.edit(t(R.string.captions_captions)) {
+            api.captionsPlace(path, clip, segments, now.sourceStart, "bottom", "medium", now.style, captionLayout(now.layout))
+        }
+        _ui.update { it.copy(step = CaptionsStep.Setup, segments = emptyList(), sourceStart = null) }
         done()
     }
 }
