@@ -24,6 +24,8 @@ pub mod apart;
 pub mod beats;
 #[cfg(feature = "chatterbox")]
 pub mod chatterbox;
+pub mod hans;
+mod hans_table;
 #[cfg(feature = "isolate")]
 pub mod isolate;
 #[cfg(feature = "kokoro")]

@@ -1270,6 +1270,12 @@ impl Transcriber {
         let mut params = FullParams::new(strategy);
         params.set_n_threads(threads as i32);
         params.set_language(Some(language));
+        // Chinese in simplified characters, which whisper writes as often
+        // in traditional ones: told so by a line of them before the speech
+        // (see crate::hans).
+        if language == "zh" {
+            params.set_initial_prompt(crate::hans::PROMPT);
+        }
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -1332,6 +1338,12 @@ impl Transcriber {
         if cancel.load(Ordering::Relaxed) {
             return Err(Halt::Cancelled);
         }
+
+        // Heard as Chinese, asked for or found: what still came in
+        // traditional characters is written as simplified below.
+        let chinese = language == "zh"
+            || (language == "auto"
+                && whisper_rs::get_lang_str(state.full_lang_id_from_state()) == Some("zh"));
 
         let eot = context.token_eot();
         let lines = state.as_iter().filter_map(|segment| {
@@ -1400,6 +1412,11 @@ impl Transcriber {
         // before it is said, and a caption that lights before the mouth
         // moves is the one thing a viewer notices first.
         let mut words: Vec<Word> = lines.into_iter().flat_map(|line| line.words).collect();
+        if chinese {
+            for word in &mut words {
+                word.text = crate::hans::simplified(&word.text);
+            }
+        }
         crate::words::settle(&mut words, &speech);
         Ok(captions(&words, Layout::default()))
     }

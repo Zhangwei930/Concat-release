@@ -66,6 +66,15 @@ Concat bundles two models:
   song's beats and downbeats. The licence text is in
   `src/crates/concat-speech/assets/beat-this/`.
 
+## Unicode's traditional-to-simplified Chinese table
+
+Chinese captions are written in simplified characters through a table in
+`src/crates/concat-speech/src/hans_table.rs`, made by
+`scripts/hans-table.swift` from the "Hant-Hans" transform of Unicode's
+CLDR and ICU data (https://unicode.org/cldr/, https://icu.unicode.org/,
+Copyright (c) 1991-2026 Unicode, Inc.), under the Unicode License v3
+(https://www.unicode.org/license.txt).
+
 ## Parakeet TDT 0.6B v3
 
 The fast captions model, for English and 24 other European languages, is
