@@ -422,6 +422,11 @@ fn segment_of(words: &[&Word], breaks: &[usize]) -> Segment {
 /// further than this, the voice detector missed a quiet word, and the
 /// recogniser's time stands.
 const MOST_LATER: f64 = 0.40;
+/// The furthest a word heard late after a pause is moved back to where
+/// its speech begins: further into the speech than this, what the
+/// detector heard first is more likely a breath or a sound than a word
+/// the recogniser timed late, and its time stands.
+const MOST_EARLIER: f64 = 0.50;
 /// The least a word moved on is held before the next may start, and the
 /// most of its own heard length it keeps.
 const LEAST_HELD: f64 = 0.02;
@@ -441,6 +446,12 @@ const NO_LENGTH: f64 = 0.02;
 /// A word moved more than [`MOST_LATER`] keeps its time - the detector
 /// missed it. A word moved on keeps up to [`KEEP_MOVED`] of its heard
 /// length before the next starts; the one before never runs past it.
+///
+/// After a pause a recogniser is late as often, too: whisper timed "我们"
+/// 0.40 s into the speech it began, the caption behind the voice. The
+/// first word heard in a stretch of speech, with nothing heard in the
+/// quiet before it, starts where the stretch does when it was heard up to
+/// [`MOST_EARLIER`] into it.
 /// `speech` is in order, in the words' seconds; with none, nothing moves.
 /// Words heard with no length are first given the voice they were said
 /// in (see [`give_length`]).
@@ -452,6 +463,8 @@ pub fn settle(words: &mut [Word], speech: &[(f64, f64)]) {
         while index < words.len() && words[index].start < gap_from {
             index += 1;
         }
+        // Whether a word was heard in the quiet before this stretch.
+        let heard_before = index < words.len() && words[index].start < from;
         let mut floor = from;
         while index < words.len() && words[index].start < from {
             let word = &mut words[index];
@@ -472,6 +485,15 @@ pub fn settle(words: &mut [Word], speech: &[(f64, f64)]) {
             word.end = word.end.max(floor + LEAST_HELD);
             floor += LEAST_HELD;
             index += 1;
+        }
+        // The stretch's first word, heard late after a pause.
+        if !heard_before
+            && let Some(word) = words.get_mut(index)
+            && word.start > from
+            && word.start < to
+            && word.start - from <= MOST_EARLIER
+        {
+            word.start = from;
         }
         gap_from = to;
     }
@@ -578,11 +600,43 @@ mod tests {
         assert!(times[1..5].windows(2).all(|pair| pair[0].1 == pair[1].0));
         let (two, one) = (times[1].1 - times[1].0, times[2].1 - times[2].0);
         assert!((two - 2.0 * one).abs() < 0.003, "by characters: {times:?}");
-        assert_eq!(times[5].0, 14.65);
+        assert_eq!(times[5].0, 14.6, "the next after the pause, with its voice");
         // With no voice there, the times stand.
         let mut alone = vec![word(5.0, 5.0, "嗯")];
         settle(&mut alone, &[(10.0, 11.0)]);
         assert_eq!((alone[0].start, alone[0].end), (5.0, 5.0));
+    }
+
+    /// The first word after a pause, heard 0.40 s into its speech, starts
+    /// where the speech does - "我们" at 12.10 s, not 12.50 s - and the
+    /// word before ends there; one heard further in than [`MOST_EARLIER`],
+    /// or after a word heard in the quiet before, keeps its time.
+    #[test]
+    fn a_word_heard_late_after_a_pause_starts_with_its_voice() {
+        let word = |start: f64, end: f64, text: &str| Word {
+            start,
+            end,
+            text: text.to_owned(),
+            confidence: 1.0,
+            keyword: false,
+        };
+        let speech = [(10.53, 11.93), (12.10, 13.60), (14.63, 17.15)];
+        let mut words = vec![
+            word(11.4, 12.5, "时候，"),
+            word(12.5, 13.0, "我们"),
+            word(13.0, 13.5, "只有"),
+            word(15.4, 15.9, "后来"),
+        ];
+        settle(&mut words, &speech);
+        let times: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
+        assert_eq!(times[1], (12.10, 13.0), "with its voice");
+        assert_eq!(times[0].1, 12.10, "the word before ends there");
+        assert_eq!(times[2].0, 13.0, "the rest as heard");
+        assert_eq!(times[3].0, 15.4, "0.77 s in, it stands");
+        // A word heard in the quiet before the stretch: none is pulled.
+        let mut words = vec![word(12.0, 12.05, "嗯"), word(12.5, 13.0, "我们")];
+        settle(&mut words, &[(12.10, 13.60)]);
+        assert_eq!(words[1].start, 12.5);
     }
 
     /// Chinese and Japanese have no spaces: their words are laid into a
