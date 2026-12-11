@@ -386,9 +386,23 @@ fn mix(seed: u64) -> u64 {
 /// `words`, timed in `old`, moved onto `new`: a word whose text is still
 /// there, in the same order among the others kept, keeps its times on its
 /// new characters; a word changed or gone loses them, and a word added has
-/// none. Words are what whitespace parts; a timed word is matched by its
-/// own characters in `old`.
+/// none. Words are [`word_spans`]'; a timed word is matched by its own
+/// characters in `old`, word for word or, where that keeps fewer -
+/// a timed word of two characters of Chinese, which are two words -
+/// character by character (see [`by_characters`]).
 pub fn realign_words(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
+    let by_words = by_words(old, words, new);
+    let by_characters = by_characters(old, words, new);
+    if by_characters.len() > by_words.len() {
+        by_characters
+    } else {
+        by_words
+    }
+}
+
+/// [`realign_words`] word for word: the longest run of the old words
+/// found in order among the new.
+fn by_words(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
     if words.is_empty() {
         return Vec::new();
     }
@@ -468,23 +482,144 @@ pub fn tidy_words(content: &str, words: &[TimedWord]) -> Vec<TimedWord> {
     out
 }
 
-/// The words of `text` as whitespace parts them, each with the characters
-/// it starts at and ends one past.
-pub fn word_spans(text: &str) -> Vec<(String, u32, u32)> {
+/// [`realign_words`] character by character: the longest run of the
+/// characters of the timed words found in order in `new`, and a word
+/// keeps its times where every character of it is found there, one after
+/// the next, and they are whole words of `new` - "home" in "home!" is a
+/// word changed, and loses them. Whitespace is passed over on both
+/// sides, so a sentence of Chinese with one character changed keeps the
+/// rest of its words.
+fn by_characters(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
+    let old_chars: Vec<char> = old.chars().collect();
+    // (character, its word) of the timed words; (character, its place)
+    // in the new text.
+    let heard: Vec<(char, usize)> = words
+        .iter()
+        .enumerate()
+        .flat_map(|(index, word)| {
+            let from = (word.from as usize).min(old_chars.len());
+            let to = (word.to as usize).clamp(from, old_chars.len());
+            old_chars[from..to].iter().map(move |c| (*c, index))
+        })
+        .filter(|(c, _)| !c.is_whitespace())
+        .collect();
+    let now: Vec<(char, u32)> = new
+        .chars()
+        .zip(0u32..)
+        .filter(|(c, _)| !c.is_whitespace())
+        .collect();
+    let (n, m) = (heard.len(), now.len());
+    // A title is a line or a few; a run past this is no title.
+    if n == 0 || m == 0 || n.saturating_mul(m) > 1 << 22 {
+        return Vec::new();
+    }
+    let at = |i: usize, j: usize| i * (m + 1) + j;
+    let mut longest = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            longest[at(i, j)] = if heard[i].0 == now[j].0 {
+                longest[at(i + 1, j + 1)] + 1
+            } else {
+                longest[at(i + 1, j)].max(longest[at(i, j + 1)])
+            };
+        }
+    }
+    // Where in `now` each timed character went, if it was found.
+    let mut found: Vec<Option<usize>> = vec![None; n];
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if heard[i].0 == now[j].0 {
+            found[i] = Some(j);
+            i += 1;
+            j += 1;
+        } else if longest[at(i + 1, j)] >= longest[at(i, j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let spans = word_spans(new);
+    let whole = |from: u32, to: u32| {
+        spans.iter().any(|(_, f, _)| *f == from) && spans.iter().any(|(_, _, t)| *t == to)
+    };
     let mut out = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let places: Option<Vec<usize>> = heard
+            .iter()
+            .zip(&found)
+            .filter(|((_, of), _)| *of == index)
+            .map(|(_, place)| *place)
+            .collect();
+        let Some(places) = places else {
+            continue;
+        };
+        let (Some(&first), Some(&last)) = (places.first(), places.last()) else {
+            continue;
+        };
+        let (from, to) = (now[first].1, now[last].1 + 1);
+        if places.windows(2).all(|pair| pair[1] == pair[0] + 1) && whole(from, to) {
+            out.push(TimedWord { from, to, ..*word });
+        }
+    }
+    out
+}
+
+/// Whether `c` is of a script written without spaces between its words:
+/// Chinese and Japanese ideographs, kana, and the full-width forms among
+/// them. Each of its letters is a word of its own in [`word_spans`]. The
+/// same set the speech crate lays captions by (its `words::tight`), which
+/// joins such words with nothing between; the two are kept alike.
+pub fn runs_together(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x3000..=0x303F // CJK punctuation
+            | 0x3040..=0x30FF // kana
+            | 0x3400..=0x4DBF // ideographs, extension A
+            | 0x4E00..=0x9FFF // ideographs
+            | 0xF900..=0xFAFF // compatibility ideographs
+            | 0xFF00..=0xFFEF // full-width forms
+            | 0x20000..=0x2FA1F // ideographs, the supplementary planes
+    )
+}
+
+/// The words of `text`, each with the characters it starts at and ends
+/// one past: what whitespace parts, and in a script written without
+/// spaces (see [`runs_together`]) each letter on its own, the
+/// punctuation after it with it - "大家好，" is three words, "好，" the
+/// last. So a caption of Chinese is timed, highlighted, split and
+/// corrected a character at a time, as one of English is a word at a
+/// time.
+pub fn word_spans(text: &str) -> Vec<(String, u32, u32)> {
+    let mut out: Vec<(String, u32, u32)> = Vec::new();
     let mut word = String::new();
     let mut from = 0u32;
     let mut count = 0u32;
+    // Whether the last word is a letter written without spaces, which
+    // punctuation straight after it joins.
+    let mut after_letter = false;
     for c in text.chars() {
         if c.is_whitespace() {
             if !word.is_empty() {
                 out.push((std::mem::take(&mut word), from, count));
+            }
+            after_letter = false;
+        } else if runs_together(c) && c.is_alphanumeric() {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut word), from, count));
+            }
+            out.push((c.to_string(), count, count + 1));
+            after_letter = true;
+        } else if after_letter && word.is_empty() && !c.is_alphanumeric() {
+            if let Some(last) = out.last_mut() {
+                last.0.push(c);
+                last.2 = count + 1;
             }
         } else {
             if word.is_empty() {
                 from = count;
             }
             word.push(c);
+            after_letter = false;
         }
         count += 1;
     }
@@ -836,6 +971,46 @@ mod tests {
         assert_eq!(spans, [(0.0, "so"), (1.0, "we"), (2.0, "went")]);
         assert_eq!(realign_words(old, &words, old), words, "unchanged");
         assert!(realign_words(old, &words, "").is_empty());
+    }
+
+    /// Chinese is a word a character, its punctuation with the one before
+    /// it; whitespace still parts the rest.
+    #[test]
+    fn a_script_written_without_spaces_is_a_word_a_character() {
+        let words: Vec<(String, u32, u32)> = word_spans("大家好，我用 Concat 剪辑。");
+        let words: Vec<(&str, u32, u32)> =
+            words.iter().map(|(w, f, t)| (w.as_str(), *f, *t)).collect();
+        assert_eq!(
+            words,
+            [
+                ("大", 0, 1),
+                ("家", 1, 2),
+                ("好，", 2, 4),
+                ("我", 4, 5),
+                ("用", 5, 6),
+                ("Concat", 7, 13),
+                ("剪", 14, 15),
+                ("辑。", 15, 17),
+            ]
+        );
+    }
+
+    /// A character corrected in Chinese leaves the others their times,
+    /// a word heard as two characters too.
+    #[test]
+    fn a_character_corrected_keeps_the_others_times() {
+        let word = |start: f64, from: u32, to: u32| TimedWord {
+            start,
+            end: start + 0.25,
+            from,
+            to,
+            keyword: false,
+        };
+        let each = [word(0.0, 0, 1), word(0.25, 1, 2), word(0.5, 2, 3)];
+        let kept = realign_words("大家好", &each, "大家号");
+        assert_eq!(kept, each[..2]);
+        let two = [word(0.0, 0, 2), word(0.5, 2, 3)];
+        assert_eq!(realign_words("大家好", &two, "大家号"), two[..1]);
     }
 
     #[test]

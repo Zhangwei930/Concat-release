@@ -151,19 +151,46 @@ impl Ed<'_> {
                     }
                 }
             }
-            // The top lane when nothing is on it and it is shown, so a
-            // timeline with an empty lane up there does not grow another.
+            // On the timeline of the clip they were heard in - which need
+            // not be the one showing - or with none the one showing. There,
+            // the highest shown caption lane of the same look with room for
+            // all of them, so captions placed a piece at a time - each clip
+            // of a rough cut after the other - are one lane; else the top
+            // lane when nothing is on it and it is shown, so a timeline
+            // with an empty lane up there does not grow another; else a
+            // new one on top.
             None => {
-                let sequence = self.showing()?;
-                let empty_top = lanes(self.d, sequence).last().copied().filter(|lane| {
+                let heard_in = cues
+                    .iter()
+                    .find_map(|cue| cue.heard)
+                    .and_then(|clip| self.d.items.get(clip))
+                    .map(|clip| clip.lane);
+                let sequence = match heard_in {
+                    Some(lane) => self.sequence_of(lane)?,
+                    None => self.showing()?,
+                };
+                let look = tidy_look(look);
+                let all = lanes(self.d, sequence);
+                let room = |lane: LaneId| {
+                    cues.iter()
+                        .filter(|cue| !cue.words.trim().is_empty())
+                        .all(|cue| is_free(self.d, lane, cue.start.max(Tick::ZERO), cue.len, &[]))
+                };
+                let alike = all.iter().rev().copied().find(|lane| {
+                    self.d
+                        .lanes
+                        .get(*lane)
+                        .is_some_and(|l| l.visible && l.captions.as_ref() == Some(&look))
+                        && room(*lane)
+                });
+                let empty_top = all.last().copied().filter(|lane| {
                     self.d.lanes.get(*lane).is_some_and(|l| l.visible)
                         && self.d.items.index().on_lane(*lane).next().is_none()
                 });
-                let lane = match empty_top {
+                let lane = match alike.or(empty_top) {
                     Some(lane) => lane,
                     None => self.new_lane(sequence, Stack::Top)?,
                 };
-                let look = tidy_look(look);
                 let set = look.clone();
                 self.d.lanes.update(lane, |l| l.captions = Some(set))?;
                 (lane, look)

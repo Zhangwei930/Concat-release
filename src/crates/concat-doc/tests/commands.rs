@@ -6,8 +6,8 @@
 //! it exactly.
 
 use concat_doc::commands::{
-    Applied, ClipMove, Command, CommandError, Cue, Edge, Framing, ItemPatch, KeyProperty, LaneFlag,
-    MaskNumber, RunStyle, placeholder, run, speed_from_decimal, speed_graph,
+    Applied, ClipMove, ClipRange, Command, CommandError, Cue, Edge, Framing, ItemPatch,
+    KeyProperty, LaneFlag, MaskNumber, RunStyle, placeholder, run, speed_from_decimal, speed_graph,
 };
 use concat_doc::model::{
     Background, BeatMarks, CaptionLook, Color, ColorRange, Content, Cover, Crop, Cutout,
@@ -565,6 +565,245 @@ fn clips_in_sequence_are_end_to_end() {
     assert_eq!(item(&h, made[1]).start, secs(3.0));
 }
 
+/// The moments chosen from a long recording, end to end as one step:
+/// each clip shows only its stretch of the file, and its trims pull the
+/// rest of the file back out. The cut is a timeline of its own, shown,
+/// and the recording's timeline is as it was: the recording is not heard
+/// under the cut, nor exported with it.
+#[test]
+fn clip_ranges_are_the_stretches_chosen_end_to_end() {
+    let mut h = project();
+    let talk = add_media(&mut h, video("talk", 60.0));
+    let other = add_media(&mut h, video("other", 20.0));
+    let recording = clip_at(&mut h, talk, 0.0);
+    let was = showing(&h);
+    let timelines = m(&h).sequences.len();
+    let range = |media: MediaId, from: f64, to: f64| ClipRange {
+        media,
+        from: secs(from),
+        to: secs(to),
+    };
+    let out = exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: vec![
+                range(talk, 30.0, 34.5),
+                range(other, 2.0, 5.0),
+                range(talk, 10.0, 12.0),
+            ],
+            start: secs(1.0),
+            lane: None,
+            ripple: false,
+        },
+    );
+    let made = out.selection.unwrap();
+    assert_eq!(out.created, Some(made[0].any()));
+    assert_eq!(
+        m(&h).sequences.len(),
+        timelines + 1,
+        "a timeline of its own"
+    );
+    let cut = showing(&h);
+    assert_ne!(cut, was, "shown");
+    assert_eq!(item(&h, made[0]).lane, lanes(&h)[0], "its lowest lane");
+    let on = |id: ItemId| m(&h).lanes.get(item(&h, id).lane).unwrap().sequence;
+    assert!(made.iter().all(|id| on(*id) == cut));
+    assert_eq!(on(recording), was);
+    assert_eq!(item(&h, recording).start, Tick::ZERO, "left as it was");
+    let shown: Vec<(Tick, TickLen, Tick, Tick)> = made
+        .iter()
+        .map(|id| {
+            let clip = item(&h, *id);
+            let Content::Media(cut) = &clip.content else {
+                panic!("a clip of a file")
+            };
+            let from = cut.time.source_of(clip.offset).unwrap();
+            (clip.start, clip.len, from, from + clip.len)
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (secs(1.0), len(4.5), secs(30.0), secs(34.5)),
+            (secs(5.5), len(3.0), secs(2.0), secs(5.0)),
+            (secs(8.5), len(2.0), secs(10.0), secs(12.0)),
+        ]
+    );
+    assert!(
+        made.iter()
+            .all(|id| item(&h, *id).lane == item(&h, made[0]).lane)
+    );
+    // The head pulled back out, opening the lane, shows the second
+    // before the stretch where the stretch started.
+    exec(
+        &mut h,
+        Command::TrimClip {
+            item: made[2],
+            edge: Edge::Head,
+            delta: dur(-1.0),
+            ripple: true,
+        },
+    );
+    let pulled = item(&h, made[2]);
+    assert_eq!(
+        (pulled.start, pulled.len, pulled.offset),
+        (secs(8.5), len(3.0), secs(9.0))
+    );
+    // On a lane named with ripple, they make room as a drop does.
+    let lane = item(&h, made[0]).lane;
+    let after = item(&h, made[1]);
+    let out = exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: vec![range(talk, 0.0, 2.0)],
+            start: secs(5.5),
+            lane: Some(lane),
+            ripple: true,
+        },
+    );
+    let new = item(&h, out.selection.unwrap()[0]);
+    assert_eq!((new.start, new.lane), (secs(5.5), lane));
+    assert_eq!(item(&h, made[1]).start, after.start + len(2.0));
+}
+
+/// On a lane named, a run lands together: where ripple makes room for
+/// all of it, there; where a clip across its start leaves none, on one
+/// new lane just above, and nothing on the lane moves.
+#[test]
+fn a_run_on_a_lane_named_lands_together() {
+    let mut h = project();
+    let talk = add_media(&mut h, video("talk", 60.0));
+    let range = |from: f64| ClipRange {
+        media: talk,
+        from: secs(from),
+        to: secs(from + 2.0),
+    };
+    let lane = lanes(&h)[0];
+    let lay = |at: f64| Command::AddClipRanges {
+        ranges: vec![range(0.0), range(10.0)],
+        start: secs(at),
+        lane: Some(lane),
+        ripple: true,
+    };
+    // 0-10 s and 10-12 s on the lane.
+    let long = created::<ItemId>(&exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: vec![ClipRange {
+                media: talk,
+                from: Tick::ZERO,
+                to: secs(10.0),
+            }],
+            start: Tick::ZERO,
+            lane: Some(lane),
+            ripple: false,
+        },
+    ));
+    let after = created::<ItemId>(&exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: vec![range(20.0)],
+            start: secs(10.0),
+            lane: Some(lane),
+            ripple: false,
+        },
+    ));
+    // At 2 s, inside the first: both up one lane, together; nothing moves.
+    let made = exec(&mut h, lay(2.0)).selection.unwrap();
+    let up = item(&h, made[0]).lane;
+    assert_ne!(up, lane);
+    assert_eq!(item(&h, made[1]).lane, up, "one lane for the run");
+    assert_eq!(
+        (item(&h, made[0]).start, item(&h, made[1]).start),
+        (secs(2.0), secs(4.0))
+    );
+    assert_eq!(item(&h, long).start, Tick::ZERO);
+    assert_eq!(
+        item(&h, after).start,
+        secs(10.0),
+        "not pushed for a run that went up"
+    );
+    // At 10 s, between them: on the lane, what follows moved by the run.
+    let made = exec(&mut h, lay(10.0)).selection.unwrap();
+    assert!(made.iter().all(|id| item(&h, *id).lane == lane));
+    assert_eq!(item(&h, after).start, secs(14.0));
+}
+
+/// With no lane named, a run is not laid where it can be neither seen
+/// nor heard: a hidden or muted lane is passed over for one that plays.
+#[test]
+fn a_run_with_no_lane_named_passes_over_hidden_and_muted_lanes() {
+    let mut h = project();
+    let a = add_media(&mut h, video("a", 2.0));
+    let all = lanes(&h);
+    for (lane, flag) in [(all[0], LaneFlag::Visible), (all[1], LaneFlag::Muted)] {
+        let value = flag == LaneFlag::Muted;
+        exec(&mut h, Command::SetTrackFlag { lane, flag, value });
+    }
+    let made = exec(
+        &mut h,
+        Command::AddClipsInSequence {
+            media: vec![a],
+            start: Tick::ZERO,
+            lane: None,
+            ripple: false,
+        },
+    )
+    .selection
+    .unwrap();
+    assert_eq!(item(&h, made[0]).lane, all[2]);
+}
+
+/// A range is the file's own moments: past its end is its end, and a
+/// still, a range past the file or an empty one is refused, changing
+/// nothing.
+#[test]
+fn clip_ranges_keep_inside_their_files() {
+    let mut h = project();
+    let talk = add_media(&mut h, video("talk", 60.0));
+    let photo = add_media(&mut h, still("photo"));
+    let add = |media: MediaId, from: f64, to: f64| Command::AddClipRanges {
+        ranges: vec![ClipRange {
+            media,
+            from: secs(from),
+            to: secs(to),
+        }],
+        start: Tick::ZERO,
+        lane: None,
+        ripple: false,
+    };
+    let out = exec(&mut h, add(talk, 58.0, 75.0));
+    let tail = item(&h, out.selection.unwrap()[0]);
+    assert_eq!((tail.offset, tail.len), (secs(58.0), len(2.0)));
+    let before = m(&h).items.len();
+    for (media, from, to, why) in [
+        (photo, 0.0, 2.0, "a still"),
+        (talk, 61.0, 63.0, "after the end"),
+        (talk, 12.0, 12.0, "empty"),
+        (talk, 14.0, 12.0, "backwards"),
+    ] {
+        let refused = try_exec(&mut h, add(media, from, to));
+        assert!(
+            matches!(refused, Err(CommandError::Refused(_))),
+            "{why}: {refused:?}"
+        );
+    }
+    let none = try_exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: Vec::new(),
+            start: Tick::ZERO,
+            lane: None,
+            ripple: false,
+        },
+    );
+    assert!(
+        matches!(none, Err(CommandError::Refused(_))),
+        "no ranges: {none:?}"
+    );
+    assert_eq!(m(&h).items.len(), before, "nothing was added");
+}
+
 #[test]
 fn a_title_lands_above_the_picture() {
     let mut h = project();
@@ -700,6 +939,49 @@ fn captions_take_an_empty_top_lane_before_making_one() {
         "a lane on top once it is not empty"
     );
     assert_eq!(lanes(&h).last(), Some(&second));
+}
+
+/// Captions placed a piece at a time in one look - each clip of a rough
+/// cut after the other - go on one lane where they fit; ones that would
+/// overlap them, or in another look, on a lane of their own.
+#[test]
+fn captions_placed_in_pieces_share_a_lane() {
+    let mut h = project();
+    let place = |h: &mut Hist, at: f64, look: &CaptionLook| -> LaneId {
+        created(&exec(
+            h,
+            Command::PlaceCaptions {
+                cues: vec![Cue {
+                    start: secs(at),
+                    len: len(1.0),
+                    words: "said".into(),
+                    times: Vec::new(),
+                    heard: None,
+                }],
+                look: look.clone(),
+                lane: None,
+            },
+        ))
+    };
+    let plain = CaptionLook::default();
+    let first = place(&mut h, 0.0, &plain);
+    let before = lanes(&h);
+    assert_eq!(
+        place(&mut h, 2.0, &plain),
+        first,
+        "the next piece, on the same lane"
+    );
+    assert_eq!(place(&mut h, 4.0, &plain), first);
+    assert_eq!(lanes(&h), before, "and no lane is made");
+    let over = place(&mut h, 2.5, &plain);
+    assert_ne!(over, first, "one that would overlap goes up");
+    let mut bold = CaptionLook::default();
+    bold.title.font_weight = 900.0;
+    let other = place(&mut h, 6.0, &bold);
+    assert!(
+        other != first && other != over,
+        "another look, its own lane"
+    );
 }
 
 #[test]

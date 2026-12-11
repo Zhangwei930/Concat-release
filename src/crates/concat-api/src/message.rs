@@ -256,6 +256,13 @@ pub enum Request {
         clip_id: String,
         /// What was heard, as [`Event::CaptionsDone`] gave it or corrected.
         segments: Vec<CaptionSegment>,
+        /// The second of the clip's file the segments' times count from,
+        /// as [`Event::CaptionsDone`] gave it: with it, a clip trimmed,
+        /// moved or re-timed since it was heard is captioned where it now
+        /// plays each moment. The clip's in-point as it is now when
+        /// absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_start: Option<f64>,
         /// "top", "middle" or "bottom"; bottom when absent.
         #[serde(default)]
         placement: Option<String>,
@@ -1219,6 +1226,11 @@ pub struct JobStatus {
     /// are not lost to it. Absent for every other job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segments: Option<Vec<CaptionSegment>>,
+    /// A finished transcription's [`Event::CaptionsDone`] `source_start`:
+    /// the second of the clip's file its segments count from. Absent for
+    /// every other job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_start: Option<f64>,
 }
 
 impl JobStatus {
@@ -1237,6 +1249,7 @@ impl JobStatus {
             height: None,
             error: None,
             segments: None,
+            source_start: None,
         }
     }
 }
@@ -1513,6 +1526,10 @@ pub enum Event {
         path: String,
         /// The clip that was heard.
         clip_id: String,
+        /// The second of the clip's file the segments' times count from:
+        /// where the window heard starts. Hand it to
+        /// [`Request::CaptionsPlace`] with the segments.
+        source_start: f64,
         /// What was heard, in order; empty when nothing was said.
         segments: Vec<CaptionSegment>,
     },

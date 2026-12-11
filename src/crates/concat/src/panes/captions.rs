@@ -24,7 +24,7 @@ use concat_doc::commands::{CaptionEdit, Command, Cue};
 use concat_doc::model::{ItemId, LaneId, Title};
 use concat_host::captions::{
     CAPTION_OFFSETS, CAPTION_SIZES, CaptionRow, Heard, HeardWord, caption_rows, heard_cues,
-    place_captions,
+    place_captions, played_in, shown,
 };
 
 use crate::doc_view::{self, Kind};
@@ -143,13 +143,15 @@ pub enum CaptionsMsg {
 }
 
 /// The clip a transcription is running over, as the finished segments
-/// need it: where it starts on the timeline and how fast it plays.
+/// need it: the clip as it played when the run began, and where in its
+/// file the window heard starts.
 #[derive(Clone, Debug)]
 struct Subject {
     /// The clip, which the captions are heard in.
     clip: Option<ItemId>,
-    start: f64,
-    speed: f64,
+    /// The second of the clip's file the window heard starts at, which
+    /// the heard times count from.
+    source_start: f64,
     /// The look chosen when the run began.
     look: (f64, f64),
     /// The transcriber model, and the thirty-second windows whisper reads
@@ -334,8 +336,26 @@ impl CaptionsPane {
                                     .collect(),
                             })
                             .collect();
-                        let cues: Vec<Cue> =
-                            heard_cues(&heard, subject.clip, subject.start, subject.speed);
+                        // The clip as it is now: moved, trimmed or
+                        // re-timed while it was heard, its captions go
+                        // where it now plays each moment heard, and only
+                        // those it still shows. Taken away, it has none.
+                        let Some(playing) = subject
+                            .clip
+                            .and_then(|id| studio.clip(&id.to_string()))
+                            .cloned()
+                        else {
+                            self.open = false;
+                            studio.notify(&t("captions.clipNoLongerTimeline"), true);
+                            return;
+                        };
+                        let cues: Vec<Cue> = heard_cues(
+                            &heard,
+                            subject.clip,
+                            &played_in(&playing, subject.source_start),
+                            shown(&playing),
+                        );
+                        let from = doc_view::start_s(&playing);
                         let count = cues.len();
                         let commands: Vec<Command> = place_captions(cues, look, base.as_ref())
                             .into_iter()
@@ -345,10 +365,7 @@ impl CaptionsPane {
                             log::info!("captions: placed none · nothing was said in the clip");
                             studio.notify(&t("captions.nothingSaidClip"), true);
                         } else {
-                            log::info!(
-                                "captions: placed {count} captions from {:.2} s",
-                                subject.start
-                            );
+                            log::info!("captions: placed {count} captions from {from:.2} s");
                             let _told = crate::studio::Asked::told();
                             studio.apply(Command::Batch { commands });
                             studio.notify(&tf("captions.addedCaptions", &[&count]), false);
@@ -804,7 +821,9 @@ impl CaptionsPane {
         let request = concat_speech::transcribe::TranscribeRequest {
             path: media.path.clone(),
             audio_stream: stream,
-            source_start: doc_view::in_point_s(&clip),
+            // From the window's low end, as the API hears it: a clip
+            // played backwards covers the source below its in-point.
+            source_start: doc_view::heard_from_s(&clip),
             window,
             model_id: model.clone(),
             language: (!concat_speech::transcribe::english_only(&model))
@@ -841,8 +860,7 @@ impl CaptionsPane {
         ]);
         self.subject = Some(Subject {
             clip: heard_in.and_then(|id| id.parse().ok()),
-            start: doc_view::start_s(&clip),
-            speed,
+            source_start: request.source_start,
             look: self.look(),
             model,
             windows,

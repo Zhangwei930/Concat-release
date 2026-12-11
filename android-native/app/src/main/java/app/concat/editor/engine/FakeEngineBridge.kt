@@ -335,11 +335,12 @@ class FakeEngineBridge(context: Context) : EngineBridge {
             var line = 0
             while (at < heard - 0.2) {
                 val end = min(heard, at + 2.0)
-                segments.put(JSONObject().put("start", from + at).put("end", from + end).put("text", FAKE_WORDS[line % FAKE_WORDS.size]))
+                segments.put(JSONObject().put("start", at).put("end", end).put("text", FAKE_WORDS[line % FAKE_WORDS.size]))
                 at = end
                 line++
             }
-            send(JSONObject().put("event", "captions.done").put("clipId", clipId).put("segments", segments))
+            // As the engine: times from the window's start, which it names.
+            send(JSONObject().put("event", "captions.done").put("clipId", clipId).put("sourceStart", from).put("segments", segments))
         }
         return JSONObject().put("job", job).put("path", path).put("output", "")
     }
@@ -349,7 +350,11 @@ class FakeEngineBridge(context: Context) : EngineBridge {
         val size = when (request.optString("size", "medium")) { "small" -> 0.045; "large" -> 0.09; else -> 0.065 }
         val offsetY = when (request.optString("placement", "bottom")) { "top" -> -0.35; "middle" -> 0.0; else -> 0.35 }
         val speed = clip.getDouble("speed")
-        val sourceStart = clip.getDouble("sourceStart")
+        // The heard times count from the request's sourceStart, the clip's
+        // in-point now when it names none; `at` is the file's second.
+        val inPoint = clip.getDouble("sourceStart")
+        val origin = if (request.has("sourceStart")) request.getDouble("sourceStart") else inPoint
+        val sourceStart = inPoint - origin
         var last: String? = null
         val segments = request.getJSONArray("segments").objectsList()
         if (segments.isEmpty()) return null

@@ -11,8 +11,8 @@ use concat_doc::commands::{
 };
 use concat_doc::file;
 use concat_doc::model::{
-    CaptionLook, Content, Item, ItemId, LaneId, Media, MediaId, MediaKind, Model, Size, SpeedPoint,
-    TimedWord,
+    CaptionLook, Content, Item, ItemId, LaneId, Media, MediaId, MediaKind, Model, SequenceId, Size,
+    SpeedPoint, TimedWord,
 };
 use concat_doc::{
     Budget, Document, Entry as Step, History, Origin, TICKS_PER_SECOND, Tick, TickDur, TickLen,
@@ -264,6 +264,37 @@ fn captions_placed_from_a_clip_are_heard_in_it_and_others_in_nothing() {
             seen(11.5, 12.5, "past it", None),
         ]
     );
+}
+
+/// Captions heard in a clip go on its timeline, whichever is showing:
+/// placed while a rough cut cut from it shows, they are not in the cut.
+#[test]
+fn captions_go_on_the_timeline_of_the_clip_they_were_heard_in() {
+    let (mut h, _, clip) = project();
+    let timeline_of = |h: &Hist, lane: LaneId| m(h).lanes.get(lane).unwrap().sequence;
+    let its = timeline_of(&h, item(&h, clip).lane);
+    let cut: SequenceId = created(&exec(&mut h, Command::AddTimeline));
+    // Showing it is the view's, no step to undo.
+    let shown = run(
+        h.current(),
+        &Command::SelectTimeline { sequence: cut },
+        Origin(0),
+    )
+    .unwrap_or_else(|e| panic!("refused: {e}"));
+    if let Some(commit) = shown.commit {
+        h.record(commit, Step::new(vec![], (), ())).unwrap();
+    }
+    assert_eq!(m(&h).view.showing, Some(cut), "another shows");
+    let lane: LaneId = created(&exec(
+        &mut h,
+        Command::PlaceCaptions {
+            cues: vec![cue(3.0, 4.0, "one two", Some(clip))],
+            look: CaptionLook::default(),
+            lane: None,
+        },
+    ));
+    assert_eq!(timeline_of(&h, lane), its);
+    assert_eq!(captions(&h, lane), [seen(3.0, 4.0, "one two", Some(clip))]);
 }
 
 #[test]

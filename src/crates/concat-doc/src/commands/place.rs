@@ -160,6 +160,29 @@ impl Ed<'_> {
         }
     }
 
+    /// The lowest lane free over a span that shows and sounds what is
+    /// put on it - not hidden, not muted, not a caption lane - or a new
+    /// one on top: where a run of footage goes when no lane is named, so
+    /// it is not laid where it can be neither seen nor heard.
+    pub(crate) fn first_free_playing(
+        &mut self,
+        sequence: SequenceId,
+        start: Tick,
+        len: TickLen,
+    ) -> Result<LaneId, CommandError> {
+        let free = lanes(self.d, sequence).into_iter().find(|lane| {
+            self.d
+                .lanes
+                .get(*lane)
+                .is_some_and(|lane| lane.visible && !lane.muted && lane.captions.is_none())
+                && is_free(self.d, *lane, start, len, &[])
+        });
+        match free {
+            Some(lane) => Ok(lane),
+            None => self.new_lane(sequence, Stack::Top),
+        }
+    }
+
     /// The first lane free over a span above the highest one with
     /// something in it there, or a new one on top.
     pub(crate) fn first_free_above(

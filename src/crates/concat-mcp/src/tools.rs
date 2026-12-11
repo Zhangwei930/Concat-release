@@ -289,8 +289,14 @@ pub fn catalogue() -> Vec<Tool> {
         command(
             "clips_add_sequence",
             "Place clips end to end",
-            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run; on a named lane, `ripple: true` makes room as a drop does. `createdId` is the last clip's id; `timeline_read` lists the rest.",
+            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run that is neither hidden nor muted; on a named lane the run lands there together, `ripple: true` making room for all of it, or on one new lane just above where a clip across `start` leaves none. `createdId` is the first clip's id; `timeline_read` lists the rest.",
             "addClipsInSequence",
+        ),
+        command(
+            "clips_add_ranges",
+            "Cut chosen moments into a rough cut",
+            "Lays stretches of files end to end from `start` seconds, in one undoable step: each of `ranges` is a `mediaId` from the bin and the seconds `from` and `to` of that file's own time, and becomes a clip showing only that stretch - its trims pull the rest of the file back out. This is how moments chosen from a long recording become a rough cut: hear the recording with `captions_transcribe` (for a clip that plays the whole file at its own pace, its times are the file's), choose whole answers by their words, and lay them here in the order the story wants. A `to` past the file's end is its end; a still, or a range empty or past its file, is refused and nothing is laid. With no `trackId` the cut is a new timeline of its own, which is then the one showing - the one `timeline_read` reads and `export_start` renders - while the recording's timeline stays as it was, so the recording is neither heard under the cut nor exported with it. On a named lane the run lands there together: with `ripple: true` what starts from `start` on moves right to make room for all of it; where a clip across `start` leaves no room, the whole run goes on one new lane just above and nothing moves. `createdId` is the first clip's id; `timeline_read` lists the rest.",
+            "addClipRanges",
         ),
         command(
             "clip_trim",
@@ -410,7 +416,7 @@ pub fn catalogue() -> Vec<Tool> {
         Tool {
             name: "captions_transcribe",
             title: "Hear what is said",
-            description: "Hears the speech in one clip (`clipId`: a video or sound clip) with a downloaded speech model (`model`: a transcriber id from `models_list`; `language` such as \"zh\" or \"en\", found by ear when absent), waits for it - up to `timeoutSeconds` (300 by default, 600 at most) - and returns what was said as `segments`: each with `start` and `end` in seconds of the clip's own sound, its `text`, and its `words`, each timed. The times are the speech's own, so captions laid from them meet the mouth in any video. Nothing is placed: read the words, correct any a segment got wrong (its `text` and its `words` together), then lay them with `captions_place`. If it is still running when the time is up, follow its `job` with `export_wait`.",
+            description: "Hears the speech in one clip (`clipId`: a video or sound clip) with a downloaded speech model (`model`: a transcriber id from `models_list`; `language` such as \"zh\" or \"en\", found by ear when absent; Chinese is written in simplified characters, or in traditional ones with \"zh-Hant\"), waits for it - up to `timeoutSeconds` (300 by default, 600 at most) - and returns what was said as `segments`: each with `start` and `end` in seconds of the clip's own sound, counted from `sourceStart` (the second of the clip's file the hearing began at), its `text`, and its `words`, each timed. The times are the speech's own, so captions laid from them meet the mouth in any video. Nothing is placed: read the words, correct any a segment got wrong (its `text` and its `words` together), then lay them with `captions_place`, handing it this `sourceStart`. If it is still running when the time is up, follow its `job` with `export_wait`.",
             read_only: true,
             destructive: false,
             idempotent: false,
@@ -419,7 +425,7 @@ pub fn catalogue() -> Vec<Tool> {
         method(
             "captions_place",
             "Place heard captions",
-            "Lays what `captions_transcribe` heard - or a corrected copy of its `segments` - on the timeline as captions over `clipId`, each line where it was said and each word timed, in one undo step. This is how spoken words become captions: their times come from the sound, not from a guess. `placement` \"top\", \"middle\" or \"bottom\" (bottom when absent), `size` \"small\", \"medium\" or \"large\", `style` a caption style id (\"concat.classic\" when absent).",
+            "Lays what `captions_transcribe` heard - or a corrected copy of its `segments` - on the timeline as captions over `clipId`, each line where it was said and each word timed, in one undo step. This is how spoken words become captions: their times come from the sound, not from a guess. Pass the `sourceStart` the transcription returned: then a clip trimmed, moved or re-timed since it was heard is captioned where it now plays each moment (without it the times count from the clip's in-point as it is now). `placement` \"top\", \"middle\" or \"bottom\" (bottom when absent), `size` \"small\", \"medium\" or \"large\", `style` a caption style id (\"concat.classic\" when absent).",
             "captions.place",
             Summary,
         ),
@@ -980,6 +986,7 @@ fn transcribe(
             "job": job,
             "clipId": clip,
             "state": "done",
+            "sourceStart": status.get("sourceStart").cloned().unwrap_or(Value::Null),
             "segments": status.get("segments").cloned().unwrap_or_else(|| json!([])),
         }))),
         "running" => Ok(Outcome::json(json!({
@@ -1225,6 +1232,10 @@ mod tests {
             (
                 "clips_add_sequence",
                 json!({ "path": "/tmp/Cut", "mediaIds": ["m1", "m2"], "start": 0.0 }),
+            ),
+            (
+                "clips_add_ranges",
+                json!({ "path": "/tmp/Cut", "ranges": [{ "mediaId": "m1", "from": 30.0, "to": 34.5 }, { "mediaId": "m1", "from": 10.0, "to": 12.0 }], "start": 0.0 }),
             ),
             (
                 "clip_masks",
