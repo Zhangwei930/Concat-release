@@ -405,9 +405,11 @@ pub enum Command {
         /// Where; below zero is zero.
         start: Tick,
     },
-    /// `addClipsInSequence`: several files end to end. On a lane named,
-    /// each lands as [`Command::AddClip`] lands one; with none, the run
-    /// goes on the lowest lane free for all of it, or a new one on top.
+    /// `addClipsInSequence`: several files end to end, on one lane. On a
+    /// lane named, the run lands there - with `ripple`, making room for
+    /// all of it - or, where that leaves no room, on one new lane just
+    /// above, moving nothing; with none, on the lowest lane free for all
+    /// of it that shows and sounds it, or a new one on top.
     AddClipsInSequence {
         /// The files, in order.
         media: Vec<MediaId>,
@@ -421,8 +423,9 @@ pub enum Command {
     /// `addClipRanges`: stretches of files end to end - the moments
     /// chosen from a long recording, as a rough cut. Each is a clip of
     /// its file showing only that stretch, its trims there to be pulled
-    /// back out; the run lands as [`Command::AddClipsInSequence`] lands
-    /// its files.
+    /// back out. With no lane named the cut is a new timeline of its
+    /// own, shown, apart from the recording; on a lane named the run
+    /// lands as [`Command::AddClipsInSequence`] lands its files.
     AddClipRanges {
         /// The stretches, in order.
         ranges: Vec<ClipRange>,

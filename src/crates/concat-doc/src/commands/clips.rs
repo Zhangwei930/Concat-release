@@ -168,7 +168,9 @@ impl Ed<'_> {
         self.lay_end_to_end(&pieces, start, lane, ripple)
     }
 
-    /// `addClipRanges`.
+    /// `addClipRanges`. With no lane named, the cut is a timeline of its
+    /// own, shown: apart from the recording it was cut from, so that is
+    /// neither heard under it nor exported with it.
     pub(crate) fn add_clip_ranges(
         &mut self,
         ranges: &[ClipRange],
@@ -180,14 +182,21 @@ impl Ed<'_> {
             .iter()
             .map(|range| Ok((range.media, Some(self.window(range)?))))
             .collect::<Result<Vec<_>, CommandError>>()?;
+        if pieces.is_empty() {
+            return Ok(());
+        }
+        if lane.is_none() {
+            self.add_timeline()?;
+        }
         self.lay_end_to_end(&pieces, start, lane, ripple)
     }
 
     /// Clips of files end to end from `start`, each the whole file or the
-    /// window of it given (see [`Ed::piece`]). On a lane named each lands
-    /// as `addClip` lands one; with none the run goes on the lowest lane
-    /// free for all of it, or a new one on top. The clips made are the
-    /// selection, the first of them the one created.
+    /// window of it given (see [`Ed::piece`]), all on one lane: the lane
+    /// named, as [`Ed::room_on`] finds room there, or with none the
+    /// lowest lane free for all of it that shows and sounds them (see
+    /// [`Ed::first_free_playing`]). The clips made are the selection, the
+    /// first of them the one created.
     fn lay_end_to_end(
         &mut self,
         pieces: &[(MediaId, Option<(Tick, TickLen)>)],
@@ -196,42 +205,67 @@ impl Ed<'_> {
         ripple: bool,
     ) -> Result<(), CommandError> {
         let mut at = floor_zero(start);
-        let mut made = Vec::new();
-        match lane {
-            Some(lane) => {
-                let sequence = self.sequence_of(lane)?;
-                for (file, window) in pieces {
-                    let item = self.piece(*file, *window, lane, at)?;
-                    let id = self.drop_on(sequence, item, ripple)?;
-                    let item = self.item(id)?;
-                    at = item.start + item.len;
-                    made.push(id);
-                }
-            }
+        let mut total = TickDur::ZERO;
+        for (file, window) in pieces {
+            let len = match window {
+                Some((_, len)) => *len,
+                None => length_of(&*self.media(*file)?),
+            };
+            total = total + len.dur();
+        }
+        let Some(total) = total.to_len() else {
+            return Ok(());
+        };
+        let lane = match lane {
+            Some(lane) => self.room_on(lane, at, total, ripple)?,
             None => {
                 let sequence = self.showing()?;
-                let mut total = TickDur::ZERO;
-                for (file, window) in pieces {
-                    let len = match window {
-                        Some((_, len)) => *len,
-                        None => length_of(&*self.media(*file)?),
-                    };
-                    total = total + len.dur();
-                }
-                let Some(total) = total.to_len() else {
-                    return Ok(());
-                };
-                let lane = self.first_free(sequence, at, total)?;
-                for (file, window) in pieces {
-                    let item = self.piece(*file, *window, lane, at)?;
-                    at += item.len;
-                    made.push(self.insert_item(item)?);
-                }
+                self.first_free_playing(sequence, at, total)?
             }
+        };
+        let mut made = Vec::new();
+        for (file, window) in pieces {
+            let item = self.piece(*file, *window, lane, at)?;
+            at += item.len;
+            made.push(self.insert_item(item)?);
         }
         self.out.created = made.first().map(|id| id.any());
         self.out.selection = Some(made);
         Ok(())
+    }
+
+    /// The lane a run of `len` from `start` lands on, asked for `lane`:
+    /// that lane where the run fits - with `ripple`, once what starts
+    /// from `start` on has moved right to make room for all of it - and
+    /// otherwise, moving nothing, one new lane just above it for the
+    /// whole run. Decided before anything moves, so a run that goes up
+    /// leaves the lane as it was.
+    fn room_on(
+        &mut self,
+        lane: LaneId,
+        start: Tick,
+        len: TickLen,
+        ripple: bool,
+    ) -> Result<LaneId, CommandError> {
+        let sequence = self.sequence_of(lane)?;
+        if is_free(self.d, lane, start, len, &[]) {
+            return Ok(lane);
+        }
+        // A clip across `start` stays where it is however far the rest
+        // moves, so no ripple makes room past it.
+        let across = self
+            .d
+            .items
+            .index()
+            .on_lane(lane)
+            .any(|(_, from, to)| from < start && to > start);
+        if ripple && !across {
+            self.ripple(lane, start, len.dur(), true, &[])?;
+            if is_free(self.d, lane, start, len, &[]) {
+                return Ok(lane);
+            }
+        }
+        self.new_lane(sequence, Stack::Above(lane))
     }
 
     /// `addTextClip`.
