@@ -289,8 +289,14 @@ pub fn catalogue() -> Vec<Tool> {
         command(
             "clips_add_sequence",
             "Place clips end to end",
-            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run; on a named lane, `ripple: true` makes room as a drop does. `createdId` is the last clip's id; `timeline_read` lists the rest.",
+            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run; on a named lane, `ripple: true` makes room as a drop does. `createdId` is the first clip's id; `timeline_read` lists the rest.",
             "addClipsInSequence",
+        ),
+        command(
+            "clips_add_ranges",
+            "Cut chosen moments into a rough cut",
+            "Lays stretches of files end to end from `start` seconds, in one undoable step: each of `ranges` is a `mediaId` from the bin and the seconds `from` and `to` of that file's own time, and becomes a clip showing only that stretch - its trims pull the rest of the file back out. This is how moments chosen from a long recording become a rough cut: hear the recording with `captions_transcribe` (for a clip that plays the whole file at its own pace, its times are the file's), choose whole answers by their words, and lay them here in the order the story wants. A `to` past the file's end is its end; a still, or a range empty or past its file, is refused and nothing is laid. With no `trackId` they go on the lowest lane free for the whole run; on a named lane, `ripple: true` makes room as a drop does. `createdId` is the first clip's id; `timeline_read` lists the rest.",
+            "addClipRanges",
         ),
         command(
             "clip_trim",
@@ -1225,6 +1231,10 @@ mod tests {
             (
                 "clips_add_sequence",
                 json!({ "path": "/tmp/Cut", "mediaIds": ["m1", "m2"], "start": 0.0 }),
+            ),
+            (
+                "clips_add_ranges",
+                json!({ "path": "/tmp/Cut", "ranges": [{ "mediaId": "m1", "from": 30.0, "to": 34.5 }, { "mediaId": "m1", "from": 10.0, "to": 12.0 }], "start": 0.0 }),
             ),
             (
                 "clip_masks",

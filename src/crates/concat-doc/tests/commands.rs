@@ -6,8 +6,8 @@
 //! it exactly.
 
 use concat_doc::commands::{
-    Applied, ClipMove, Command, CommandError, Cue, Edge, Framing, ItemPatch, KeyProperty, LaneFlag,
-    MaskNumber, RunStyle, placeholder, run, speed_from_decimal, speed_graph,
+    Applied, ClipMove, ClipRange, Command, CommandError, Cue, Edge, Framing, ItemPatch,
+    KeyProperty, LaneFlag, MaskNumber, RunStyle, placeholder, run, speed_from_decimal, speed_graph,
 };
 use concat_doc::model::{
     Background, BeatMarks, CaptionLook, Color, ColorRange, Content, Cover, Crop, Cutout,
@@ -563,6 +563,127 @@ fn clips_in_sequence_are_end_to_end() {
     );
     let made = out.selection.unwrap();
     assert_eq!(item(&h, made[1]).start, secs(3.0));
+}
+
+/// The moments chosen from a long recording, end to end as one step:
+/// each clip shows only its stretch of the file, and its trims pull the
+/// rest of the file back out.
+#[test]
+fn clip_ranges_are_the_stretches_chosen_end_to_end() {
+    let mut h = project();
+    let talk = add_media(&mut h, video("talk", 60.0));
+    let other = add_media(&mut h, video("other", 20.0));
+    let range = |media: MediaId, from: f64, to: f64| ClipRange {
+        media,
+        from: secs(from),
+        to: secs(to),
+    };
+    let out = exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: vec![
+                range(talk, 30.0, 34.5),
+                range(other, 2.0, 5.0),
+                range(talk, 10.0, 12.0),
+            ],
+            start: secs(1.0),
+            lane: None,
+            ripple: false,
+        },
+    );
+    let made = out.selection.unwrap();
+    assert_eq!(out.created, Some(made[0].any()));
+    let shown: Vec<(Tick, TickLen, Tick, Tick)> = made
+        .iter()
+        .map(|id| {
+            let clip = item(&h, *id);
+            let Content::Media(cut) = &clip.content else {
+                panic!("a clip of a file")
+            };
+            let from = cut.time.source_of(clip.offset).unwrap();
+            (clip.start, clip.len, from, from + clip.len)
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (secs(1.0), len(4.5), secs(30.0), secs(34.5)),
+            (secs(5.5), len(3.0), secs(2.0), secs(5.0)),
+            (secs(8.5), len(2.0), secs(10.0), secs(12.0)),
+        ]
+    );
+    assert!(
+        made.iter()
+            .all(|id| item(&h, *id).lane == item(&h, made[0]).lane)
+    );
+    // The head pulled back out, opening the lane, shows the second
+    // before the stretch where the stretch started.
+    exec(
+        &mut h,
+        Command::TrimClip {
+            item: made[2],
+            edge: Edge::Head,
+            delta: dur(-1.0),
+            ripple: true,
+        },
+    );
+    let pulled = item(&h, made[2]);
+    assert_eq!(
+        (pulled.start, pulled.len, pulled.offset),
+        (secs(8.5), len(3.0), secs(9.0))
+    );
+    // On a lane named with ripple, they make room as a drop does.
+    let lane = item(&h, made[0]).lane;
+    let after = item(&h, made[1]);
+    let out = exec(
+        &mut h,
+        Command::AddClipRanges {
+            ranges: vec![range(talk, 0.0, 2.0)],
+            start: secs(5.5),
+            lane: Some(lane),
+            ripple: true,
+        },
+    );
+    let new = item(&h, out.selection.unwrap()[0]);
+    assert_eq!((new.start, new.lane), (secs(5.5), lane));
+    assert_eq!(item(&h, made[1]).start, after.start + len(2.0));
+}
+
+/// A range is the file's own moments: past its end is its end, and a
+/// still, a range past the file or an empty one is refused, changing
+/// nothing.
+#[test]
+fn clip_ranges_keep_inside_their_files() {
+    let mut h = project();
+    let talk = add_media(&mut h, video("talk", 60.0));
+    let photo = add_media(&mut h, still("photo"));
+    let add = |media: MediaId, from: f64, to: f64| Command::AddClipRanges {
+        ranges: vec![ClipRange {
+            media,
+            from: secs(from),
+            to: secs(to),
+        }],
+        start: Tick::ZERO,
+        lane: None,
+        ripple: false,
+    };
+    let out = exec(&mut h, add(talk, 58.0, 75.0));
+    let tail = item(&h, out.selection.unwrap()[0]);
+    assert_eq!((tail.offset, tail.len), (secs(58.0), len(2.0)));
+    let before = m(&h).items.len();
+    for (media, from, to, why) in [
+        (photo, 0.0, 2.0, "a still"),
+        (talk, 61.0, 63.0, "after the end"),
+        (talk, 12.0, 12.0, "empty"),
+        (talk, 14.0, 12.0, "backwards"),
+    ] {
+        let refused = try_exec(&mut h, add(media, from, to));
+        assert!(
+            matches!(refused, Err(CommandError::Refused(_))),
+            "{why}: {refused:?}"
+        );
+    }
+    assert_eq!(m(&h).items.len(), before, "nothing was added");
 }
 
 #[test]

@@ -1607,6 +1607,20 @@ pub struct CaptionLook {
     pub offset_y: f64,
 }
 
+/// A stretch of a file to cut out for `addClipRanges`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipRange {
+    /// The file, from the bin.
+    pub media_id: String,
+    /// Where the stretch starts, in seconds of the file's own time.
+    pub from: f64,
+    /// Where it ends, in seconds of the file's own time; past the file's
+    /// end is its end.
+    pub to: f64,
+}
+
 /// One caption to place.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -1897,6 +1911,14 @@ pub enum Command {
     },
     AddClipsInSequence {
         media_ids: Vec<String>,
+        start: f64,
+        #[serde(default)]
+        track_id: Option<String>,
+        #[serde(default)]
+        ripple: bool,
+    },
+    AddClipRanges {
+        ranges: Vec<ClipRange>,
         start: f64,
         #[serde(default)]
         track_id: Option<String>,
@@ -2695,6 +2717,26 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
             ripple,
         } => D::AddClipsInSequence {
             media: ids(media_ids)?,
+            start: floored(start, "start")?,
+            lane: track_id.as_deref().map(id).transpose()?,
+            ripple: *ripple,
+        },
+        W::AddClipRanges {
+            ranges,
+            start,
+            track_id,
+            ripple,
+        } => D::AddClipRanges {
+            ranges: ranges
+                .iter()
+                .map(|range| {
+                    Ok(doc::ClipRange {
+                        media: id(&range.media_id)?,
+                        from: floored(range.from, "from")?,
+                        to: floored(range.to, "to")?,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
             start: floored(start, "start")?,
             lane: track_id.as_deref().map(id).transpose()?,
             ripple: *ripple,

@@ -9,15 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::id::TypedId;
 use crate::model::{
     Content, Effect, Enhanced, Entry, Item, ItemId, LaneId, Link, LinkKind, Media, MediaCut,
-    MediaId, MediaKind, Picture, ShapeStyle, Sound, Take, Title,
+    MediaId, MediaKind, Picture, SequenceId, ShapeStyle, Sound, Take, Title,
 };
 use crate::time::{Tick, TickDur, TickLen};
 
 use super::place::{Stack, is_free, lanes};
 use super::speed::{window_limits, with_in_point};
 use super::{
-    ClipMove, CommandError, Ed, Edge, FREEZE_LEN, MIN_LEN, MIN_TRANSITION, STILL_LEN, TITLE_LEN,
-    TRANSITION_LEN, first_line, refuse,
+    ClipMove, ClipRange, CommandError, Ed, Edge, FREEZE_LEN, MIN_LEN, MIN_TRANSITION, STILL_LEN,
+    TITLE_LEN, TRANSITION_LEN, first_line, refuse,
 };
 
 fn floor_zero(t: Tick) -> Tick {
@@ -53,17 +53,71 @@ impl Ed<'_> {
         Ok(item)
     }
 
-    /// `addClip`.
-    pub(crate) fn add_clip(
-        &mut self,
+    /// A clip of a file, not yet placed: the whole of it, or only the
+    /// window `(from, len)` of its own time, as trimming the whole down
+    /// to that window would leave it.
+    fn piece(
+        &self,
         media: MediaId,
+        window: Option<(Tick, TickLen)>,
         lane: LaneId,
         start: Tick,
+    ) -> Result<Item, CommandError> {
+        let mut item = self.cut(media, lane, start)?;
+        if let Some((from, len)) = window {
+            item.offset = from;
+            item.len = len;
+        }
+        Ok(item)
+    }
+
+    /// The window of its file a range asks for: where in the file it
+    /// starts, and how long it is. An end past the file's is the file's
+    /// end; a range of a still, one that starts past its file's end, and
+    /// one shorter than the shortest clip are refused.
+    fn window(&self, range: &ClipRange) -> Result<(Tick, TickLen), CommandError> {
+        let file = self.media(range.media)?;
+        let name = &file.name;
+        if !matches!(file.kind, MediaKind::Video | MediaKind::Audio) {
+            return refuse(&format!(
+                "{name} is a still: only a video or a recording has moments to cut out."
+            ));
+        }
+        let from = floor_zero(range.from);
+        let to = match file.length {
+            Some(length) => range.to.min(Tick::ZERO + length),
+            None => range.to,
+        };
+        let seconds = |t: Tick| t.display_seconds();
+        match TickLen::new(to.get() - from.get()).filter(|len| *len >= MIN_LEN) {
+            Some(len) => Ok((from, len)),
+            None if file
+                .length
+                .is_some_and(|length| from >= Tick::ZERO + length) =>
+            {
+                refuse(&format!(
+                    "{name} ends before {:.2} s, where a range of it starts.",
+                    seconds(from)
+                ))
+            }
+            None => refuse(&format!(
+                "The range {:.2}-{:.2} s of {name} is empty or too short to be a clip.",
+                seconds(range.from),
+                seconds(range.to)
+            )),
+        }
+    }
+
+    /// A clip dropped on its lane at its start: with `ripple` what it
+    /// would cover moves right to make room, and what it would still
+    /// cover sends it to a new lane just above.
+    fn drop_on(
+        &mut self,
+        sequence: SequenceId,
+        mut item: Item,
         ripple: bool,
     ) -> Result<ItemId, CommandError> {
-        let sequence = self.sequence_of(lane)?;
-        let start = floor_zero(start);
-        let mut item = self.cut(media, lane, start)?;
+        let (lane, start) = (item.lane, item.start);
         if !is_free(self.d, lane, start, item.len, &[]) {
             if ripple {
                 self.ripple(lane, start, item.len.dur(), true, &[])?;
@@ -73,6 +127,19 @@ impl Ed<'_> {
             }
         }
         self.insert_item(item)
+    }
+
+    /// `addClip`.
+    pub(crate) fn add_clip(
+        &mut self,
+        media: MediaId,
+        lane: LaneId,
+        start: Tick,
+        ripple: bool,
+    ) -> Result<ItemId, CommandError> {
+        let sequence = self.sequence_of(lane)?;
+        let item = self.cut(media, lane, floor_zero(start))?;
+        self.drop_on(sequence, item, ripple)
     }
 
     /// `addClipAtFirstFree`.
@@ -97,12 +164,45 @@ impl Ed<'_> {
         lane: Option<LaneId>,
         ripple: bool,
     ) -> Result<(), CommandError> {
+        let pieces: Vec<_> = media.iter().map(|file| (*file, None)).collect();
+        self.lay_end_to_end(&pieces, start, lane, ripple)
+    }
+
+    /// `addClipRanges`.
+    pub(crate) fn add_clip_ranges(
+        &mut self,
+        ranges: &[ClipRange],
+        start: Tick,
+        lane: Option<LaneId>,
+        ripple: bool,
+    ) -> Result<(), CommandError> {
+        let pieces = ranges
+            .iter()
+            .map(|range| Ok((range.media, Some(self.window(range)?))))
+            .collect::<Result<Vec<_>, CommandError>>()?;
+        self.lay_end_to_end(&pieces, start, lane, ripple)
+    }
+
+    /// Clips of files end to end from `start`, each the whole file or the
+    /// window of it given (see [`Ed::piece`]). On a lane named each lands
+    /// as `addClip` lands one; with none the run goes on the lowest lane
+    /// free for all of it, or a new one on top. The clips made are the
+    /// selection, the first of them the one created.
+    fn lay_end_to_end(
+        &mut self,
+        pieces: &[(MediaId, Option<(Tick, TickLen)>)],
+        start: Tick,
+        lane: Option<LaneId>,
+        ripple: bool,
+    ) -> Result<(), CommandError> {
         let mut at = floor_zero(start);
         let mut made = Vec::new();
         match lane {
             Some(lane) => {
-                for file in media {
-                    let id = self.add_clip(*file, lane, at, ripple)?;
+                let sequence = self.sequence_of(lane)?;
+                for (file, window) in pieces {
+                    let item = self.piece(*file, *window, lane, at)?;
+                    let id = self.drop_on(sequence, item, ripple)?;
                     let item = self.item(id)?;
                     at = item.start + item.len;
                     made.push(id);
@@ -111,15 +211,19 @@ impl Ed<'_> {
             None => {
                 let sequence = self.showing()?;
                 let mut total = TickDur::ZERO;
-                for file in media {
-                    total = total + length_of(&*self.media(*file)?).dur();
+                for (file, window) in pieces {
+                    let len = match window {
+                        Some((_, len)) => *len,
+                        None => length_of(&*self.media(*file)?),
+                    };
+                    total = total + len.dur();
                 }
                 let Some(total) = total.to_len() else {
                     return Ok(());
                 };
                 let lane = self.first_free(sequence, at, total)?;
-                for file in media {
-                    let item = self.cut(*file, lane, at)?;
+                for (file, window) in pieces {
+                    let item = self.piece(*file, *window, lane, at)?;
                     at += item.len;
                     made.push(self.insert_item(item)?);
                 }

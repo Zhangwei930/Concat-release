@@ -193,6 +193,18 @@ pub enum Framing {
     Fill,
 }
 
+/// A stretch of a file to cut out: `ClipRange`. Its own time from
+/// `from` to `to`, as the file plays at its own pace.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClipRange {
+    /// The file.
+    pub media: MediaId,
+    /// Where the stretch starts in the file.
+    pub from: Tick,
+    /// Where it ends in the file.
+    pub to: Tick,
+}
+
 /// One caption to place: `CaptionCue`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Cue {
@@ -399,6 +411,21 @@ pub enum Command {
     AddClipsInSequence {
         /// The files, in order.
         media: Vec<MediaId>,
+        /// Where the first starts.
+        start: Tick,
+        /// The lane, if one is named.
+        lane: Option<LaneId>,
+        /// On a named lane, make room.
+        ripple: bool,
+    },
+    /// `addClipRanges`: stretches of files end to end - the moments
+    /// chosen from a long recording, as a rough cut. Each is a clip of
+    /// its file showing only that stretch, its trims there to be pulled
+    /// back out; the run lands as [`Command::AddClipsInSequence`] lands
+    /// its files.
+    AddClipRanges {
+        /// The stretches, in order.
+        ranges: Vec<ClipRange>,
         /// Where the first starts.
         start: Tick,
         /// The lane, if one is named.
@@ -960,7 +987,7 @@ impl Command {
                 _ => "Edit",
             },
             Command::AddClip { .. } | Command::AddClipAtFirstFree { .. } => "Add clip",
-            Command::AddClipsInSequence { .. } => "Add clips",
+            Command::AddClipsInSequence { .. } | Command::AddClipRanges { .. } => "Add clips",
             Command::AddTextClip { .. } => "Add title",
             Command::AddShapeClip { .. } => "Add shape",
             Command::AddLayerClip { .. } => "Add layer",
@@ -1241,6 +1268,12 @@ impl Ed<'_> {
                 lane,
                 ripple,
             } => self.add_clips_in_sequence(media, *start, *lane, *ripple),
+            C::AddClipRanges {
+                ranges,
+                start,
+                lane,
+                ripple,
+            } => self.add_clip_ranges(ranges, *start, *lane, *ripple),
             C::AddTextClip {
                 start,
                 len,
