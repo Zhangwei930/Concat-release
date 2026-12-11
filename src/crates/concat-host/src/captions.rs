@@ -10,9 +10,9 @@
 //! however many there are, and one look the lane keeps, so restyling them
 //! all is one `SetCaptionLook` rather than an edit to every caption.
 
-use concat_doc::commands::{Command, Cue};
+use concat_doc::commands::{Command, Cue, played_at};
 use concat_doc::model::{
-    CaptionLook, Content, ItemId, LaneId, Model, SequenceId, TimedWord, Title, realign_words,
+    CaptionLook, Content, Item, ItemId, LaneId, Model, SequenceId, TimedWord, Title, realign_words,
     word_spans,
 };
 use concat_doc::{Tick, TickLen};
@@ -149,38 +149,60 @@ pub struct HeardWord {
     pub keyword: bool,
 }
 
-/// The cues for what was heard in a clip that starts at `clip_start` on
-/// the timeline and plays at `speed`: one a stretch, where it was said and
-/// never shorter than a word can be read, each word timed from the cue's
-/// start at the clip's speed. Stretches with no words are left out. A
-/// stretch whose text was corrected keeps the times of the words still
-/// in it. Each cue is heard in `clip`, when it is named, so it stays with
-/// the clip as the clip is edited.
-pub fn heard_cues(heard: &[Heard], clip: Option<ItemId>, clip_start: f64, speed: f64) -> Vec<Cue> {
-    let speed = if speed > 0.0 { speed } else { 1.0 };
+/// How a clip plays what was heard in it: the timeline second of the
+/// moment `seconds` into the window of its file that was heard, which
+/// starts `source_start` seconds into the file. Through the clip's time
+/// map, so a drawn speed times each word at the pace it plays at, not at
+/// the clip's average. `None` for an item that cuts no file.
+pub fn played_in(clip: &Item, source_start: f64) -> impl Fn(f64) -> Option<f64> + '_ {
+    move |seconds| played_at(clip, source_start + seconds)
+}
+
+/// The cues for what was heard in a clip, each moment of it on the
+/// timeline where `at` says the clip plays it (see [`played_in`]): one a
+/// stretch, where it was said and never shorter than a word can be
+/// read, each word timed from the cue's start. Stretches with no words,
+/// or that the clip does not play, are left out. A stretch whose text
+/// was corrected keeps the times of the words still in it. Each cue is
+/// heard in `clip`, when it is named, so it stays with the clip as the
+/// clip is edited.
+pub fn heard_cues(
+    heard: &[Heard],
+    clip: Option<ItemId>,
+    at: &dyn Fn(f64) -> Option<f64>,
+) -> Vec<Cue> {
     heard
         .iter()
         .filter(|stretch| !stretch.text.trim().is_empty())
         .filter_map(|stretch| {
-            let start = Tick::from_display_seconds((clip_start + stretch.start / speed).max(0.0))?;
-            let seconds = ((stretch.end - stretch.start) / speed).max(SHORTEST);
+            let (from, to) = (at(stretch.start)?, at(stretch.end)?);
+            // A clip played backwards plays the stretch's end first.
+            let (low, high) = (from.min(to), from.max(to));
+            let start = Tick::from_display_seconds(low.max(0.0))?;
+            let seconds = (high - low).max(SHORTEST);
             let len = TickLen::try_from(Tick::from_display_seconds(seconds)?.get()).ok()?;
             let text = stretch.text.trim();
             Some(Cue {
                 start,
                 len,
                 words: text.to_owned(),
-                times: timed(stretch, text, speed),
+                times: timed(stretch, text, at, start.display_seconds()),
                 heard: clip,
             })
         })
         .collect()
 }
 
-/// A stretch's words timed from its start on the timeline at `speed`,
-/// over the characters of `text`: the words as heard, laid end to end
-/// with a space between, moved onto `text` where it was corrected.
-fn timed(stretch: &Heard, text: &str, speed: f64) -> Vec<TimedWord> {
+/// A stretch's words timed from `cue_start` on the timeline, each moment
+/// where `at` plays it, over the characters of `text`: the words as
+/// heard, laid end to end with a space between, moved onto `text` where
+/// it was corrected.
+fn timed(
+    stretch: &Heard,
+    text: &str,
+    at: &dyn Fn(f64) -> Option<f64>,
+    cue_start: f64,
+) -> Vec<TimedWord> {
     let mut joined = String::new();
     let mut words = Vec::with_capacity(stretch.words.len());
     let mut count = 0u32;
@@ -189,18 +211,21 @@ fn timed(stretch: &Heard, text: &str, speed: f64) -> Vec<TimedWord> {
         if said.is_empty() || !word.start.is_finite() || !word.end.is_finite() {
             continue;
         }
+        let (Some(from), Some(to)) = (at(word.start), at(word.end)) else {
+            continue;
+        };
         if !joined.is_empty() {
             joined.push(' ');
             count += 1;
         }
-        let from = count;
+        let first = count;
         joined.push_str(said);
         count += said.chars().count() as u32;
-        let start = ((word.start - stretch.start) / speed).max(0.0);
+        let start = (from.min(to) - cue_start).max(0.0);
         words.push(TimedWord {
             start,
-            end: ((word.end - stretch.start) / speed).max(start),
-            from,
+            end: (from.max(to) - cue_start).max(start),
+            from: first,
             to: count,
             keyword: word.keyword,
         });
@@ -358,13 +383,93 @@ mod tests {
         concat_doc::TickDur::from(len).display_seconds()
     }
 
+    /// A clip at `start` on the timeline playing its window at `speed`.
+    fn steady(start: f64, speed: f64) -> impl Fn(f64) -> Option<f64> {
+        move |seconds| Some(start + seconds / speed)
+    }
+
+    /// On a drawn speed each caption, and each of its words, starts where
+    /// the clip plays the moment it was said - not where the clip's
+    /// average pace would put it, up to a second off on this curve.
+    #[test]
+    fn on_a_drawn_speed_each_word_lands_where_the_clip_plays_it() {
+        use concat_doc::model::SpeedPoint;
+        let mut doc = Doc::new();
+        let media = doc.media(crate::test_doc::video("talk.mp4", 10.0));
+        let clip = doc.item(Command::AddClipAtFirstFree {
+            media,
+            start: crate::test_doc::at(2.0),
+        });
+        let point = |at: f64, speed: f64| SpeedPoint {
+            at,
+            speed,
+            slope: None,
+        };
+        doc.apply(Command::SetClipSpeedCurve {
+            item: clip,
+            curve: Some(vec![point(0.0, 0.5), point(0.5, 2.0), point(1.0, 1.0)]),
+            ripple: false,
+        });
+        let item = (**doc.model().items.get(clip).expect("the clip")).clone();
+        let Content::Media(cut) = &item.content else {
+            panic!("a cut")
+        };
+        let source_start = cut
+            .time
+            .source_of(item.offset)
+            .expect("its in-point")
+            .display_seconds();
+        let word = |start: f64, end: f64, text: &str| HeardWord {
+            start,
+            end,
+            text: text.to_owned(),
+            keyword: false,
+        };
+        let said = [
+            Heard {
+                words: vec![word(1.0, 1.4, "we"), word(1.6, 2.0, "began")],
+                ..heard(1.0, 2.0, "we began")
+            },
+            Heard {
+                words: vec![word(4.0, 4.5, "then"), word(5.2, 6.0, "sped")],
+                ..heard(4.0, 6.0, "then sped")
+            },
+            Heard {
+                words: vec![word(8.5, 9.0, "and"), word(9.2, 9.8, "stopped")],
+                ..heard(8.5, 9.8, "and stopped")
+            },
+        ];
+        let cues = heard_cues(&said, Some(clip), &played_in(&item, source_start));
+        assert_eq!(cues.len(), 3);
+        // The source second the clip shows at a timeline second.
+        let shows = |seconds: f64| {
+            let content = item.offset + (crate::test_doc::at(seconds) - item.start);
+            cut.time
+                .source_of(content)
+                .expect("in the clip")
+                .display_seconds()
+                - source_start
+        };
+        for (cue, stretch) in cues.iter().zip(&said) {
+            let start = cue.start.display_seconds();
+            assert!(
+                (shows(start) - stretch.start).abs() < 0.01,
+                "{} starts off the mouth",
+                cue.words
+            );
+            for (timed, heard) in cue.times.iter().zip(&stretch.words) {
+                let off = shows(start + timed.start) - heard.start;
+                assert!(off.abs() < 0.01, "{:?} is {off} s off", heard.text);
+            }
+        }
+    }
+
     #[test]
     fn a_stretch_lands_where_it_was_said_at_the_clips_speed() {
         let cues = heard_cues(
             &[heard(2.0, 4.0, " hello "), heard(5.0, 5.05, "hi")],
             None,
-            10.0,
-            2.0,
+            &steady(10.0, 2.0),
         );
         assert_eq!(cues[0].start.display_seconds(), 11.0);
         assert_eq!(secs(cues[0].len), 1.0);
@@ -391,7 +496,7 @@ mod tests {
             ],
             ..heard(2.0, 5.0, "we went home.")
         };
-        let cues = heard_cues(std::slice::from_ref(&stretch), None, 10.0, 2.0);
+        let cues = heard_cues(std::slice::from_ref(&stretch), None, &steady(10.0, 2.0));
         let times: Vec<(f64, f64, u32, u32)> = cues[0]
             .times
             .iter()
@@ -405,14 +510,14 @@ mod tests {
             text: "we walked home.".to_owned(),
             ..stretch
         };
-        let cues = heard_cues(&[corrected], None, 10.0, 2.0);
+        let cues = heard_cues(&[corrected], None, &steady(10.0, 2.0));
         let kept: Vec<(u32, u32)> = cues[0].times.iter().map(|w| (w.from, w.to)).collect();
         assert_eq!(kept, [(0, 2), (10, 15)]);
     }
 
     #[test]
     fn a_stretch_with_no_words_is_left_out() {
-        assert!(heard_cues(&[heard(0.0, 1.0, "   ")], None, 0.0, 1.0).is_empty());
+        assert!(heard_cues(&[heard(0.0, 1.0, "   ")], None, &steady(0.0, 1.0)).is_empty());
         assert!(place_captions(Vec::new(), (0.0, 0.05), None).is_none());
     }
 
@@ -431,8 +536,7 @@ mod tests {
                 heard(4.0, 5.0, "three"),
             ],
             None,
-            0.0,
-            1.0,
+            &steady(0.0, 1.0),
         );
         let command = place_captions(cues, (CAPTION_OFFSETS[0], CAPTION_SIZES[1]), None)
             .expect("words to place");

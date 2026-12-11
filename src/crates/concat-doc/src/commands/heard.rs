@@ -173,6 +173,19 @@ fn content_of(map: &TimeMap, s: f64) -> Option<f64> {
     }
 }
 
+/// The timeline second at which `clip` plays the moment `source` seconds
+/// into its file, through its time map: on a drawn speed too, whose pace
+/// changes inside a caption, where one average pace would put the words
+/// off the mouth. Past the clip's window at the pace of its end stretch,
+/// as [`content_of`] reads it. `None` for a clip that cuts no file, or a
+/// map this build cannot read.
+pub fn played_at(clip: &Item, source: f64) -> Option<f64> {
+    let tps = TICKS_PER_SECOND as f64;
+    let content = content_of(map_of(clip)?, source * tps)?;
+    let at = timeline_at(clip, content) / tps;
+    at.is_finite().then_some(at)
+}
+
 /// Where a clip plays a caption's whole content: the timeline ticks of
 /// its first and last moment, earlier first.
 fn span_on(clip: &Item, heard: &Heard) -> Option<(f64, f64)> {

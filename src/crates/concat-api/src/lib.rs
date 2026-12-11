@@ -1402,7 +1402,7 @@ impl Api {
         segments: &[CaptionSegment],
         layout: CaptionLayout<'_>,
     ) -> Result<EditorView, ApiError> {
-        use concat_host::captions::{Heard, HeardWord, heard_cues, place_captions};
+        use concat_host::captions::{Heard, HeardWord, heard_cues, place_captions, played_in};
         let (offset, font_size) = caption_look(layout.placement, layout.size)?;
         let style = match layout.style {
             None => concat_host::caption_styles::classic().clone(),
@@ -1414,11 +1414,18 @@ impl Api {
         };
         let split = style.layout.with(caption_layout_change(layout.layout)?);
         let base = style.title(font_size);
-        let (start, speed) = {
+        // The clip as it plays now, and where in its file the window it
+        // was heard over starts: each moment heard goes where the clip's
+        // time map plays it, a drawn speed's too.
+        let (item, source_start) = {
             let session = self.session(path)?;
-            let clip = facts(&session.document(), clip_id)?;
-            (clip.start, clip.speed)
+            let document = session.document();
+            let clip = facts(&document, clip_id)?;
+            let item = document.items.get(clip.id).map(|item| (**item).clone());
+            (item, clip.source_start)
         };
+        let item =
+            item.ok_or_else(|| ApiError::invalid(format!("no clip {clip_id} on the timeline")))?;
         // `facts` has read the id: the captions are heard in that clip.
         let clip: Option<ItemId> = clip_id.parse().ok();
         let heard: Vec<Heard> = resplit(segments, split)
@@ -1440,9 +1447,11 @@ impl Api {
             })
             .collect();
         let look = (offset, font_size * style.size);
-        let Some(command) =
-            place_captions(heard_cues(&heard, clip, start, speed), look, Some(&base))
-        else {
+        let Some(command) = place_captions(
+            heard_cues(&heard, clip, &played_in(&item, source_start)),
+            look,
+            Some(&base),
+        ) else {
             return Err(ApiError::invalid("there are no words to place"));
         };
         self.apply_doc(path, command)

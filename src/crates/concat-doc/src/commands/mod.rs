@@ -65,6 +65,7 @@ use crate::table::TableError;
 use crate::time::{Tick, TickDur, TickLen};
 
 pub use captions::{CaptionEdit, caption_matches};
+pub use heard::played_at;
 pub use speed::{speed_from_decimal, speed_graph};
 
 /// The shortest a trim, a split or a speed change leaves a clip: a

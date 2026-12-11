@@ -21,10 +21,10 @@ use std::sync::Arc;
 
 use concat_core::Halt;
 use concat_doc::commands::{CaptionEdit, Command, Cue};
-use concat_doc::model::{ItemId, LaneId, Title};
+use concat_doc::model::{Item, ItemId, LaneId, Title};
 use concat_host::captions::{
     CAPTION_OFFSETS, CAPTION_SIZES, CaptionRow, Heard, HeardWord, caption_rows, heard_cues,
-    place_captions,
+    place_captions, played_in,
 };
 
 use crate::doc_view::{self, Kind};
@@ -143,13 +143,16 @@ pub enum CaptionsMsg {
 }
 
 /// The clip a transcription is running over, as the finished segments
-/// need it: where it starts on the timeline and how fast it plays.
+/// need it: the clip as it played when the run began, and where in its
+/// file the window heard starts.
 #[derive(Clone, Debug)]
 struct Subject {
     /// The clip, which the captions are heard in.
     clip: Option<ItemId>,
-    start: f64,
-    speed: f64,
+    /// The clip as it was: its time map plays each moment heard, a drawn
+    /// speed's at the pace it is drawn at.
+    playing: Item,
+    source_start: f64,
     /// The look chosen when the run began.
     look: (f64, f64),
     /// The transcriber model, and the thirty-second windows whisper reads
@@ -334,8 +337,11 @@ impl CaptionsPane {
                                     .collect(),
                             })
                             .collect();
-                        let cues: Vec<Cue> =
-                            heard_cues(&heard, subject.clip, subject.start, subject.speed);
+                        let cues: Vec<Cue> = heard_cues(
+                            &heard,
+                            subject.clip,
+                            &played_in(&subject.playing, subject.source_start),
+                        );
                         let count = cues.len();
                         let commands: Vec<Command> = place_captions(cues, look, base.as_ref())
                             .into_iter()
@@ -347,7 +353,7 @@ impl CaptionsPane {
                         } else {
                             log::info!(
                                 "captions: placed {count} captions from {:.2} s",
-                                subject.start
+                                doc_view::start_s(&subject.playing)
                             );
                             let _told = crate::studio::Asked::told();
                             studio.apply(Command::Batch { commands });
@@ -841,8 +847,8 @@ impl CaptionsPane {
         ]);
         self.subject = Some(Subject {
             clip: heard_in.and_then(|id| id.parse().ok()),
-            start: doc_view::start_s(&clip),
-            speed,
+            source_start: request.source_start,
+            playing: clip,
             look: self.look(),
             model,
             windows,
