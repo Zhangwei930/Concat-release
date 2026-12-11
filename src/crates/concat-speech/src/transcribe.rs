@@ -1413,9 +1413,7 @@ impl Transcriber {
         // moves is the one thing a viewer notices first.
         let mut words: Vec<Word> = lines.into_iter().flat_map(|line| line.words).collect();
         if chinese {
-            for word in &mut words {
-                word.text = crate::hans::simplified(&word.text);
-            }
+            crate::hans::as_written(&mut words);
         }
         crate::words::settle(&mut words, &speech);
         Ok(captions(&words, Layout::default()))
