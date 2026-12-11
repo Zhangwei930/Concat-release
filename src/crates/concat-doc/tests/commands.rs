@@ -941,6 +941,49 @@ fn captions_take_an_empty_top_lane_before_making_one() {
     assert_eq!(lanes(&h).last(), Some(&second));
 }
 
+/// Captions placed a piece at a time in one look - each clip of a rough
+/// cut after the other - go on one lane where they fit; ones that would
+/// overlap them, or in another look, on a lane of their own.
+#[test]
+fn captions_placed_in_pieces_share_a_lane() {
+    let mut h = project();
+    let place = |h: &mut Hist, at: f64, look: &CaptionLook| -> LaneId {
+        created(&exec(
+            h,
+            Command::PlaceCaptions {
+                cues: vec![Cue {
+                    start: secs(at),
+                    len: len(1.0),
+                    words: "said".into(),
+                    times: Vec::new(),
+                    heard: None,
+                }],
+                look: look.clone(),
+                lane: None,
+            },
+        ))
+    };
+    let plain = CaptionLook::default();
+    let first = place(&mut h, 0.0, &plain);
+    let before = lanes(&h);
+    assert_eq!(
+        place(&mut h, 2.0, &plain),
+        first,
+        "the next piece, on the same lane"
+    );
+    assert_eq!(place(&mut h, 4.0, &plain), first);
+    assert_eq!(lanes(&h), before, "and no lane is made");
+    let over = place(&mut h, 2.5, &plain);
+    assert_ne!(over, first, "one that would overlap goes up");
+    let mut bold = CaptionLook::default();
+    bold.title.font_weight = 900.0;
+    let other = place(&mut h, 6.0, &bold);
+    assert!(
+        other != first && other != over,
+        "another look, its own lane"
+    );
+}
+
 #[test]
 fn captions_go_on_a_caption_lane_in_its_look() {
     let mut h = project();
