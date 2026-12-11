@@ -147,7 +147,8 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("ko", "한국어"),
     ("am", "አማርኛ"),
     ("km", "ខ្មែរ"),
-    ("zh", "中文"),
+    ("zh", "中文（简体）"),
+    ("zh-Hant", "中文（繁體）"),
     ("ja", "日本語"),
     ("yue", "粵語"),
 ];
@@ -1136,6 +1137,10 @@ impl Transcriber {
             return Err("nothing to transcribe: the clip covers no time".into());
         }
         let asked = asked_language(request.language.as_deref())?;
+        // Chinese asked for in traditional characters is whisper's "zh",
+        // written in them.
+        let traditional = asked == Some(TRADITIONAL);
+        let asked = asked.map(whisper_code);
         // Before anything of ggml's runs - Silero's context below included.
         // On the shared x86_64 Windows and Linux builds ggml has no devices
         // until this loads them, and whisper_vad_init asserts on the CPU
@@ -1274,7 +1279,11 @@ impl Transcriber {
         // in traditional ones: told so by a line of them before the speech
         // (see crate::hans).
         if language == "zh" {
-            params.set_initial_prompt(crate::hans::PROMPT);
+            params.set_initial_prompt(if traditional {
+                crate::hans::PROMPT_TRADITIONAL
+            } else {
+                crate::hans::PROMPT
+            });
         }
         params.set_print_special(false);
         params.set_print_progress(false);
@@ -1413,7 +1422,7 @@ impl Transcriber {
         // moves is the one thing a viewer notices first.
         let mut words: Vec<Word> = lines.into_iter().flat_map(|line| line.words).collect();
         if chinese {
-            crate::hans::as_written(&mut words);
+            crate::hans::as_written(&mut words, traditional);
         }
         crate::words::settle(&mut words, &speech);
         Ok(captions(&words, Layout::default()))
@@ -1848,6 +1857,16 @@ fn keep_segment(start: f64, end: f64, text: String) -> Option<Segment> {
 /// and whisper.cpp's defaults.
 const NO_SPEECH_THOLD: f32 = 0.6;
 const LOGPROB_THOLD: f32 = -1.0;
+
+/// Chinese in traditional characters: offered beside whisper's own
+/// languages, and heard as its Chinese ([`whisper_code`]).
+const TRADITIONAL: &str = "zh-Hant";
+
+/// The code whisper takes for a language of [`LANGUAGES`]: its own, but
+/// Chinese in traditional characters' ([`TRADITIONAL`]), which is "zh".
+fn whisper_code(code: &'static str) -> &'static str {
+    if code == TRADITIONAL { "zh" } else { code }
+}
 
 /// The language asked for, as the code in [`LANGUAGES`]; `None` for none,
 /// "" or "auto", which leave it to be heard. A code whisper does not know
@@ -2350,16 +2369,21 @@ mod tests {
     /// code whisper takes.
     #[test]
     fn every_whisper_language_is_offered_once() {
-        let mut codes: Vec<&str> = LANGUAGES.iter().map(|(code, _)| *code).collect();
+        let mut codes: Vec<&str> = LANGUAGES
+            .iter()
+            .map(|(code, _)| *code)
+            .filter(|code| *code != TRADITIONAL)
+            .collect();
         for code in &codes {
             assert!(
                 whisper_rs::get_lang_id(code).is_some(),
                 "whisper does not know {code}"
             );
         }
+        assert!(whisper_rs::get_lang_id(whisper_code(TRADITIONAL)).is_some());
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), LANGUAGES.len());
+        assert_eq!(codes.len() + 1, LANGUAGES.len(), "and traditional Chinese");
         assert_eq!(codes.len() as i32, whisper_rs::get_lang_max_id() + 1);
         assert!(LANGUAGES.iter().all(|(_, name)| !name.trim().is_empty()));
     }
@@ -2372,6 +2396,9 @@ mod tests {
         assert_eq!(asked_language(Some("id")), Ok(Some("id")));
         assert_eq!(asked_language(Some(" ID ")), Ok(Some("id")));
         assert!(asked_language(Some("klingon")).is_err());
+        assert_eq!(asked_language(Some("zh-hant")), Ok(Some(TRADITIONAL)));
+        assert_eq!(whisper_code(TRADITIONAL), "zh");
+        assert_eq!(whisper_code("zh"), "zh");
         assert!(english_only("base.en"));
         assert!(!english_only("small"));
     }

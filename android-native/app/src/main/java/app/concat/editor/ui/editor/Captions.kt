@@ -88,6 +88,7 @@ val CAPTION_LANGUAGES: List<Pair<String?, Int>> = listOf(
     "de" to R.string.phoneCaptions_german, "pt" to R.string.speech_portuguese, "it" to R.string.speech_italian, "nl" to R.string.phoneCaptions_dutch,
     "ar" to R.string.phoneCaptions_arabic, "hi" to R.string.speech_hindi, "ur" to R.string.phoneCaptions_urdu, "tr" to R.string.phoneCaptions_turkish,
     "ru" to R.string.phoneCaptions_russian, "ja" to R.string.speech_japanese, "ko" to R.string.phoneCaptions_korean, "zh" to R.string.speech_chinese,
+    "zh-Hant" to R.string.phoneCaptions_chineseTraditional,
 )
 
 enum class CaptionsStep { Setup, Hearing, Review }

@@ -10,7 +10,8 @@
 //
 // The transform's data is Unicode's (the Unicode License v3; see
 // THIRD_PARTY_NOTICES.md). A character it writes as several, or leaves as
-// it is, is not in the table.
+// it is, is not in the table; nor is one simplified Chinese writes too
+// (`kept`), which the transform would change in text already simplified.
 
 import Foundation
 
@@ -21,11 +22,29 @@ let ranges: [ClosedRange<UInt32>] = [
     0x20000...0x2FA1F, // ideographs, the supplementary planes
 ]
 
+// Characters simplified Chinese writes as they are, which the transform
+// would change anyway: in some words only (乾隆, 著作, 狼藉, 夥颐 - the
+// words where they are traditional are concat-speech's phrases), in all
+// of them (俱乐部, 姊妹, 摔跤, 大阪, 哪吒), or backwards (苎 is the
+// simplified form of 苧).
+let kept: Set<UInt32> = [
+    0x4E7E, // 乾
+    0x8457, // 著
+    0x85C9, // 藉
+    0x5925, // 夥
+    0x4FF1, // 俱
+    0x59CA, // 姊
+    0x8DE4, // 跤
+    0x962A, // 阪
+    0x5412, // 吒
+    0x82CE, // 苎
+]
+
 var pairs: [(UInt32, UInt32)] = []
 let transform = StringTransform("Hant-Hans")
 for range in ranges {
     for code in range {
-        guard let scalar = Unicode.Scalar(code) else { continue }
+        guard !kept.contains(code), let scalar = Unicode.Scalar(code) else { continue }
         let one = String(Character(scalar))
         guard let out = one.applyingTransform(transform, reverse: false) else { continue }
         let scalars = Array(out.unicodeScalars)
