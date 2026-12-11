@@ -16,9 +16,9 @@
 //!
 //! The table is Unicode's "Hant-Hans" transform, a character at a time,
 //! but for the characters simplified Chinese writes too: 乾 is 乾 in 乾隆
-//! and 干 in 乾淨, 著 is 著 in 著作 and 着 in 看著. Those are written as
-//! simplified only in the words they are traditional in ([`PHRASES`]),
-//! so text already simplified is left as it is.
+//! and 干 in 乾淨, 著 is 著 in 著作 and 着 in 戴著. Those are written as
+//! simplified but in the few words they are themselves in ([`KEPT`]), so
+//! text already simplified is left as it is.
 //!
 //! Asked for in traditional characters ("zh-Hant"), Chinese is heard with
 //! the line in traditional characters ([`PROMPT_TRADITIONAL`]) and left in
@@ -35,125 +35,60 @@ pub(crate) const PROMPT: &str = "以下是普通话的句子。";
 /// The same in traditional characters, for Chinese asked for in them.
 pub(crate) const PROMPT_TRADITIONAL: &str = "以下是普通話的句子。";
 
-/// Words written as simplified as a whole, before the table: those in
-/// which a character simplified Chinese writes too is the traditional
-/// form of another (乾淨 is 干净, 看著 is 看着, 藉口 is 借口, 夥伴 is
-/// 伙伴). Each is as many characters as it was, so the words keep their
-/// times. Longer ones first, so a word is matched whole.
-const PHRASES: &[(&str, &str)] = &[
-    ("一乾二淨", "一干二净"),
-    ("乾瞪眼", "干瞪眼"),
-    ("意味著", "意味着"),
-    ("乾淨", "干净"),
-    ("乾燥", "干燥"),
-    ("乾脆", "干脆"),
-    ("乾杯", "干杯"),
-    ("餅乾", "饼干"),
-    ("乾旱", "干旱"),
-    ("乾貨", "干货"),
-    ("乾枯", "干枯"),
-    ("乾涸", "干涸"),
-    ("乾糧", "干粮"),
-    ("乾果", "干果"),
-    ("乾冰", "干冰"),
-    ("乾洗", "干洗"),
-    ("乾咳", "干咳"),
-    ("乾笑", "干笑"),
-    ("乾嘛", "干嘛"),
-    ("乾媽", "干妈"),
-    ("乾爹", "干爹"),
-    ("曬乾", "晒干"),
-    ("烘乾", "烘干"),
-    ("吹乾", "吹干"),
-    ("擦乾", "擦干"),
-    ("看著", "看着"),
-    ("穿著", "穿着"),
-    ("接著", "接着"),
-    ("跟著", "跟着"),
-    ("隨著", "随着"),
-    ("睡著", "睡着"),
-    ("等著", "等着"),
-    ("帶著", "带着"),
-    ("拿著", "拿着"),
-    ("想著", "想着"),
-    ("說著", "说着"),
-    ("沿著", "沿着"),
-    ("朝著", "朝着"),
-    ("為著", "为着"),
-    ("對著", "对着"),
-    ("向著", "向着"),
-    ("有著", "有着"),
-    ("試著", "试着"),
-    ("活著", "活着"),
-    ("坐著", "坐着"),
-    ("站著", "站着"),
-    ("走著", "走着"),
-    ("笑著", "笑着"),
-    ("聽著", "听着"),
-    ("做著", "做着"),
-    ("用著", "用着"),
-    ("叫著", "叫着"),
-    ("寫著", "写着"),
-    ("開著", "开着"),
-    ("關著", "关着"),
-    ("忙著", "忙着"),
-    ("留著", "留着"),
-    ("藏著", "藏着"),
-    ("沉著", "沉着"),
-    ("執著", "执着"),
-    ("衣著", "衣着"),
-    ("著急", "着急"),
-    ("著想", "着想"),
-    ("著重", "着重"),
-    ("著火", "着火"),
-    ("著涼", "着凉"),
-    ("著陸", "着陆"),
-    ("著手", "着手"),
-    ("著迷", "着迷"),
-    ("著落", "着落"),
-    ("著實", "着实"),
-    ("著裝", "着装"),
-    ("藉口", "借口"),
-    ("憑藉", "凭借"),
-    ("藉此", "借此"),
-    ("藉由", "借由"),
-    ("藉助", "借助"),
-    ("藉著", "借着"),
-    ("夥伴", "伙伴"),
-    ("夥計", "伙计"),
-    ("團夥", "团伙"),
-    ("合夥", "合伙"),
-    ("夥同", "伙同"),
-    ("傢夥", "家伙"),
-];
+/// The characters simplified Chinese writes too that are, in every other
+/// word, the traditional form of another, which the table leaves out:
+/// 乾 of 干, 著 of 着, 藉 of 借, 夥 of 伙.
+const TWO_WAYS: [(char, char); 4] = [('乾', '干'), ('著', '着'), ('藉', '借'), ('夥', '伙')];
 
-/// `text` with each traditional Chinese word of [`PHRASES`], and each
-/// traditional character the table knows, as its simplified one;
-/// everything else as it was. One character for one.
+/// The words those characters are themselves in, in simplified Chinese,
+/// and as traditional Chinese writes them: there they stay. A closed set -
+/// names and written words - where the words they are the other in are
+/// not (戴著, 握著, 乾淨 ...), so it is the one listed.
+const KEPT: &[&str] = &[
+    "乾隆", "乾坤", "乾元", "乾卦", "乾陵", "乾清", "乾县", "乾縣", "乾嘉", "著作", "著名", "著称",
+    "著稱", "著述", "著书", "著書", "著录", "著錄", "著者", "显著", "顯著", "名著", "原著", "巨著",
+    "论著", "論著", "编著", "編著", "昭著", "卓著", "土著", "遗著", "遺著", "合著", "专著", "專著",
+    "拙著", "新著", "译著", "譯著", "狼藉", "慰藉", "蕴藉", "蘊藉", "枕藉", "夥颐", "夥頤",
+];
+/// `text` with each traditional character the table knows as its
+/// simplified one, and each of [`TWO_WAYS`] as simplified but in the
+/// words it is itself in ([`KEPT`]); everything else as it was. One
+/// character for one.
 pub fn simplified(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    'text: while at < chars.len() {
-        for (from, to) in PHRASES {
-            let word: Vec<char> = from.chars().collect();
-            if chars[at..].starts_with(&word) {
-                out.push_str(to);
-                at += word.len();
-                continue 'text;
+    (0..chars.len())
+        .map(|at| {
+            let c = chars[at];
+            match TWO_WAYS.iter().find(|(two, _)| *two == c) {
+                Some((_, other)) if !kept_at(&chars, at) => *other,
+                Some(_) => c,
+                None => simple(c),
             }
-        }
-        out.push(simple(chars[at]));
-        at += 1;
-    }
-    out
+        })
+        .collect()
+}
+
+/// Whether the character at `at` of `chars` is in one of the words of
+/// [`KEPT`] there.
+fn kept_at(chars: &[char], at: usize) -> bool {
+    KEPT.iter().any(|word| {
+        let word: Vec<char> = word.chars().collect();
+        word.iter()
+            .enumerate()
+            .filter(|(_, c)| **c == chars[at])
+            .any(|(place, _)| {
+                at.checked_sub(place)
+                    .and_then(|from| chars.get(from..from + word.len()))
+                    .is_some_and(|there| there == word.as_slice())
+            })
+    })
 }
 
 /// The words of Chinese heard as it is written: in simplified characters
 /// ([`simplified`]) unless asked for in `traditional` ones, and with its
 /// punctuation in full width ([`punctuate`]). Read as one text, so a word
-/// of [`PHRASES`] whisper heard as two is matched; one character for one,
-/// so each word keeps its own characters and its times.
+/// of [`KEPT`] whisper heard as two is found; one character for one, so
+/// each word keeps its own characters and its times.
 pub(crate) fn as_written(words: &mut [Word], traditional: bool) {
     let joined: String = words.iter().map(|word| word.text.as_str()).collect();
     let written = if traditional {
@@ -271,6 +206,11 @@ mod tests {
             "房间很干净，我们接着说，随着时间，这是借口，他是我的伙伴。"
         );
         assert_eq!(simplified("顯著的著作"), "显著的著作");
+        assert_eq!(
+            simplified("他戴著帽子，握著手，把衣服晒乾。"),
+            "他戴着帽子，握着手，把衣服晒干。"
+        );
+        assert_eq!(simplified("名著原著土著，慰藉"), "名著原著土著，慰藉");
         let word = |text: &str| Word {
             start: 0.0,
             end: 0.1,
@@ -284,23 +224,19 @@ mod tests {
         assert_eq!(texts, ["我", "看", "着", "他"]);
     }
 
-    /// Every word of the phrases is as many characters simplified, holds
-    /// a character the table leaves alone, and comes before any it starts.
+    /// Each kept word holds one of the characters written two ways.
     #[test]
-    fn the_phrases_keep_their_length_and_longer_ones_come_first() {
-        for (at, (from, to)) in PHRASES.iter().enumerate() {
-            assert_eq!(from.chars().count(), to.chars().count(), "{from}");
+    fn every_kept_word_holds_a_character_written_two_ways() {
+        for word in KEPT {
             assert!(
-                from.chars()
-                    .any(|c| simple(c) == c && "乾著藉夥".contains(c)),
-                "{from}"
+                word.chars()
+                    .any(|c| TWO_WAYS.iter().any(|(two, _)| *two == c)),
+                "{word}"
             );
-            for (shorter, _) in &PHRASES[..at] {
-                assert!(
-                    !from.starts_with(shorter) || shorter == from,
-                    "{shorter} before {from}"
-                );
-            }
+            assert!(
+                TWO_WAYS.iter().all(|(two, _)| simple(*two) == *two),
+                "not in the table"
+            );
         }
     }
 
