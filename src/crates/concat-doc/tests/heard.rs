@@ -658,3 +658,63 @@ fn a_caption_split_or_joined_in_the_list_stays_with_its_clip() {
     move_to(&mut h, clip, 2.0);
     assert_eq!(captions(&h, lane)[0], seen(2.0, 3.0, "one two", Some(clip)));
 }
+
+/// A caption saved before Chinese was a word a character - "大家好"
+/// timed as one word, a keyword - keeps a time a character when one is
+/// corrected: each its share of the whole, the keyword on each, not the
+/// whole on "大".
+#[test]
+fn a_caption_saved_with_a_line_timed_as_one_word_keeps_its_times_when_corrected() {
+    use concat_doc::commands::CaptionEdit;
+    let (mut h, _, _) = project();
+    let lane: LaneId = created(&exec(
+        &mut h,
+        Command::PlaceCaptions {
+            cues: vec![Cue {
+                start: secs(1.0),
+                len: len(0.9),
+                words: "大家好".into(),
+                times: vec![TimedWord {
+                    start: 0.0,
+                    end: 0.9,
+                    from: 0,
+                    to: 3,
+                    keyword: true,
+                }],
+                heard: None,
+            }],
+            look: CaptionLook::default(),
+            lane: None,
+        },
+    ));
+    let (id, _) = saying(&h, lane, "大家好");
+    exec(
+        &mut h,
+        Command::EditCaptions {
+            edits: vec![CaptionEdit::SetText {
+                item: id,
+                text: "大家号".into(),
+            }],
+        },
+    );
+    let (_, caption) = saying(&h, lane, "大家号");
+    let Content::Title(title) = &caption.content else {
+        panic!("a title")
+    };
+    let each: Vec<(u32, u32, f64, f64, bool)> = title
+        .words
+        .iter()
+        .map(|w| {
+            let round = |x: f64| (x * 1000.0).round() / 1000.0;
+            (w.from, w.to, round(w.start), round(w.end), w.keyword)
+        })
+        .collect();
+    assert_eq!(
+        each,
+        [
+            (0, 1, 0.0, 0.3, true),
+            (1, 2, 0.3, 0.6, true),
+            (2, 3, 0.6, 0.9, true),
+        ]
+    );
+}

@@ -8,7 +8,9 @@
 //! is its timed word's (see [`TimedWord`]).
 
 use crate::id::TypedId;
-use crate::model::{Content, Item, ItemId, LaneId, TimedWord, Title, realign_words, word_spans};
+use crate::model::{
+    Content, Item, ItemId, LaneId, TimedWord, Title, realign_words, word_by_word, word_spans,
+};
 use crate::time::{TICKS_PER_SECOND, Tick, TickDur};
 
 use super::heard::heard_at;
@@ -85,7 +87,10 @@ pub enum CaptionEdit {
     },
 }
 
-/// The title of a caption, and the caption.
+/// The title of a caption, and the caption: its timed words a timed word
+/// to each of its words ([`word_by_word`]), so an edit word by word - a
+/// character corrected, a cut, a keyword - keeps the times of a caption
+/// saved with several words timed as one.
 fn caption(ed: &Ed<'_>, id: ItemId) -> Result<(Item, Title), CommandError> {
     let item = ed.item(id)?;
     let on_captions =
@@ -93,7 +98,11 @@ fn caption(ed: &Ed<'_>, id: ItemId) -> Result<(Item, Title), CommandError> {
             .get(item.lane)
             .is_some_and(|lane| lane.captions.is_some());
     match &item.content {
-        Content::Title(title) if on_captions => Ok(((*item).clone(), title.clone())),
+        Content::Title(title) if on_captions => {
+            let mut title = title.clone();
+            title.words = word_by_word(&title.content, &title.words);
+            Ok(((*item).clone(), title))
+        }
         _ => refuse("That is not a caption."),
     }
 }
