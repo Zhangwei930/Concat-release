@@ -23,7 +23,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,42 @@ const TICK: Duration = Duration::from_millis(100);
 /// How long a request waits for the window before it gives up. The window
 /// answers within a frame or two unless a long callback holds its thread.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Where a request handed to the window stands, for the one side that
+/// may still act on it: the window, which begins it if it is still
+/// waiting, or the server, which gives up on it if it still is. Never
+/// both, so a request given up on is never made after, and one the window
+/// has begun is waited for to its answer - a caller told it was not made
+/// can ask again without it being made twice.
+struct Handoff(AtomicU8);
+
+impl Handoff {
+    const WAITING: u8 = 0;
+    const BEGUN: u8 = 1;
+    const GIVEN_UP: u8 = 2;
+
+    fn new() -> Handoff {
+        Handoff(AtomicU8::new(Handoff::WAITING))
+    }
+
+    /// The window's side: whether it may begin the request, which it then
+    /// has.
+    fn begin(&self) -> bool {
+        self.swap(Handoff::BEGUN)
+    }
+
+    /// The server's side: whether it may give up on the request, which is
+    /// then never begun.
+    fn give_up(&self) -> bool {
+        self.swap(Handoff::GIVEN_UP)
+    }
+
+    fn swap(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(Handoff::WAITING, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
 
 /// What a request for the project on screen takes to the event loop.
 #[derive(Clone)]
@@ -104,8 +140,13 @@ fn ask(setup: Setup, request: Request) -> Response {
         return gone();
     }
     let (send, answer) = mpsc::channel();
+    let handoff = Arc::new(Handoff::new());
+    let held = Arc::clone(&handoff);
     let posted = slint::invoke_from_event_loop(move || {
-        let _ = send.send(serve(&setup, request));
+        // Given up on while it waited behind something long: not made.
+        if held.begin() {
+            let _ = send.send(serve(&setup, request));
+        }
     });
     if posted.is_err() {
         return gone();
@@ -115,12 +156,17 @@ fn ask(setup: Setup, request: Request) -> Response {
         match answer.recv_timeout(TICK) {
             Ok(response) => return response,
             Err(RecvTimeoutError::Disconnected) => return gone(),
-            Err(RecvTimeoutError::Timeout) if !door.load(Ordering::SeqCst) => return gone(),
-            Err(RecvTimeoutError::Timeout) if asked.elapsed() >= PATIENCE => {
+            Err(RecvTimeoutError::Timeout) if !door.load(Ordering::SeqCst) => {
+                // Shut before the window began it: it is not made either.
+                handoff.give_up();
+                return gone();
+            }
+            // Begun already, it is waited for: its answer is the caller's.
+            Err(RecvTimeoutError::Timeout) if asked.elapsed() >= PATIENCE && handoff.give_up() => {
                 return Response::Error(ApiError::new(
                     ErrorCode::Busy,
                     format!(
-                        "The window did not answer within {} s; it may still make the change when it is free",
+                        "The window did not take the request within {} s, so it was not made; ask again when the window is free",
                         PATIENCE.as_secs()
                     ),
                 ));
@@ -128,6 +174,18 @@ fn ask(setup: Setup, request: Request) -> Response {
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// How many jobs begun through the window's side are running - an export
+/// or a transcription an agent began on the project on screen - which
+/// [`shut`] stops along with the server's own. On the event loop.
+pub fn running_jobs() -> usize {
+    LIVE.with(|live| {
+        live.try_borrow()
+            .ok()
+            .and_then(|live| live.as_ref().map(|(_, api)| api.stopper().running()))
+            .unwrap_or(0)
+    })
 }
 
 /// On the event loop: runs `request` on the window's session, then draws
@@ -288,4 +346,23 @@ fn gone() -> Response {
         ErrorCode::Failed,
         "The window is closing, or its Automation server stopped",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Handoff;
+
+    /// A request is the window's or given up on, never both: begun, the
+    /// server cannot give up on it and waits; given up on, the window
+    /// does not begin it.
+    #[test]
+    fn a_request_is_begun_or_given_up_never_both() {
+        let begun = Handoff::new();
+        assert!(begun.begin());
+        assert!(!begun.give_up(), "begun: waited for, not given up");
+        assert!(!begun.begin(), "and begun once");
+        let given_up = Handoff::new();
+        assert!(given_up.give_up());
+        assert!(!given_up.begin(), "given up: never made");
+    }
 }
