@@ -403,6 +403,25 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The name a file's beats are cached under in a project's cache: the
+/// path, and the file's size and change time so a file replaced in place
+/// is heard again, and the listening's `version` so a better one is too.
+/// The window and the API both read and write it, so a song is heard once
+/// whichever of them asks first. `None` for a file that is not there.
+pub fn beats_key(path: &str, version: u32) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let changed = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs());
+    Some(format!(
+        "{:016x}-{}-{changed}-v{version}.beats",
+        fnv1a(path.as_bytes()),
+        meta.len()
+    ))
+}
+
 /// Where one artwork file lives inside a project's cache.
 ///
 /// The cache sits in the project folder so it travels with the project and
@@ -1040,6 +1059,157 @@ pub fn still_at(path: &str, seconds: f64, width: u32) -> Result<Frame, String> {
     }
 }
 
+/// The most pictures [`frames_sheet`] lays out at once.
+pub const SHEET_MOST: usize = 16;
+/// The narrowest and widest picture on a sheet, in pixels.
+pub const SHEET_WIDTHS: (u32, u32) = (64, 960);
+/// The seam between a sheet's pictures, in pixels, and its colour: grey,
+/// so a black frame is still told from the seam around it.
+const SHEET_GAP: u32 = 4;
+const SHEET_SEAM: [u8; 4] = [48, 48, 48, 255];
+
+/// Which instants of a file a sheet shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SheetAt {
+    /// These, in seconds into the file, in this order.
+    Times(Vec<f64>),
+    /// `count` spread evenly across `from`..`to` seconds of it, each the
+    /// middle of its slice so the first is not the file's own first
+    /// (often black) frame.
+    Spread {
+        /// Seconds into the file where the spread starts.
+        from: f64,
+        /// Seconds into the file where it ends; past the end is the end.
+        to: f64,
+        /// How many pictures, 1 to [`SHEET_MOST`].
+        count: u32,
+    },
+}
+
+/// A sheet of pictures of one file.
+pub struct Sheet {
+    /// The pictures, left to right and then down, `columns` to a row.
+    pub picture: Frame,
+    /// The instant each picture shows, in seconds into the file, in the
+    /// sheet's order.
+    pub times: Vec<f64>,
+    /// How many pictures a row holds.
+    pub columns: u32,
+    /// How long the file is, when it says.
+    pub duration: Option<f64>,
+    /// The file is one picture: the sheet is that picture, whatever was
+    /// asked.
+    pub still: bool,
+}
+
+/// What a file shows, at a glance: pictures of `path` at the instants
+/// `at` names, each `width` across with the height following the
+/// picture's shape, laid out as a sheet - what an agent looks at to know
+/// what is in footage before it cuts it. Every instant is held inside the
+/// file. A still is one picture. An instant that will not decode is left
+/// grey; none decoding at all is an error.
+pub fn frames_sheet(path: &str, at: &SheetAt, width: u32) -> Result<Sheet, String> {
+    let info = concat_media::probe(path).map_err(describe)?;
+    let video = info.require_video().map_err(describe)?;
+    let still = classify(&info) == FileKind::Image;
+    let duration = info
+        .duration
+        .map(|duration| duration.as_f64())
+        .filter(|seconds| *seconds > 0.0);
+    let width = width.clamp(SHEET_WIDTHS.0, SHEET_WIDTHS.1) & !1;
+    let height = ((f64::from(width) * f64::from(video.height) / f64::from(video.width.max(1)))
+        .round() as u32)
+        .max(2)
+        & !1;
+    let times = if still {
+        vec![0.0]
+    } else {
+        sheet_times(at, duration, video.frame_rate.frame_duration().as_f64())
+    };
+    if times.is_empty() {
+        return Err("no instant to look at: give at least one time".to_owned());
+    }
+    let count = times.len() as u32;
+    let columns = sheet_columns(count);
+    let rows = count.div_ceil(columns);
+    let mut picture = Frame::black(
+        columns * width + (columns - 1) * SHEET_GAP,
+        rows * height + (rows - 1) * SHEET_GAP,
+    );
+    picture.fill(SHEET_SEAM);
+    let mut shown = 0;
+    for (index, time) in times.iter().enumerate() {
+        let index = index as u32;
+        if let Ok(frame) = still_at(path, *time, width) {
+            picture.blit(
+                &frame,
+                (index % columns) * (width + SHEET_GAP),
+                (index / columns) * (height + SHEET_GAP),
+            );
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        return Err(format!("no frame of {path} would decode"));
+    }
+    Ok(Sheet {
+        picture,
+        times,
+        columns,
+        duration,
+        still,
+    })
+}
+
+/// The instants of a sheet, each held inside a file `duration` long whose
+/// frames last `frame` seconds; at most [`SHEET_MOST`].
+fn sheet_times(at: &SheetAt, duration: Option<f64>, frame: f64) -> Vec<f64> {
+    let end = duration.unwrap_or(0.0);
+    // The last frame starts a frame before the end.
+    let last = (end - frame.max(0.0)).max(0.0);
+    let inside = |time: f64| {
+        if time.is_finite() {
+            time.clamp(0.0, last)
+        } else {
+            0.0
+        }
+    };
+    match at {
+        SheetAt::Times(times) => times
+            .iter()
+            .take(SHEET_MOST)
+            .map(|time| inside(*time))
+            .collect(),
+        SheetAt::Spread { from, to, count } => {
+            let count = (*count).clamp(1, SHEET_MOST as u32);
+            let from = if from.is_finite() {
+                from.clamp(0.0, end)
+            } else {
+                0.0
+            };
+            let to = if to.is_finite() {
+                to.clamp(from, end)
+            } else {
+                end
+            };
+            let span = to - from;
+            (0..count)
+                .map(|index| inside(from + span * (f64::from(index) + 0.5) / f64::from(count)))
+                .collect()
+        }
+    }
+}
+
+/// How many pictures a sheet of `count` lays in a row: up to three in one
+/// row, then as near a square as they make.
+fn sheet_columns(count: u32) -> u32 {
+    if count <= 3 {
+        count.max(1)
+    } else {
+        f64::from(count).sqrt().ceil() as u32
+    }
+}
+
 /// A bin card's picture of `path`: the keyframe at or before `seconds`,
 /// scaled to `width` across as it is decoded, with the height following
 /// the picture's shape.
@@ -1324,6 +1494,129 @@ mod tests {
             encoder.write_frame(&frame).expect("writes");
         }
         encoder.finish().expect("finishes");
+    }
+
+    /// A sheet's pictures are the instants it names, in its order, laid
+    /// as near a square as they make, each held inside the file; a still
+    /// is one picture whatever is asked.
+    #[test]
+    fn a_sheet_shows_each_instant_it_names_in_order() {
+        let path =
+            std::env::temp_dir().join(format!("concat-sheet-test-{}.mp4", std::process::id()));
+        red_ramp(&path);
+        let file = path.to_string_lossy().into_owned();
+        // Red at the middle of the picture at (column, row) of a sheet of
+        // 64 by 32 pictures.
+        let red = |sheet: &Sheet, index: u32| {
+            let x = (index % sheet.columns) * (64 + SHEET_GAP) + 32;
+            let y = (index / sheet.columns) * (32 + SHEET_GAP) + 16;
+            sheet.picture.pixel(x, y).expect("in bounds")[0]
+        };
+
+        let spread = frames_sheet(
+            &file,
+            &SheetAt::Spread {
+                from: 0.0,
+                to: f64::INFINITY,
+                count: 6,
+            },
+            64,
+        )
+        .expect("a sheet");
+        assert!(!spread.still);
+        assert_eq!(spread.columns, 3);
+        assert_eq!(
+            (spread.picture.width(), spread.picture.height()),
+            (3 * 64 + 2 * SHEET_GAP, 2 * 32 + SHEET_GAP)
+        );
+        assert_eq!(spread.times.len(), 6);
+        for (index, time) in spread.times.iter().enumerate() {
+            let expected = 16.0 * (index as f64 + 0.5) / 6.0;
+            assert!((time - expected).abs() < 1e-9, "{time} for {expected}");
+        }
+        let reds: Vec<u8> = (0..6).map(|index| red(&spread, index)).collect();
+        assert!(
+            reds.windows(2).all(|pair| pair[1] > pair[0]),
+            "not in time order: {reds:?}"
+        );
+        assert!(
+            (spread.duration.expect("a length") - 16.0).abs() < 0.1,
+            "{:?}",
+            spread.duration
+        );
+
+        let named =
+            frames_sheet(&file, &SheetAt::Times(vec![12.0, 2.0, 99.0]), 64).expect("a sheet");
+        assert_eq!(named.columns, 3);
+        assert_eq!(named.times[..2], [12.0, 2.0]);
+        assert!(named.times[2] < 16.0, "held inside: {}", named.times[2]);
+        assert!(red(&named, 0) > red(&named, 1), "in the order named");
+        assert!(
+            red(&named, 2) > red(&named, 0),
+            "the end, for a time past it"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let still =
+            std::env::temp_dir().join(format!("concat-sheet-still-{}.png", std::process::id()));
+        {
+            let file = std::fs::File::create(&still).expect("creates");
+            let mut encoder = png::Encoder::new(file, 16, 8);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("header");
+            writer
+                .write_image_data(&[0, 200, 0, 255].repeat(16 * 8))
+                .expect("pixels");
+        }
+        let sheet = frames_sheet(
+            &still.to_string_lossy(),
+            &SheetAt::Spread {
+                from: 0.0,
+                to: 5.0,
+                count: 9,
+            },
+            64,
+        )
+        .expect("a sheet of a still");
+        assert!(sheet.still);
+        assert_eq!(sheet.times, vec![0.0]);
+        assert_eq!((sheet.picture.width(), sheet.picture.height()), (64, 32));
+        assert!(sheet.picture.pixel(32, 16).expect("in bounds")[1] > 150);
+        let _ = std::fs::remove_file(&still);
+    }
+
+    #[test]
+    fn a_sheet_has_at_most_its_most_and_at_least_one() {
+        let frame = 1.0 / 30.0;
+        let many = sheet_times(&SheetAt::Times(vec![1.0; 40]), Some(10.0), frame);
+        assert_eq!(many.len(), SHEET_MOST);
+        let none = sheet_times(
+            &SheetAt::Spread {
+                from: 0.0,
+                to: 10.0,
+                count: 0,
+            },
+            Some(10.0),
+            frame,
+        );
+        assert_eq!(none, vec![5.0], "a count of none is one");
+        let odd = sheet_times(&SheetAt::Times(vec![f64::NAN, -3.0]), Some(10.0), frame);
+        assert_eq!(odd, vec![0.0, 0.0]);
+        let window = sheet_times(
+            &SheetAt::Spread {
+                from: 4.0,
+                to: 6.0,
+                count: 2,
+            },
+            Some(10.0),
+            frame,
+        );
+        assert_eq!(window, vec![4.5, 5.5]);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 9, 10, 16].map(sheet_columns),
+            [1, 2, 3, 2, 3, 3, 3, 4, 4]
+        );
     }
 
     /// Whether each tile of `strip`, `count` across a sixteen-second red

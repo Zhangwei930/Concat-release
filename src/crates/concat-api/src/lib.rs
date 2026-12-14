@@ -61,11 +61,12 @@ use concat_host::{ProjectInfo, Session, Titles, lock, media, projects};
 pub use wire::{Command, VideoSettings};
 
 pub use message::{
-    API_VERSION, ApiError, CaptionEditOp, CaptionInfo, CaptionLayoutChange, CaptionLayoutInfo,
-    CaptionSegment, CaptionStyleInfo, CaptionWord, CaptionWordInfo, CaptionsEdited, ClipBounds,
-    Dirs, Done, EditorView, ErrorCode, Event, ExportSpec, Fill, JobState, JobStatus, ModelInfo,
-    ModelsInfo, PackageInfo, ParamInfo, PeaksInfo, Picture, Reply, Request, Response, SettingsView,
-    ShapeCard, Started, VersionInfo, VoiceItem, Written,
+    API_VERSION, ApiError, BeatsInfo, CaptionEditOp, CaptionInfo, CaptionLayoutChange,
+    CaptionLayoutInfo, CaptionSegment, CaptionStyleInfo, CaptionWord, CaptionWordInfo,
+    CaptionsEdited, ClipBounds, Dirs, Done, EditorView, ErrorCode, Event, ExportSpec, Fill,
+    FramesInfo, JobState, JobStatus, ModelInfo, ModelsInfo, PackageInfo, ParamInfo, PeaksInfo,
+    Picture, Reply, Request, Response, SettingsView, ShapeCard, Started, VersionInfo, VoiceItem,
+    Written,
 };
 
 /// The export sheet's middle quality, and what an export gets when the
@@ -684,6 +685,20 @@ impl Api {
                 count,
                 height,
             } => Ok(Reply::Picture(filmstrip(&file, from, to, count, height)?)),
+            Request::MediaBeats { path, file, stream } => {
+                if let Some(path) = path.as_deref() {
+                    self.writable(path)?;
+                }
+                Ok(Reply::Beats(beats(&file, stream, path.as_deref())?))
+            }
+            Request::MediaFrames {
+                file,
+                times,
+                from,
+                to,
+                count,
+                width,
+            } => Ok(Reply::Frames(frames(&file, times, from, to, count, width)?)),
             Request::MediaPeaks {
                 path,
                 file,
@@ -2102,6 +2117,115 @@ fn filmstrip(
         width: strip.width(),
         height: strip.height(),
         png: base64::engine::general_purpose::STANDARD.encode(png),
+    })
+}
+
+/// [`Request::MediaBeats`]: `file`'s beats, from `project`'s cache when
+/// they are there and kept there when they were not. The cache is the
+/// window's, and like the window's it is of the file's first sound stream,
+/// so another stream is heard each time.
+fn beats(file: &str, stream: Option<u32>, project: Option<&str>) -> Result<BeatsInfo, ApiError> {
+    use concat_speech::beats::{Beats, VERSION, analyse_file};
+    if !Path::new(file).is_file() {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            format!("{file} is not a file"),
+        ));
+    }
+    let cached = match (project, stream) {
+        (Some(project), None | Some(0)) => {
+            media::beats_key(file, VERSION).and_then(|key| media::artwork_file(project, &key).ok())
+        }
+        _ => None,
+    };
+    let kept = cached
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| Beats::decode(&bytes));
+    let heard = match kept {
+        Some(beats) => beats,
+        None => {
+            let heard = analyse_file(
+                Path::new(file),
+                stream.map(|stream| stream as usize),
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            )
+            .map_err(|halt| halt_error(halt, "the listening was stopped"))?;
+            if let Some(path) = &cached {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(path, heard.encode());
+            }
+            heard
+        }
+    };
+    Ok(beats_info(&heard))
+}
+
+/// What a caller is told of `beats`: times to the millisecond, the tempo
+/// to a tenth.
+fn beats_info(beats: &concat_speech::beats::Beats) -> BeatsInfo {
+    let ms = |seconds: f64| (seconds * 1000.0).round() / 1000.0;
+    BeatsInfo {
+        tempo: beats.tempo.map(|tempo| (tempo * 10.0).round() / 10.0),
+        seconds: ms(beats.seconds),
+        beats: beats.beats.iter().map(|beat| ms(beat.time)).collect(),
+        downbeats: beats
+            .beats
+            .iter()
+            .filter(|beat| beat.downbeat)
+            .map(|beat| ms(beat.time))
+            .collect(),
+    }
+}
+
+/// [`Request::MediaFrames`].
+fn frames(
+    file: &str,
+    times: Option<Vec<f64>>,
+    from: Option<f64>,
+    to: Option<f64>,
+    count: Option<u32>,
+    width: Option<u32>,
+) -> Result<FramesInfo, ApiError> {
+    let at = match times {
+        Some(times) if times.is_empty() => {
+            return Err(ApiError::invalid(
+                "times names no instant: give at least one, or leave it out to spread `count` across the file",
+            ));
+        }
+        Some(times) => media::SheetAt::Times(times),
+        None => media::SheetAt::Spread {
+            from: from.unwrap_or(0.0),
+            to: to.unwrap_or(f64::INFINITY),
+            count: count.unwrap_or(6),
+        },
+    };
+    let sheet = media::frames_sheet(file, &at, width.unwrap_or(480)).map_err(ApiError::failed)?;
+    let mut png = Vec::new();
+    encode_png(
+        &mut png,
+        sheet.picture.width(),
+        sheet.picture.height(),
+        sheet.picture.pixels(),
+    )
+    .map_err(|error| ApiError::failed(format!("could not encode the sheet: {error}")))?;
+    Ok(FramesInfo {
+        picture: Picture {
+            width: sheet.picture.width(),
+            height: sheet.picture.height(),
+            png: base64::engine::general_purpose::STANDARD.encode(png),
+        },
+        times: sheet
+            .times
+            .iter()
+            .map(|time| (time * 1000.0).round() / 1000.0)
+            .collect(),
+        columns: sheet.columns,
+        duration: sheet.duration,
+        still: sheet.still,
     })
 }
 
@@ -4340,6 +4464,177 @@ mod tests {
             height: Some(9),
         }));
         assert_eq!(refused.code, ErrorCode::Invalid);
+    }
+
+    /// The groove `concat_speech::beats`' own tests listen to - a kick on
+    /// every beat at 120 BPM from 0.25 s, a snare on 2 and 4, a hat off the
+    /// beat; 20 s - written as a WAV at the listening's rate, the same in
+    /// both ears: the listening hears stereo, and a mono file is spread to
+    /// it 3 dB down, quieter than the groove the model is held to.
+    fn groove_wav(path: &Path) {
+        let rate = 22_050.0_f64;
+        let (bpm, seconds, offset) = (120.0, 20.0, 0.25);
+        let length = (seconds * rate) as usize;
+        let mut y = vec![0.0_f64; length];
+        let beat = 60.0 / bpm;
+        let mut k = 0usize;
+        let mut t: f64 = offset;
+        let tau = 2.0 * std::f64::consts::PI;
+        while t < seconds - 0.3 {
+            let i = (t * rate).round_ties_even() as usize;
+            let mut phase = 0.0;
+            for m in 0..4000.min(length - i) {
+                let tt = m as f64 / rate;
+                phase += 50.0 + 100.0 * (-tt * 30.0).exp();
+                y[i + m] += (tau * phase / rate).sin() * (-tt * 8.0).exp();
+                if k % 2 == 1 {
+                    let ring: f64 = [190.0, 331.0, 587.0, 1213.0]
+                        .iter()
+                        .map(|f| (tau * f * tt).sin())
+                        .sum();
+                    y[i + m] += 0.5 * ring * (-tt * 20.0).exp();
+                }
+            }
+            let h = ((t + beat / 2.0) * rate).round_ties_even() as usize;
+            for m in 0..1500.min(length - h) {
+                let th = m as f64 / rate;
+                y[h + m] += 0.2
+                    * ((tau * 7040.0 * th).sin() + (tau * 9011.0 * th).sin())
+                    * (-th * 60.0).exp();
+            }
+            k += 1;
+            t = offset + k as f64 * beat;
+        }
+        let peak = y.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        let samples: Vec<i16> = y
+            .iter()
+            .map(|v| (v / peak * 0.8 * f64::from(i16::MAX)) as i16)
+            .collect();
+        let data = (samples.len() * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // two channels
+        wav.extend_from_slice(&22_050u32.to_le_bytes());
+        wav.extend_from_slice(&(22_050u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        for sample in samples {
+            wav.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("writes the groove");
+    }
+
+    /// A song's beats come back in seconds into it, on the groove, the
+    /// downbeats among them; named with a project they are kept in its
+    /// cache - under the name the window reads - and come back the same.
+    #[test]
+    fn a_songs_beats_are_heard_and_kept_where_the_window_reads_them() {
+        let (mut api, scratch, _) = api();
+        let path = project(&mut api, &scratch, "Beats");
+        let song = scratch.path().join("groove.wav");
+        groove_wav(&song);
+        let file = song.to_string_lossy().into_owned();
+        let heard =
+            |api: &mut Api, path: Option<String>| match ok(api.dispatch(Request::MediaBeats {
+                path,
+                file: file.clone(),
+                stream: None,
+            })) {
+                Reply::Beats(beats) => beats,
+                _ => panic!("not beats"),
+            };
+
+        let beats = heard(&mut api, Some(path.clone()));
+        let tempo = beats.tempo.expect("a tempo");
+        assert!((tempo - 120.0).abs() < 1.0, "{tempo}");
+        assert!((beats.seconds - 20.0).abs() < 0.05, "{}", beats.seconds);
+        assert!(beats.beats.len() >= 29, "{}", beats.beats.len());
+        for time in &beats.beats {
+            let truth = 0.25 + ((time - 0.25) / 0.5).round() * 0.5;
+            assert!((time - truth).abs() < 0.03, "{time} vs {truth}");
+        }
+        assert!(!beats.downbeats.is_empty());
+        assert!(
+            beats
+                .downbeats
+                .iter()
+                .all(|time| beats.beats.contains(time))
+        );
+
+        let key = media::beats_key(&file, concat_speech::beats::VERSION).expect("a key");
+        let kept = media::artwork_file(&path, &key).expect("a cache file");
+        assert!(kept.is_file(), "kept in the project's cache");
+        assert_eq!(heard(&mut api, Some(path)), beats, "and read back the same");
+        assert_eq!(heard(&mut api, None), beats, "heard without a cache too");
+
+        let missing = err(api.dispatch(Request::MediaBeats {
+            path: None,
+            file: scratch
+                .path()
+                .join("none.wav")
+                .to_string_lossy()
+                .into_owned(),
+            stream: None,
+        }));
+        assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    /// A file's pictures come back as one sheet with the instant of each;
+    /// a picture file is one picture, and a sheet of no instants is
+    /// refused.
+    #[test]
+    fn a_files_pictures_come_back_as_one_sheet() {
+        let (mut api, scratch, _) = api();
+        let picture = scratch.path().join("green.png");
+        {
+            let file = std::fs::File::create(&picture).expect("creates");
+            let mut encoder = png::Encoder::new(file, 32, 18);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("header");
+            writer
+                .write_image_data(&[0, 200, 0, 255].repeat(32 * 18))
+                .expect("pixels");
+        }
+        let file = picture.to_string_lossy().into_owned();
+        let sheet = match ok(api.dispatch(Request::MediaFrames {
+            file: file.clone(),
+            times: None,
+            from: None,
+            to: None,
+            count: Some(4),
+            width: Some(64),
+        })) {
+            Reply::Frames(sheet) => sheet,
+            _ => panic!("not a sheet"),
+        };
+        assert!(sheet.still);
+        assert_eq!(sheet.times, vec![0.0]);
+        assert_eq!((sheet.picture.width, sheet.picture.height), (64, 36));
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&sheet.picture.png)
+            .expect("base64");
+        let reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .expect("a PNG");
+        assert_eq!((reader.info().width, reader.info().height), (64, 36));
+
+        let none = err(api.dispatch(Request::MediaFrames {
+            file,
+            times: Some(Vec::new()),
+            from: None,
+            to: None,
+            count: None,
+            width: None,
+        }));
+        assert_eq!(none.code, ErrorCode::Invalid);
     }
 
     #[test]

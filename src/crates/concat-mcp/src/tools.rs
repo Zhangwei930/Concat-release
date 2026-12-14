@@ -84,6 +84,8 @@ pub enum Action {
     Mask,
     /// `preview.frame`, as an image.
     PreviewFrame,
+    /// `media.frames`, as an image and the instants it shows.
+    MediaLook,
 }
 
 /// How a reply is shown to the agent.
@@ -257,6 +259,23 @@ pub fn catalogue() -> Vec<Tool> {
             "Adds a file (an absolute path) to an open project's media bin, as dropping it on the window does. The new item's id is the summary's `createdId`; place it on the timeline with `clip_add`. Importing a path already in the bin changes nothing.",
             "media.import",
             Summary,
+        )
+        .idempotent(),
+        Tool {
+            name: "media_look",
+            title: "Look at a file",
+            description: "Shows what a video or picture file holds, before it is cut: pictures of it at chosen instants as one sheet to look at, left to right then down. Give `times` (seconds into the file, up to 16) or let `count` pictures (6 by default, up to 16) spread across `from`..`to` (the whole file when absent); `width` is each picture's, 480 pixels by default. A picture file is one picture. Look at every file before choosing its moments: pick the stretches whose pictures are sharp, lit and moving, leave out the black, blurred or empty ones, and order the shots so each leads into the next. Nothing in any project changes.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            action: Action::MediaLook,
+        },
+        method(
+            "media_beats",
+            "Hear a song's beats",
+            "Listens to a song (or a video's sound) and returns its `tempo` (beats a minute), its length in `seconds`, every beat in `beats` and the beats that start a bar in `downbeats`, as seconds into the file - the same beats the window marks on the song's clip. To cut on the music: lay the song at timeline second S playing from the file's start, then end each shot on S + a beat (a downbeat for the big changes, every beat or every second beat for fast runs), so every cut lands on the beat. A few seconds for a song the first time; with `path` (a project folder) the beats are kept in its cache, which the window reads too, and come back at once after.",
+            "media.beats",
+            Raw,
         )
         .idempotent(),
         method(
@@ -720,6 +739,7 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
             Some(schema)
         }
         Action::PreviewFrame => schemas.method("preview.frame"),
+        Action::MediaLook => schemas.method("media.frames"),
         Action::Mask => {
             let update = schemas.command("updateClip")?;
             let mut masks = update
@@ -831,6 +851,7 @@ fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, A
         Action::ExportWait => export_wait(arguments, backend, context.cancelled, context.progress),
         Action::Transcribe => transcribe(arguments, backend, context.cancelled, context.progress),
         Action::PreviewFrame => preview(arguments, backend),
+        Action::MediaLook => look(arguments, backend),
         Action::Mask => {
             let result = backend.call(mask(arguments)?)?;
             Ok(Outcome::json(summary::view(&result)))
@@ -1062,6 +1083,47 @@ fn wait_job(
 }
 
 /// `preview_frame`: the picture as an image, or the file written.
+/// `media_look`: the sheet as an image, and which instant each picture
+/// is, said so the agent can name the moment it chooses.
+fn look(arguments: Value, backend: &mut dyn Backend) -> Result<Outcome, ApiError> {
+    let result = backend.call(request("media.frames", arguments)?)?;
+    let Some(png) = result.pointer("/picture/png").and_then(Value::as_str) else {
+        return Ok(Outcome::json(result));
+    };
+    let times: Vec<f64> = result["times"]
+        .as_array()
+        .map(|times| times.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    let columns = result["columns"].as_u64().unwrap_or(1).max(1);
+    let still = result["still"].as_bool().unwrap_or(false);
+    let text = if still {
+        "A picture file: one picture, the whole of it.".to_owned()
+    } else {
+        let listed: Vec<String> = times.iter().map(|time| format!("{time} s")).collect();
+        let length = result["duration"]
+            .as_f64()
+            .map(|seconds| format!(" of a file {seconds:.3} s long"))
+            .unwrap_or_default();
+        format!(
+            "{} pictures{length}, {columns} to a row, left to right then down, at: {}.",
+            times.len(),
+            listed.join(", ")
+        )
+    };
+    let mut structured = result.clone();
+    if let Some(picture) = structured.get_mut("picture").and_then(Value::as_object_mut) {
+        picture.remove("png");
+    }
+    Ok(Outcome {
+        content: vec![
+            json!({ "type": "image", "data": png, "mimeType": "image/png" }),
+            json!({ "type": "text", "text": text }),
+        ],
+        structured: Some(structured),
+        is_error: false,
+    })
+}
+
 fn preview(mut arguments: Value, backend: &mut dyn Backend) -> Result<Outcome, ApiError> {
     let wants_file = arguments
         .get("output")
@@ -1140,6 +1202,14 @@ mod tests {
             (
                 "media_import",
                 json!({ "path": "/tmp/Cut", "file": "/tmp/a.mp4" }),
+            ),
+            (
+                "media_look",
+                json!({ "file": "/tmp/a.mp4", "from": 2.0, "to": 8.0, "count": 4, "width": 320 }),
+            ),
+            (
+                "media_beats",
+                json!({ "path": "/tmp/Cut", "file": "/tmp/song.mp3" }),
             ),
             (
                 "edit_apply",
@@ -1345,6 +1415,7 @@ mod tests {
                     request("captions.transcribe", sample)
                 }
                 Action::PreviewFrame => request("preview.frame", sample.clone()),
+                Action::MediaLook => request("media.frames", sample.clone()),
                 Action::Mask => mask(sample.clone()),
             };
             let built = built.unwrap_or_else(|error| panic!("{name}: {error}"));

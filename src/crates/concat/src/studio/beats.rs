@@ -23,27 +23,10 @@ pub(crate) struct HeardBeats {
     pub beats: Option<Arc<Beats>>,
 }
 
-/// The cache entry's name: the path, and the file's size and change time
-/// so a file replaced in place is heard again, and the analysis version so
-/// a better one is too.
-fn beats_key(path: &str) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let changed = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_secs());
-    Some(format!(
-        "{:016x}-{}-{changed}-v{VERSION}.beats",
-        concat_host::media::fnv1a(path.as_bytes()),
-        meta.len()
-    ))
-}
-
 /// Hears `path`'s beats, from the project's cache when they are there.
 pub(crate) fn heard_beats(id: String, path: String, project: String) -> HeardBeats {
-    let cached =
-        beats_key(&path).and_then(|key| concat_host::media::artwork_file(&project, &key).ok());
+    let cached = concat_host::media::beats_key(&path, VERSION)
+        .and_then(|key| concat_host::media::artwork_file(&project, &key).ok());
     if let Some(file) = &cached
         && let Ok(bytes) = std::fs::read(file)
         && let Some(beats) = Beats::decode(&bytes)
