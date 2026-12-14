@@ -222,7 +222,7 @@ fn api(single: Option<String>) -> Result<(), Box<dyn Error>> {
     let mut api = concat_api::Api::new(Arc::new(|event| emit(&Message::Event(event))))?;
     let mut serve = |line: &str| {
         let (id, response) = match Call::parse(line) {
-            Ok(call) => (call.id, api.dispatch(call.request)),
+            Ok(call) => (call.id, api.dispatch_as(call.request, call.agent)),
             Err((id, error)) => (id, concat_api::Response::Error(error)),
         };
         emit(&Message::Reply { id, response });

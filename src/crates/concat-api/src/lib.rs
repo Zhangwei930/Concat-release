@@ -250,8 +250,10 @@ impl OpenProjects {
 /// The way to the project on the window's screen ("live mode", #337): a
 /// request for it is handed to the window, run there by the window on its
 /// own session ([`Api::dispatch_lent`]), and the response handed back.
-/// Called on the API's thread, which it holds until the window answers.
-pub type WindowDesk = Arc<dyn Fn(Request) -> Response + Send + Sync>;
+/// Called on the API's thread, which it holds until the window answers,
+/// with the name of the agent that asked when it gave one (see
+/// [`rpc::Call::agent`]), for the cursor the window draws for it.
+pub type WindowDesk = Arc<dyn Fn(Request, Option<String>) -> Response + Send + Sync>;
 
 /// What the jobs begun on the window's side are named from, so they never
 /// share a name with this API's own (`j1`, `j2`...) and a question about
@@ -500,11 +502,19 @@ impl Api {
     /// Runs one request. The response is what the request is worth; a job
     /// it begins reports through the sink from then on.
     pub fn dispatch(&mut self, request: Request) -> Response {
+        self.dispatch_as(request, None)
+    }
+
+    /// [`Api::dispatch`] for the agent named `agent`, when it said who it
+    /// is: what it asks is done the same, and a request the window runs
+    /// is handed to it with the name, so the window can show whose hand
+    /// the edit is.
+    pub fn dispatch_as(&mut self, request: Request, agent: Option<String>) -> Response {
         self.jobs.reap(&self.book);
         if let Some(desk) = &self.desk
             && self.for_window(&request)
         {
-            return desk(request);
+            return desk(request, agent);
         }
         self.run(request).into()
     }

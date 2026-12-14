@@ -77,15 +77,15 @@ fn a_request_for_the_project_on_screen_goes_to_the_window() {
     let handed = Arc::new(Mutex::new(Vec::new()));
     let desk: WindowDesk = {
         let handed = Arc::clone(&handed);
-        Arc::new(move |request: Request| {
-            handed.lock().expect("the list").push(request);
+        Arc::new(move |request: Request, agent: Option<String>| {
+            handed.lock().expect("the list").push((request, agent));
             Response::Result(Reply::Done(Done {}))
         })
     };
     api.reach_window_through(desk);
 
     answered(api.dispatch(Request::ProjectOpen { path: path.clone() }));
-    answered(api.dispatch(add_track(&path)));
+    answered(api.dispatch_as(add_track(&path), Some("Codex".to_owned())));
     answered(api.dispatch(Request::ExportStatus {
         job: format!("{WINDOW_JOBS}1"),
     }));
@@ -103,7 +103,10 @@ fn a_request_for_the_project_on_screen_goes_to_the_window() {
 
     let handed = handed.lock().expect("the list");
     assert_eq!(handed.len(), 3, "{handed:?}");
-    assert!(matches!(handed[1], Request::EditApply { .. }));
+    assert!(matches!(handed[1].0, Request::EditApply { .. }));
+    // Who asked goes with what was asked, and nobody when nobody said.
+    assert_eq!(handed[0].1, None);
+    assert_eq!(handed[1].1.as_deref(), Some("Codex"));
     let version = api.version();
     assert!(version.capabilities.iter().any(|name| name == "live"));
     assert_eq!(version.live, vec![key_of(&path)]);

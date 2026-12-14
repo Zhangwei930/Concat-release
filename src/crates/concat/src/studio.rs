@@ -62,6 +62,7 @@ fn colour_of_showing(doc: &Doc) -> model::ColorSpace {
     })
 }
 
+pub(crate) mod agents;
 mod backdrop;
 mod beats;
 mod consolidate;
@@ -760,6 +761,8 @@ pub struct Models {
     pub tabs: Rc<VecModel<TimelineTabData>>,
     pub tracks: Rc<VecModel<TrackData>>,
     pub clips: Rc<VecModel<ClipData>>,
+    /// The agents' cursors on the lanes (live mode).
+    pub agents: Rc<VecModel<AgentCursorData>>,
     pub stage: Rc<VecModel<StageItemData>>,
     pub guides: Rc<VecModel<StageGuideData>>,
     pub media: Rc<VecModel<MediaItemData>>,
@@ -877,6 +880,7 @@ impl Models {
             tabs: Rc::new(VecModel::default()),
             tracks: Rc::new(VecModel::default()),
             clips: Rc::new(VecModel::default()),
+            agents: Rc::new(VecModel::default()),
             stage: Rc::new(VecModel::default()),
             guides: Rc::new(VecModel::default()),
             media: Rc::new(VecModel::default()),
@@ -1156,6 +1160,9 @@ pub struct Studio {
     /// line of the activity trail; see `note_activity`.
     activity_burst: Option<crate::panes::Burst>,
     pub toast: ToastState,
+    /// The agents editing the project on screen, as their cursors on the
+    /// lanes; see `agents.rs`.
+    pub agents: agents::Agents,
 
     // ── the launch screen ──
     pub on_start: bool,
@@ -3011,6 +3018,7 @@ impl Studio {
             menu_token: 0,
             activity_burst: None,
             toast: ToastState::default(),
+            agents: agents::Agents::default(),
             on_start: true,
             start,
             recents,

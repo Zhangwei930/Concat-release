@@ -34,6 +34,7 @@ use concat_host::export::Exporter;
 
 use crate::host::Shell;
 use crate::studio::Studio;
+use crate::studio::agents::Asked;
 
 /// How often a request waiting on the window looks at whether the door
 /// was shut behind it.
@@ -115,7 +116,7 @@ pub fn desk(
         roots: concat_server::home_root(),
         door,
     };
-    Arc::new(move |request: Request| ask(setup.clone(), request))
+    Arc::new(move |request: Request, agent: Option<String>| ask(setup.clone(), request, agent))
 }
 
 /// Shuts `door` before its server stops: a request waiting on the window
@@ -134,7 +135,7 @@ pub fn shut(door: &AtomicBool) {
 
 /// On the server's thread: posts `request` to the event loop and waits for
 /// the window's answer, letting go when the door shuts or the window goes.
-fn ask(setup: Setup, request: Request) -> Response {
+fn ask(setup: Setup, request: Request, agent: Option<String>) -> Response {
     let door = Arc::clone(&setup.door);
     if !door.load(Ordering::SeqCst) {
         return gone();
@@ -145,7 +146,7 @@ fn ask(setup: Setup, request: Request) -> Response {
     let posted = slint::invoke_from_event_loop(move || {
         // Given up on while it waited behind something long: not made.
         if held.begin() {
-            let _ = send.send(serve(&setup, request));
+            let _ = send.send(serve(&setup, request, agent.as_deref()));
         }
     });
     if posted.is_err() {
@@ -189,18 +190,28 @@ pub fn running_jobs() -> usize {
 }
 
 /// On the event loop: runs `request` on the window's session, then draws
-/// what it changed.
-fn serve(setup: &Setup, request: Request) -> Response {
+/// what it changed - and, for an agent that said who it is, its cursor
+/// where the edit landed.
+fn serve(setup: &Setup, request: Request, agent: Option<&str>) -> Response {
     if !setup.door.load(Ordering::SeqCst) {
         return gone();
     }
     let method = method_of(&request);
+    let asked = agent.map(|_| Asked::of(&request));
     let mut answer = None;
     Shell::with(|shell, app| {
         let began = Instant::now();
         let response = {
             let mut studio = shell.studio.borrow_mut();
-            run(&mut studio, setup, request)
+            let before = asked
+                .as_ref()
+                .filter(|_| studio.session.is_some())
+                .map(|_| studio.agent_before());
+            let response = run(&mut studio, setup, request);
+            if let (Some(agent), Some(asked), Some(before)) = (agent, &asked, &before) {
+                studio.agent_did(agent, asked, before, &response);
+            }
+            response
         };
         shell.studio.borrow_mut().refresh_art();
         shell.studio.borrow().publish(&app, &shell.models);

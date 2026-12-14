@@ -28,6 +28,8 @@ pub type Subscriber = Arc<dyn Fn(&Event) -> bool + Send + Sync>;
 /// One call waiting its turn.
 struct Task {
     request: Request,
+    /// The agent that asked, when it said.
+    agent: Option<String>,
     respond: Box<dyn FnOnce(Response) + Send>,
 }
 
@@ -89,7 +91,7 @@ impl Hub {
                     // CLI's server and the tests, not the window built
                     // with `--profile app`, which aborts on any panic.
                     let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        api.dispatch(task.request)
+                        api.dispatch_as(task.request, task.agent)
                     }))
                     .unwrap_or_else(|panic| {
                         let what = panic
@@ -122,6 +124,12 @@ impl Hub {
 
     /// Runs one request on the API's thread and waits for its response.
     pub fn call(&self, request: Request) -> Response {
+        self.call_as(request, None)
+    }
+
+    /// [`Hub::call`] for the agent named `agent`, when it said who it is;
+    /// see [`concat_api::Api::dispatch_as`].
+    pub fn call_as(&self, request: Request, agent: Option<String>) -> Response {
         let gone = || {
             Response::Error(ApiError::new(
                 ErrorCode::Failed,
@@ -131,6 +139,7 @@ impl Hub {
         let (answer, wait) = mpsc::channel::<Response>();
         let task = Task {
             request,
+            agent,
             respond: Box::new(move |response| {
                 let _ = answer.send(response);
             }),

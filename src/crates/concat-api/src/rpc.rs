@@ -17,6 +17,11 @@
 //! For a person typing at the stdin transport, the bare shape
 //! `{"method": "...", ...fields}` is accepted too: it is the request with no
 //! envelope, and it is answered with a null id.
+//!
+//! A call may say who makes it: `"agent": "Codex"` beside the method. It
+//! changes nothing the call does; the window draws the agent's cursor on
+//! the project on screen by it, so a person watching several agents at
+//! once sees whose hand each edit is.
 
 use serde_json::{Map, Value, json};
 
@@ -25,6 +30,9 @@ use crate::message::{ApiError, ErrorCode, Event, Request, Response};
 /// A caller's id: a string, a number or null, echoed back as given.
 pub type Id = Value;
 
+/// The longest name an agent is shown by, in characters.
+pub const AGENT_NAME_MOST: usize = 32;
+
 /// One incoming line, parsed.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Call {
@@ -32,6 +40,28 @@ pub struct Call {
     pub id: Option<Id>,
     /// What it asked for.
     pub request: Request,
+    /// Who asked, when it said: the name an agent is shown by, tidied by
+    /// [`agent_name`].
+    pub agent: Option<String>,
+}
+
+/// An agent's name as it is shown: its first line, without control
+/// characters or the space around it, at most [`AGENT_NAME_MOST`]
+/// characters. `None` when nothing is left.
+pub fn agent_name(raw: &str) -> Option<String> {
+    let name: String = raw
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(AGENT_NAME_MOST)
+        .collect();
+    let name = name.trim_end().to_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 impl Call {
@@ -55,6 +85,11 @@ impl Call {
             }
         };
         let refuse = |message: String| (id.clone(), ApiError::invalid(message));
+        // Beside the method in either shape, and never one of its fields.
+        let agent = match object.remove("agent") {
+            Some(Value::String(name)) => agent_name(&name),
+            _ => None,
+        };
 
         let flat = match object.remove("jsonrpc") {
             None => object,
@@ -74,7 +109,7 @@ impl Call {
         };
         let request = serde_json::from_value::<Request>(Value::Object(flat))
             .map_err(|error| refuse(error.to_string()))?;
-        Ok(Call { id, request })
+        Ok(Call { id, request, agent })
     }
 }
 
@@ -151,6 +186,34 @@ mod tests {
             Request::ProjectOpen {
                 path: "/p".to_owned()
             }
+        );
+    }
+
+    /// The agent beside the method is read in either shape, tidied, and
+    /// is never taken for one of the request's fields.
+    #[test]
+    fn a_call_says_which_agent_makes_it() {
+        let call = Call::parse(
+            r#"{"jsonrpc":"2.0","id":1,"agent":" Gemini \n(second line)","method":"project.open","params":{"path":"/p"}}"#,
+        )
+        .expect("a call");
+        assert_eq!(call.agent.as_deref(), Some("Gemini"));
+        assert_eq!(
+            call.request,
+            Request::ProjectOpen {
+                path: "/p".to_owned()
+            }
+        );
+        let bare = Call::parse(r#"{"method":"project.list","agent":"Codex"}"#).expect("a call");
+        assert_eq!(bare.agent.as_deref(), Some("Codex"));
+        let nameless = Call::parse(r#"{"method":"project.list","agent":7}"#).expect("a call");
+        assert_eq!(nameless.agent, None);
+        let none = Call::parse(r#"{"method":"project.list"}"#).expect("a call");
+        assert_eq!(none.agent, None);
+        assert_eq!(agent_name("  \u{7}  "), None);
+        assert_eq!(
+            agent_name(&"x".repeat(50)).map(|name| name.chars().count()),
+            Some(AGENT_NAME_MOST)
         );
     }
 

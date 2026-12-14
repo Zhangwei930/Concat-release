@@ -5,7 +5,8 @@ import { Wave } from "../primitives/wave.slint";
 import { Theme } from "../theme/theme.slint";
 import { Fmt, Payload } from "../util.slint";
 import { Glyph, Icon } from "../icons.slint";
-import { ClipData, ClipKind, DropData, TimelineTool, TrackData } from "model.slint";
+import { AgentCursorData, ClipData, ClipKind, DropData, TimelineTool, TrackData } from "model.slint";
+import { AgentCursor } from "agent-cursor.slint";
 import { ContextMenu, MenuItemData } from "../primitives/context-menu.slint";
 
 // The lanes: the ruler, the banded track stack, the clips on it, the playhead
@@ -1360,6 +1361,9 @@ export component Lanes inherits Rectangle {
     /// The answer to the last hover. `active` is also the verdict — false is
     /// how the drag is refused, and the cursor says so.
     in property <DropData> drop;
+    /// The agents editing this project from outside (live mode), each as
+    /// a cursor at the edit it made last.
+    in property <[AgentCursorData]> agents;
 
     property <length> px-per-second: 1px / Math.max(root.seconds-per-pixel, 0.000001);
     property <length> lanes-h: Math.max(0px, root.height - root.ruler-height);
@@ -1783,6 +1787,24 @@ export component Lanes inherits Rectangle {
                     overflow: elide;
                 }
             }
+        }
+
+        // ── the agents at work ───────────────────────────────────────────
+        // Over the clips and the ghost, under the ruler. Each reads its rows
+        // off the tracks here, where they are, and glides by itself.
+        for agent in root.agents: AgentCursor {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            item: agent;
+            scroll-left: root.scroll-left;
+            px-per-second: root.px-per-second;
+            ruler-height: root.ruler-height;
+            track-scroll: root.track-scroll;
+            point-depth: root.tracks[agent.row].top + root.tracks[agent.row].height * 0.6;
+            clip-depth: root.tracks[agent.clip-row].top + 4px;
+            clip-height: Math.max(2px, root.tracks[agent.clip-row].height - 10px);
         }
 
         // ── the ruler ────────────────────────────────────────────────────

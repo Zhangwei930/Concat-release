@@ -17,7 +17,8 @@ import { DockDivider, DockSide, SeatBox } from "dock.slint";
 import { PaneKind } from "workspace/pane-switcher.slint";
 import { MenuItemData } from "primitives/context-menu.slint";
 import {
-    ClipData, ClipField, ClipTextField, DropData, SelectedClipData, SelectedTransitionData,
+    AgentCursorData, ClipData, ClipField, ClipTextField, DropData, SelectedClipData,
+    SelectedTransitionData,
     StageGuideData, StageItemData, TimelineTabData, TimelineTool, TrackData,
     TrackSize,
 } from "timeline/model.slint";
@@ -360,6 +361,8 @@ export global Editor {
     in-out property <int> timeline-current-tab;
     in-out property <[TrackData]> tracks;
     in-out property <[ClipData]> clips;
+    /// The agents editing the project on screen (live mode), as cursors.
+    in-out property <[AgentCursorData]> agents;
     in-out property <TimelineTool> tool;
     in-out property <bool> snap;
     /// The playhead scrubs in steps: to the timeline's start, clip edges,

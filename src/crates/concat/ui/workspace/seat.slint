@@ -530,6 +530,7 @@ export component Seat inherits Rectangle {
             band-selected(a, b, c, d, additive) => { Editor.band-selected(a, b, c, d, additive); }
             scrolled(seconds) => { Editor.scrolled(seconds); }
             drop: Editor.drop;
+            agents: Editor.agents;
             drag-hovered(payload, seconds, row) => {
                 Editor.drag-hovered(payload, seconds, row);
             }

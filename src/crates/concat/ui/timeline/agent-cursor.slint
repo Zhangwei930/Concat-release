@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+import { Theme } from "../theme/theme.slint";
+import { AgentCursorData } from "model.slint";
+
+// An agent's cursor on the lanes (live mode): a pointer in the agent's
+// colour with its name on a tag beside it, gliding to where its last edit
+// landed, and an outline that flashes round the clip that edit touched.
+// What the agent did shows on the tag for a moment after each edit, then
+// the tag says its name alone.
+//
+// The cursor covers the lanes and draws nothing that takes the pointer:
+// Rectangles, a Path and Text take no clicks, so a person editing beside
+// the agent works through it.
+//
+// What glides is the instant and the depth down the stack, not pixels:
+// the cursor keeps its place while the person scrolls or zooms, and moves
+// only when its agent does.
+export component AgentCursor inherits Rectangle {
+    in property <AgentCursorData> item;
+    /// The lanes' view, which turns an instant and a depth into a place.
+    in property <float> scroll-left;
+    in property <length> px-per-second;
+    in property <length> ruler-height;
+    in property <length> track-scroll;
+    /// How far down the stack the cursor's tip sits, and the outlined
+    /// clip's top and height: the lanes read them off the tracks.
+    in property <length> point-depth;
+    in property <length> clip-depth;
+    in property <length> clip-height;
+
+    property <float> glide-seconds: root.item.seconds;
+    property <length> glide-depth: root.point-depth;
+    animate glide-seconds, glide-depth {
+        duration: 520ms;
+        easing: cubic-bezier(0.3, 0.0, 0.2, 1.0);
+    }
+
+    // Held inside the lanes, under the ruler: an agent at work off to one
+    // side is still seen at work, at the edge nearest it.
+    property <length> tip-x: Math.max(2px, Math.min(root.width - 24px,
+        (root.glide-seconds - root.scroll-left) * root.px-per-second));
+    property <length> tip-y: Math.max(root.ruler-height + 2px, Math.min(root.height - 26px,
+        root.ruler-height + root.glide-depth - root.track-scroll));
+
+    // Lit by each edit: the outline, at once, then fading; the action on
+    // the tag a little longer.
+    property <int> beat: root.item.beat;
+    property <bool> lit;
+    property <bool> telling;
+    function light() {
+        root.lit = true;
+        root.telling = root.item.action != "";
+        unlight.running = false;
+        unlight.running = true;
+        untell.running = false;
+        untell.running = true;
+    }
+    changed beat => { root.light(); }
+    // A cursor that arrives with an edit already made lights for it too.
+    init => {
+        if (root.item.beat > 0) {
+            root.light();
+        }
+    }
+    unlight := Timer {
+        interval: 650ms;
+        running: false;
+        triggered => {
+            root.lit = false;
+            self.running = false;
+        }
+    }
+    untell := Timer {
+        interval: 2600ms;
+        running: false;
+        triggered => {
+            root.telling = false;
+            self.running = false;
+        }
+    }
+
+    // ── the outline round the clip it touched ───────────────────────────
+    // Border only, its alpha animated, never `opacity`: an outline is as
+    // wide as its clip, and opacity would make it a layer that wide.
+    outline := Rectangle {
+        x: (root.item.clip-start - root.scroll-left) * root.px-per-second - 2px;
+        y: root.ruler-height + root.clip-depth - root.track-scroll - 2px;
+        width: Math.max(0px, root.item.clip-duration * root.px-per-second + 4px);
+        height: root.clip-height + 4px;
+        visible: root.item.clip-duration > 0 && self.y + self.height > root.ruler-height;
+        border-radius: Theme.r-sm + 2px;
+        border-width: 2px;
+        border-color: root.item.color.with-alpha(0.35);
+        background: transparent;
+    }
+
+    // ── the pointer and its tag ─────────────────────────────────────────
+    hand := Rectangle {
+        x: root.tip-x;
+        y: root.tip-y;
+        width: tag.x + tag.width;
+        height: tag.y + tag.height;
+        opacity: 0;
+        init => { self.opacity = 1; }
+        animate opacity { duration: 280ms; }
+
+        Path {
+            x: 0;
+            y: 0;
+            width: 14px;
+            height: 20px;
+            viewbox-width: 14;
+            viewbox-height: 20;
+            commands: "M 1 1 L 1 16.5 L 5 12.8 L 7.8 18.8 L 10.4 17.7 L 7.7 11.8 L 12.8 11.8 Z";
+            fill: root.item.color;
+            stroke: #ffffff;
+            stroke-width: 1.2px;
+        }
+
+        tag := Rectangle {
+            x: 11px;
+            y: 15px;
+            width: words.preferred-width + 12px;
+            height: 18px;
+            border-radius: 4px;
+            background: root.item.color;
+            drop-shadow-blur: 4px;
+            drop-shadow-color: #00000066;
+            drop-shadow-offset-y: 1px;
+
+            words := Text {
+                x: 6px;
+                width: self.preferred-width;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.telling ? root.item.name + " · " + root.item.action : root.item.name;
+                color: root.item.ink;
+                font-size: Theme.fs-sm;
+                font-weight: 600;
+            }
+            animate width { duration: 180ms; easing: ease-out; }
+        }
+    }
+
+    states [
+        lit when root.lit: {
+            outline.border-color: root.item.color;
+            outline.background: root.item.color.with-alpha(0.14);
+            in {
+                animate outline.border-color, outline.background { duration: 120ms; }
+            }
+            out {
+                animate outline.border-color, outline.background { duration: 900ms; }
+            }
+        }
+    ]
+}

@@ -55,6 +55,8 @@ Through the window, the agent can also edit the project you have open, while you
 - it is autosaved like your own edits, and `project_save` is the window's save. Renaming happens in the window;
 - `project_close` only lets go: the project stays open on your screen.
 
+Each agent also shows on the timeline as a cursor of its own: a pointer in its colour with its name on a tag, gliding to the clip its last edit touched, outlining that clip for a moment and saying what it did ("Codex · Split"). Several agents at once - each through its own `concat --mcp` - each get one, so you can see whose hand every edit is. The name is what the MCP client calls itself, tidied (`codex-mcp-client` shows as Codex); set `CONCAT_AGENT_NAME` in the server's `env` to choose another. A script on the JSON-RPC socket gives its name as `"agent": "..."` beside the method.
+
 The agent's other projects are still its own, apart from the window, as before.
 
 ## What the agent can do

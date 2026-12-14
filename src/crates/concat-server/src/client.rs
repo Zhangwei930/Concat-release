@@ -26,6 +26,9 @@ pub struct Client {
     writer: TcpStream,
     next_id: u64,
     address: SocketAddr,
+    /// The name every call goes out under, when one was given: the
+    /// window draws the agent's cursor by it.
+    agent: Option<String>,
 }
 
 impl Client {
@@ -48,6 +51,7 @@ impl Client {
             writer,
             next_id: 1,
             address,
+            agent: None,
         };
         client
             .exchange("auth", json!({ "token": token }))
@@ -63,6 +67,17 @@ impl Client {
     /// Where this client is connected.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Makes every call from here on under `agent`'s name (see
+    /// [`concat_api::rpc::Call::agent`]); `None` makes them under none.
+    pub fn set_agent(&mut self, agent: Option<String>) {
+        self.agent = agent.as_deref().and_then(concat_api::rpc::agent_name);
+    }
+
+    /// The name calls go out under.
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
     }
 
     /// Runs one request and returns its result, as the JSON the server
@@ -84,7 +99,10 @@ impl Client {
     fn exchange(&mut self, method: &str, params: Value) -> Result<Value, ApiError> {
         let id = self.next_id;
         self.next_id += 1;
-        let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let mut line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Some(agent) = &self.agent {
+            line["agent"] = json!(agent);
+        }
         let gone = |error: &dyn std::fmt::Display| {
             ApiError::failed(format!(
                 "the connection to the Concat server failed: {error}"

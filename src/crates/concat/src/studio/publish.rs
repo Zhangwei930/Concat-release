@@ -348,6 +348,9 @@ impl Studio {
                 .collect(),
         );
 
+        // The agents at work on it, where their last edits landed.
+        sync(&models.agents, self.agents.rows());
+
         // What is under the playhead. The topmost picture wins, the way the
         // compositor stacks them: the lanes come bottom first, so the last
         // one found.

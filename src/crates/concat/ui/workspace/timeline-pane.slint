@@ -11,7 +11,7 @@ import { ContextMenu, MenuItemData, MenuMetrics, MenuRow } from "../primitives/c
 import { HairlineSplitter } from "splitter.slint";
 import { ThinHScrollbar, ThinScrollbar } from "../primitives/scrollbar.slint";
 import {
-    ClipData, DropData, TimelineTabData, TimelineTool, TrackData, TrackSize,
+    AgentCursorData, ClipData, DropData, TimelineTabData, TimelineTool, TrackData, TrackSize,
 } from "../timeline/model.slint";
 import { TimelineTabs } from "../timeline/tabs.slint";
 import { TimelineTray } from "../timeline/tray.slint";
@@ -170,6 +170,8 @@ export component TimelinePane inherits Rectangle {
 
     /// A library card dragged over the lanes, and let go of. See DropData.
     in property <DropData> drop;
+    /// The agents editing the project from outside; see AgentCursorData.
+    in property <[AgentCursorData]> agents;
     callback drag-hovered(payload: string, seconds: float, y: length);
     callback dropped(payload: string, seconds: float, y: length);
     callback track-flag-changed(index: int, visible: bool, muted: bool, locked: bool);
@@ -596,6 +598,7 @@ export component TimelinePane inherits Rectangle {
                 scrolled(seconds) => { root.scrolled(seconds); }
 
                 drop: root.drop;
+                agents: root.agents;
                 drag-hovered(payload, seconds, row) => {
                     root.drag-hovered(payload, seconds, row);
                 }

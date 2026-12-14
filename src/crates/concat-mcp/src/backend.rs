@@ -45,6 +45,11 @@ pub trait Backend: Send {
 
     /// The session is over: stop what is running, and wait for it.
     fn finish(&mut self) {}
+
+    /// Says which agent the calls from here on are made for: the name
+    /// the window shows its cursor by. Through the window only; a backend
+    /// with no window to show it in ignores it.
+    fn set_agent(&mut self, _agent: Option<String>) {}
 }
 
 /// Which backend `concat --mcp` uses.
@@ -154,7 +159,9 @@ impl Backend for Window {
                         error.message
                     ))
                 })?;
+                let agent = self.client.agent().map(str::to_owned);
                 *self = again;
+                self.client.set_agent(agent);
                 self.client.call(&request)
             }
             outcome => outcome,
@@ -162,7 +169,16 @@ impl Backend for Window {
     }
 
     fn describe(&self) -> Value {
-        serde_json::json!({ "mode": "window", "address": self.client.address().to_string() })
+        let mut described =
+            serde_json::json!({ "mode": "window", "address": self.client.address().to_string() });
+        if let Some(agent) = self.client.agent() {
+            described["agent"] = serde_json::json!(agent);
+        }
+        described
+    }
+
+    fn set_agent(&mut self, agent: Option<String>) {
+        self.client.set_agent(agent);
     }
 }
 

@@ -40,6 +40,54 @@ pub const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-1
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
+const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
+
+/// Names the agent this server's calls are made for, over what its client
+/// calls itself: what the window shows its cursor by.
+pub const AGENT_ENV: &str = "CONCAT_AGENT_NAME";
+
+/// The name a client is shown by, from what it calls itself: the agents
+/// people know by name are called by it ("codex-mcp-client" is Codex,
+/// "gemini-cli-mcp-client" is Gemini), any other by the first word of its own
+/// name, capitalised.
+pub fn agent_label(client: &str) -> Option<String> {
+    const KNOWN: [(&str, &str); 12] = [
+        ("claude", "Claude"),
+        ("codex", "Codex"),
+        ("gemini", "Gemini"),
+        ("antigravity", "Antigravity"),
+        ("cursor", "Cursor"),
+        ("grok", "Grok"),
+        ("copilot", "Copilot"),
+        ("windsurf", "Windsurf"),
+        ("cline", "Cline"),
+        ("goose", "Goose"),
+        ("qwen", "Qwen"),
+        ("kimi", "Kimi"),
+    ];
+    let lower = client.to_lowercase();
+    if let Some((_, name)) = KNOWN.iter().find(|(word, _)| lower.contains(word)) {
+        return Some((*name).to_owned());
+    }
+    let word = client
+        .split(|c: char| c == '-' || c == '_' || c == '/' || c.is_whitespace())
+        .find(|word| !word.is_empty())?;
+    let mut chars = word.chars();
+    let first = chars.next()?;
+    concat_api::rpc::agent_name(&format!("{}{}", first.to_uppercase(), chars.as_str()))
+}
+
+/// What a client calls itself, where it says: `initialize`'s
+/// `clientInfo`, or a modern request's metadata.
+fn client_name<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
+    let named = |info: Option<&'a Value>| info?.get("name")?.as_str();
+    if method == "initialize"
+        && let Some(name) = named(params.get("clientInfo"))
+    {
+        return Some(name);
+    }
+    named(params.get("_meta").and_then(|meta| meta.get(META_CLIENT)))
+}
 /// The longest line read: a tool call's arguments are small.
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 /// How many cancellations of requests not yet begun are remembered.
@@ -131,10 +179,20 @@ pub fn serve(
         return;
     }
     let toolbox = Toolbox::new();
+    // A name given to the server outright is the one it goes by, whatever
+    // its client calls itself.
+    let named = std::env::var(AGENT_ENV)
+        .ok()
+        .and_then(|name| concat_api::rpc::agent_name(&name));
+    if named.is_some() {
+        backend.set_agent(named.clone());
+    }
     let mut server = Server {
         toolbox,
         output: output.clone(),
         cancels,
+        fixed: named.is_some(),
+        agent: named,
     };
     for incoming in queue {
         server.handle(incoming, backend.as_mut());
@@ -294,11 +352,22 @@ struct Server {
     toolbox: Toolbox,
     output: Output,
     cancels: Arc<Mutex<Cancels>>,
+    /// The name the calls are made under, and whether it was given
+    /// outright ([`AGENT_ENV`]) rather than learnt from the client.
+    agent: Option<String>,
+    fixed: bool,
 }
 
 impl Server {
     fn handle(&mut self, incoming: Incoming, backend: &mut dyn Backend) {
         let Incoming { id, method, params } = incoming;
+        if !self.fixed
+            && let Some(label) = client_name(&method, &params).and_then(agent_label)
+            && self.agent.as_deref() != Some(label.as_str())
+        {
+            backend.set_agent(Some(label.clone()));
+            self.agent = Some(label);
+        }
         let key = id.to_string();
         let flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut cancels) = self.cancels.lock() {
@@ -518,6 +587,64 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).expect("each line is JSON"))
             .collect()
+    }
+
+    /// A backend that keeps the names it is told to call under.
+    #[derive(Clone, Default)]
+    struct Named(Arc<Mutex<Vec<Option<String>>>>);
+
+    impl Backend for Named {
+        fn call(&mut self, _request: Request) -> Result<Value, ApiError> {
+            Ok(json!({}))
+        }
+
+        fn describe(&self) -> Value {
+            json!({ "mode": "test" })
+        }
+
+        fn set_agent(&mut self, agent: Option<String>) {
+            self.0.lock().expect("lock").push(agent);
+        }
+    }
+
+    #[test]
+    fn the_agents_people_know_are_called_by_their_names() {
+        assert_eq!(agent_label("claude-code").as_deref(), Some("Claude"));
+        assert_eq!(agent_label("Claude Desktop").as_deref(), Some("Claude"));
+        assert_eq!(agent_label("codex-mcp-client").as_deref(), Some("Codex"));
+        assert_eq!(
+            agent_label("gemini-cli-mcp-client").as_deref(),
+            Some("Gemini")
+        );
+        assert_eq!(agent_label("Antigravity").as_deref(), Some("Antigravity"));
+        assert_eq!(agent_label("my-agent").as_deref(), Some("My"));
+        assert_eq!(agent_label("räven_bot").as_deref(), Some("Räven"));
+        assert_eq!(agent_label(" -- "), None);
+    }
+
+    /// The client's name in `initialize` is what the calls go out under,
+    /// told to the backend once, and again only when it changes.
+    #[test]
+    fn the_client_says_who_the_calls_are_made_for() {
+        let named = Named::default();
+        let mut input = Vec::new();
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"2"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code"}}}"#,
+        ] {
+            input.extend_from_slice(line.as_bytes());
+            input.push(b'\n');
+        }
+        serve(
+            Cursor::new(input),
+            Shared::default(),
+            Box::new(named.clone()),
+        );
+        assert_eq!(
+            *named.0.lock().expect("lock"),
+            vec![Some("Claude".to_owned())]
+        );
     }
 
     #[test]
