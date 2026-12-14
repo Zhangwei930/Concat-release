@@ -38,11 +38,21 @@ export component AgentCursor inherits Rectangle {
     }
 
     // Held inside the lanes, under the ruler: an agent at work off to one
-    // side is still seen at work, at the edge nearest it.
-    property <length> tip-x: Math.max(2px, Math.min(root.width - 24px,
-        (root.glide-seconds - root.scroll-left) * root.px-per-second));
-    property <length> tip-y: Math.max(root.ruler-height + 2px, Math.min(root.height - 26px,
-        root.ruler-height + root.glide-depth - root.track-scroll));
+    // side is still seen at work, at the edge nearest it, its tag saying
+    // which way the edit is - a cursor held at an edge would otherwise
+    // point at whatever is there instead.
+    property <length> left-most: 2px;
+    property <length> right-most: root.width - 24px;
+    property <length> top-most: root.ruler-height + 2px;
+    property <length> bottom-most: root.height - 26px;
+    property <length> want-x: (root.glide-seconds - root.scroll-left) * root.px-per-second;
+    property <length> want-y: root.ruler-height + root.glide-depth - root.track-scroll;
+    property <length> tip-x: Math.max(root.left-most, Math.min(root.right-most, root.want-x));
+    property <length> tip-y: Math.max(root.top-most, Math.min(root.bottom-most, root.want-y));
+    property <string> away: root.want-y < root.top-most ? "↑ "
+        : root.want-y > root.bottom-most ? "↓ "
+        : root.want-x < root.left-most ? "← "
+        : root.want-x > root.right-most ? "→ " : "";
 
     // Lit by each edit: the outline, at once, then fading; the action on
     // the tag a little longer.
@@ -135,7 +145,8 @@ export component AgentCursor inherits Rectangle {
                 width: self.preferred-width;
                 height: parent.height;
                 vertical-alignment: center;
-                text: root.telling ? root.item.name + " · " + root.item.action : root.item.name;
+                text: root.away + (root.telling
+                    ? root.item.name + " · " + root.item.action : root.item.name);
                 color: root.item.ink;
                 font-size: Theme.fs-sm;
                 font-weight: 600;
