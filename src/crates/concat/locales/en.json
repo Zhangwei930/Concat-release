@@ -674,6 +674,7 @@
   "settings.aiConnectedClaude": "Claude is connected. Quit and reopen the Claude app, then ask it to edit in Concat.",
   "settings.aiConnectedClaudeCode": "Claude Code is connected. Start a new Claude Code session, then ask it to edit in Concat.",
   "settings.aiConnectedCodex": "Codex is connected. Start a new Codex chat, then ask it to edit in Concat.",
+  "settings.aiConnectedOther": "{0} is connected. Start a new chat in {0}, then ask it to edit in Concat.",
   "settings.aiDisconnect": "Disconnect",
   "settings.aiDisconnected": "{0} is disconnected from Concat.",
   "settings.aiElsewhere": "Connected to another copy of Concat",

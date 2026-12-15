@@ -5,18 +5,21 @@
 //! at it with one press.
 //!
 //! Each of them starts Concat's MCP server (`concat --mcp`, see
-//! concat-mcp) from a list of servers it keeps in its own config: Claude
-//! Code in `~/.claude.json`, which its own `claude mcp` commands write;
-//! the Claude app in `claude_desktop_config.json`; Codex, the agent in the
-//! ChatGPT app, in `~/.codex/config.toml`. Connecting is putting Concat on
-//! that list under the name `concat`, and disconnecting is taking it off.
+//! concat-mcp) from a list of servers it keeps in its own config, and
+//! connecting is putting Concat on that list under the name `concat`;
+//! disconnecting is taking it off. The lists come in three kinds (see
+//! [`Store`]): Claude Code's, in `~/.claude.json`, which its own `claude
+//! mcp` commands write; an `mcpServers` object in a JSON file, which is
+//! what the Claude app, Antigravity, Cursor, Kiro, Devin, Windsurf and the
+//! Gemini CLI keep; and `[mcp_servers.<name>]` tables in a TOML file,
+//! which is what Codex and Grok Build keep.
 //!
 //! Nothing else in those files changes. Claude Code's file is written by
-//! Claude Code. The Claude app's is JSON that is read and written whole,
-//! so the first time it is changed a copy of it as it was is kept beside
-//! it. Codex's is TOML that people write by hand, comments and all, so
-//! only the lines of the `concat` table are replaced, the result is read
-//! back before it is written, and the first change keeps a copy too.
+//! Claude Code. A JSON file is read and written whole, so the first time
+//! it is changed a copy of it as it was is kept beside it. A TOML file is
+//! one people write by hand, comments and all, so only the lines of the
+//! `concat` table are replaced, the result is read back before it is
+//! written, and the first change keeps a copy too.
 //!
 //! Every function here does its work on the calling thread and some of it
 //! is a process (`claude mcp add`) or a file of a few megabytes
@@ -45,11 +48,36 @@ pub enum App {
     /// Codex: ChatGPT's coding agent, in the ChatGPT app and on the
     /// command line.
     Codex,
+    /// Antigravity, Google's agent editor, and its `agy` command.
+    Antigravity,
+    /// Grok Build, xAI's `grok` command.
+    GrokBuild,
+    /// Cursor, the editor, and its `cursor-agent` command.
+    Cursor,
+    /// Kiro, the editor, and `kiro-cli`.
+    Kiro,
+    /// Devin, the desktop app and the `devin` command.
+    Devin,
+    /// Windsurf, the editor.
+    Windsurf,
+    /// Google's `gemini` command.
+    GeminiCli,
 }
 
 impl App {
     /// The apps, in the order a list of them is shown.
-    pub const ALL: [App; 3] = [App::ClaudeCode, App::ClaudeApp, App::Codex];
+    pub const ALL: [App; 10] = [
+        App::ClaudeCode,
+        App::ClaudeApp,
+        App::Codex,
+        App::Antigravity,
+        App::GrokBuild,
+        App::Cursor,
+        App::Kiro,
+        App::Devin,
+        App::Windsurf,
+        App::GeminiCli,
+    ];
 
     /// The app's own name for itself. Product names, so never translated.
     pub fn name(self) -> &'static str {
@@ -57,8 +85,35 @@ impl App {
             App::ClaudeCode => "Claude Code",
             App::ClaudeApp => "Claude",
             App::Codex => "Codex (ChatGPT)",
+            App::Antigravity => "Antigravity",
+            App::GrokBuild => "Grok Build",
+            App::Cursor => "Cursor",
+            App::Kiro => "Kiro",
+            App::Devin => "Devin",
+            App::Windsurf => "Windsurf",
+            App::GeminiCli => "Gemini CLI",
         }
     }
+
+    /// Listed whether or not it is installed, with a way to get it: the
+    /// apps most people come to the page for. The rest are listed only on
+    /// a computer that has them, so the page is not a catalogue of every
+    /// agent there is.
+    pub fn always_listed(self) -> bool {
+        matches!(self, App::ClaudeCode | App::ClaudeApp | App::Codex)
+    }
+}
+
+/// Where an app keeps its list of servers, and in what shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Store {
+    /// Claude Code's, changed through its own `claude mcp`.
+    ClaudeCommand,
+    /// `{"mcpServers": {"concat": {"command": ..., "args": [...]}}}` in
+    /// a JSON file.
+    Json(PathBuf),
+    /// `[mcp_servers.concat]` with `command` and `args`, in a TOML file.
+    Toml(PathBuf),
 }
 
 /// Where an app stands with this Concat.
@@ -80,6 +135,15 @@ pub enum Link {
 /// all of it in a scratch folder: nothing here reads the environment.
 #[derive(Clone, Debug)]
 pub struct Places {
+    /// The home folder: most agents keep a dot-folder in it.
+    pub home: PathBuf,
+    /// The folder settings go in by the XDG rule - `XDG_CONFIG_HOME`, or
+    /// `~/.config`, on a Mac too - and `%APPDATA%` on Windows. Devin's is
+    /// in it.
+    pub user_config: PathBuf,
+    /// The folders apps are installed in on a Mac, for an app that has
+    /// never been opened and so has made no folder of its own yet.
+    pub apps: Vec<PathBuf>,
     /// The folder Claude Code keeps `.claude.json` in: `CLAUDE_CONFIG_DIR`,
     /// or the home folder.
     pub claude_config: PathBuf,
@@ -111,8 +175,18 @@ impl Places {
         let claude_config = var("CLAUDE_CONFIG_DIR").map_or_else(|| home.clone(), PathBuf::from);
         let codex_home = var("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from);
 
+        let user_config = if cfg!(windows) {
+            var("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from)
+        } else {
+            var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from)
+        };
+        let apps = if cfg!(target_os = "macos") {
+            vec![PathBuf::from("/Applications"), home.join("Applications")]
+        } else {
+            Vec::new()
+        };
+
         let (claude_app, claude_app_bundles, codex_app_bundles) = if cfg!(target_os = "macos") {
-            let apps = [PathBuf::from("/Applications"), home.join("Applications")];
             (
                 home.join("Library/Application Support/Claude"),
                 apps.iter().map(|apps| apps.join("Claude.app")).collect(),
@@ -131,8 +205,7 @@ impl Places {
                 Vec::new(),
             )
         } else {
-            let config = var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
-            (config.join("Claude"), Vec::new(), Vec::new())
+            (user_config.join("Claude"), Vec::new(), Vec::new())
         };
 
         let mut search: Vec<PathBuf> = std::env::var_os("PATH")
@@ -144,6 +217,7 @@ impl Places {
             home.join(".npm-global/bin"),
             home.join(".bun/bin"),
             home.join(".volta/bin"),
+            home.join(".grok/bin"),
         ]);
         if cfg!(windows) {
             if let Some(roaming) = var("APPDATA") {
@@ -166,6 +240,9 @@ impl Places {
         search.dedup();
 
         Some(Places {
+            home,
+            user_config,
+            apps,
             claude_config,
             claude_app,
             claude_app_bundles,
@@ -178,13 +255,56 @@ impl Places {
     fn claude_code_file(&self) -> PathBuf {
         self.claude_config.join(".claude.json")
     }
+}
 
-    fn claude_app_file(&self) -> PathBuf {
-        self.claude_app.join("claude_desktop_config.json")
+/// Where `app` keeps its list of servers.
+fn store(app: App, places: &Places) -> Store {
+    let home = &places.home;
+    match app {
+        App::ClaudeCode => Store::ClaudeCommand,
+        App::ClaudeApp => Store::Json(places.claude_app.join("claude_desktop_config.json")),
+        App::Codex => Store::Toml(places.codex_home.join("config.toml")),
+        App::Antigravity => Store::Json(home.join(".gemini/config/mcp_config.json")),
+        App::GrokBuild => Store::Toml(home.join(".grok/config.toml")),
+        App::Cursor => Store::Json(home.join(".cursor/mcp.json")),
+        App::Kiro => Store::Json(home.join(".kiro/settings/mcp.json")),
+        App::Devin => Store::Json(places.user_config.join("devin/mcp_config.json")),
+        App::Windsurf => Store::Json(home.join(".codeium/windsurf/mcp_config.json")),
+        App::GeminiCli => Store::Json(home.join(".gemini/settings.json")),
     }
+}
 
-    fn codex_file(&self) -> PathBuf {
-        self.codex_home.join("config.toml")
+/// Whether `app` is on this computer, as far as can be told: its command,
+/// its app, or the folder it makes the first time it runs.
+fn installed(app: App, places: &Places) -> bool {
+    let bundle = |name: &str| places.apps.iter().any(|apps| apps.join(name).exists());
+    let command = |name: &str| find_command(name, places).is_some();
+    let home = &places.home;
+    match app {
+        App::ClaudeCode => command("claude"),
+        App::ClaudeApp => {
+            places.claude_app.is_dir() || places.claude_app_bundles.iter().any(|app| app.exists())
+        }
+        App::Codex => {
+            places.codex_home.is_dir()
+                || command("codex")
+                || places.codex_app_bundles.iter().any(|app| app.exists())
+        }
+        App::Antigravity => {
+            bundle("Antigravity.app") || command("agy") || home.join(".gemini/antigravity").is_dir()
+        }
+        App::GrokBuild => command("grok") || home.join(".grok").is_dir(),
+        App::Cursor => {
+            bundle("Cursor.app") || command("cursor-agent") || home.join(".cursor").is_dir()
+        }
+        App::Kiro => bundle("Kiro.app") || command("kiro-cli") || home.join(".kiro").is_dir(),
+        App::Devin => {
+            bundle("Devin.app") || command("devin") || places.user_config.join("devin").is_dir()
+        }
+        // Not by folder: `.codeium` is made by Codeium's other editors' plugins too.
+        App::Windsurf => bundle("Windsurf.app") || command("windsurf"),
+        // Not by folder: `.gemini` is Antigravity's as well.
+        App::GeminiCli => command("gemini"),
     }
 }
 
@@ -229,24 +349,13 @@ fn is_program(path: &Path) -> bool {
 
 /// Where `app` stands with the Concat at `exe`.
 pub fn link(app: App, places: &Places, exe: &Path) -> Link {
-    let installed = match app {
-        App::ClaudeCode => find_command("claude", places).is_some(),
-        App::ClaudeApp => {
-            places.claude_app.is_dir() || places.claude_app_bundles.iter().any(|app| app.exists())
-        }
-        App::Codex => {
-            places.codex_home.is_dir()
-                || find_command("codex", places).is_some()
-                || places.codex_app_bundles.iter().any(|app| app.exists())
-        }
-    };
-    if !installed {
+    if !installed(app, places) {
         return Link::Missing;
     }
-    let listed = match app {
-        App::ClaudeCode => json_command(&places.claude_code_file()),
-        App::ClaudeApp => json_command(&places.claude_app_file()),
-        App::Codex => toml_command(&places.codex_file()),
+    let listed = match store(app, places) {
+        Store::ClaudeCommand => json_command(&places.claude_code_file()),
+        Store::Json(file) => json_command(&file),
+        Store::Toml(file) => toml_command(&file),
     };
     match listed {
         None => Link::Off,
@@ -259,8 +368,8 @@ pub fn link(app: App, places: &Places, exe: &Path) -> Link {
 /// was there.
 pub fn connect(app: App, places: &Places, exe: &Path) -> Result<(), String> {
     let program = exe.to_string_lossy().into_owned();
-    match app {
-        App::ClaudeCode => {
+    match store(app, places) {
+        Store::ClaudeCommand => {
             let claude = find_command("claude", places).ok_or_else(|| missing(app))?;
             if json_command(&places.claude_code_file()).is_some() {
                 claude_mcp(&claude, &["remove", "--scope", "user", SERVER])?;
@@ -270,29 +379,37 @@ pub fn connect(app: App, places: &Places, exe: &Path) -> Result<(), String> {
                 &["add", "--scope", "user", SERVER, "--", &program, MCP_ARG],
             )
         }
-        App::ClaudeApp => {
-            fs::create_dir_all(&places.claude_app).map_err(|error| error.to_string())?;
-            edit_json(&places.claude_app_file(), Some(&program))
+        Store::Json(file) => {
+            make_folder_of(&file)?;
+            edit_json(app, &file, Some(&program))
         }
-        App::Codex => {
-            fs::create_dir_all(&places.codex_home).map_err(|error| error.to_string())?;
-            edit_toml(&places.codex_file(), Some(&program))
+        Store::Toml(file) => {
+            make_folder_of(&file)?;
+            edit_toml(app, &file, Some(&program))
         }
+    }
+}
+
+fn make_folder_of(file: &Path) -> Result<(), String> {
+    match file.parent() {
+        Some(folder) => fs::create_dir_all(folder)
+            .map_err(|error| format!("could not make {}: {error}", folder.display())),
+        None => Ok(()),
     }
 }
 
 /// Takes Concat off `app`'s list. Taking off what is not there is fine.
 pub fn disconnect(app: App, places: &Places) -> Result<(), String> {
-    match app {
-        App::ClaudeCode => {
+    match store(app, places) {
+        Store::ClaudeCommand => {
             if json_command(&places.claude_code_file()).is_none() {
                 return Ok(());
             }
             let claude = find_command("claude", places).ok_or_else(|| missing(app))?;
             claude_mcp(&claude, &["remove", "--scope", "user", SERVER])
         }
-        App::ClaudeApp => edit_json(&places.claude_app_file(), None),
-        App::Codex => edit_toml(&places.codex_file(), None),
+        Store::Json(file) => edit_json(app, &file, None),
+        Store::Toml(file) => edit_toml(app, &file, None),
     }
 }
 
@@ -376,38 +493,42 @@ fn toml_command(file: &Path) -> Option<String> {
     )
 }
 
-/// The Claude app's config with Concat listed as `program`, or with it
-/// taken off when `program` is None. The rest of the file is kept.
-fn edit_json(file: &Path, program: Option<&str>) -> Result<(), String> {
+/// A JSON config with Concat listed as `program`, or with it taken off
+/// when `program` is None. The rest of the file is kept.
+fn edit_json(app: App, file: &Path, program: Option<&str>) -> Result<(), String> {
     let before = match fs::read_to_string(file) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("could not read {}: {error}", file.display())),
     };
-    let Some(after) = json_with(before.as_deref(), program)? else {
+    let Some(after) = json_with(app.name(), before.as_deref(), program)? else {
         return Ok(());
     };
     write_keeping_original(file, before.as_deref(), &after)
 }
 
 /// What [`edit_json`] writes, or None when there is nothing to change.
-fn json_with(before: Option<&str>, program: Option<&str>) -> Result<Option<String>, String> {
+fn json_with(
+    name: &str,
+    before: Option<&str>,
+    program: Option<&str>,
+) -> Result<Option<String>, String> {
     let mut root: serde_json::Value = match before {
         Some(text) if !text.trim().is_empty() => serde_json::from_str(text)
-            .map_err(|error| format!("the Claude app's config does not read as JSON: {error}"))?,
+            .map_err(|error| format!("{name}'s config does not read as JSON: {error}"))?,
         _ if program.is_none() => return Ok(None),
         _ => serde_json::Value::Object(serde_json::Map::new()),
     };
     let object = root
         .as_object_mut()
-        .ok_or("the Claude app's config is not a JSON object")?;
+        .ok_or_else(|| format!("{name}'s config is not a JSON object"))?;
     match program {
         Some(program) => {
             let servers = object
                 .entry("mcpServers")
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
-                .ok_or("the Claude app's mcpServers is not a JSON object")?;
+                .ok_or_else(|| format!("{name}'s mcpServers is not a JSON object"))?;
             servers.insert(
                 SERVER.to_owned(),
                 serde_json::json!({ "command": program, "args": [MCP_ARG] }),
@@ -431,14 +552,14 @@ fn json_with(before: Option<&str>, program: Option<&str>) -> Result<Option<Strin
     Ok(Some(text))
 }
 
-/// Codex's config with Concat listed as `program`, or taken off.
-fn edit_toml(file: &Path, program: Option<&str>) -> Result<(), String> {
+/// A TOML config with Concat listed as `program`, or taken off.
+fn edit_toml(app: App, file: &Path, program: Option<&str>) -> Result<(), String> {
     let before = match fs::read_to_string(file) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("could not read {}: {error}", file.display())),
     };
-    let Some(after) = toml_with(before.as_deref().unwrap_or(""), program)? else {
+    let Some(after) = toml_with(app.name(), before.as_deref().unwrap_or(""), program)? else {
         return Ok(());
     };
     write_keeping_original(file, before.as_deref(), &after)
@@ -453,11 +574,11 @@ fn edit_toml(file: &Path, program: Option<&str>) -> Result<(), String> {
 /// read as TOML and list exactly what was asked, or nothing is written: a
 /// file that names Concat some other way (an inline table, dotted keys)
 /// is refused rather than half changed.
-fn toml_with(before: &str, program: Option<&str>) -> Result<Option<String>, String> {
+fn toml_with(name: &str, before: &str, program: Option<&str>) -> Result<Option<String>, String> {
     if !before.trim().is_empty() {
         before
             .parse::<toml::Table>()
-            .map_err(|error| format!("Codex's config.toml does not read as TOML: {error}"))?;
+            .map_err(|error| format!("{name}'s config.toml does not read as TOML: {error}"))?;
     }
     let listed = |text: &str| -> Option<String> {
         let root: toml::Table = text.parse().ok()?;
@@ -551,11 +672,10 @@ fn toml_with(before: &str, program: Option<&str>) -> Result<Option<String>, Stri
     let wanted = program.map(str::to_owned);
     let reads = out.trim().is_empty() || out.parse::<toml::Table>().is_ok();
     if !reads || listed(&out) != wanted {
-        return Err(
-            "Codex's config.toml lists Concat in a way this can't change; \
+        return Err(format!(
+            "{name}'s config.toml lists Concat in a way this can't change; \
              edit the [mcp_servers.concat] table in it by hand"
-                .to_owned(),
-        );
+        ));
     }
     Ok(Some(out))
 }
@@ -649,6 +769,9 @@ mod tests {
 
     fn places(root: &Path) -> Places {
         Places {
+            home: root.join("home"),
+            user_config: root.join("home/.config"),
+            apps: Vec::new(),
             claude_config: root.join("home"),
             claude_app: root.join("claude-app"),
             claude_app_bundles: Vec::new(),
@@ -674,7 +797,7 @@ mod tests {
         let root = scratch("claude-app");
         let places = places(&root);
         fs::create_dir_all(&places.claude_app).unwrap();
-        let file = places.claude_app_file();
+        let file = places.claude_app.join("claude_desktop_config.json");
         let theirs = r#"{"preferences":{"sidebar":true},"mcpServers":{"files":{"command":"fs"}}}"#;
         fs::write(&file, theirs).unwrap();
         let exe = Path::new(EXE);
@@ -717,8 +840,10 @@ mod tests {
         );
         // Taken off again, the list it was given goes too.
         disconnect(App::ClaudeApp, &places).unwrap();
-        let written: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(places.claude_app_file()).unwrap()).unwrap();
+        let written: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(places.claude_app.join("claude_desktop_config.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(written, serde_json::json!({}));
     }
 
@@ -727,10 +852,14 @@ mod tests {
         let root = scratch("claude-app-broken");
         let places = places(&root);
         fs::create_dir_all(&places.claude_app).unwrap();
-        fs::write(places.claude_app_file(), "{ not json").unwrap();
+        fs::write(
+            places.claude_app.join("claude_desktop_config.json"),
+            "{ not json",
+        )
+        .unwrap();
         assert!(connect(App::ClaudeApp, &places, Path::new(EXE)).is_err());
         assert_eq!(
-            fs::read_to_string(places.claude_app_file()).unwrap(),
+            fs::read_to_string(places.claude_app.join("claude_desktop_config.json")).unwrap(),
             "{ not json"
         );
     }
@@ -741,7 +870,7 @@ mod tests {
         let places = places(&root);
         fs::create_dir_all(&places.claude_app).unwrap();
         fs::write(
-            places.claude_app_file(),
+            places.claude_app.join("claude_desktop_config.json"),
             r#"{"mcpServers":{"concat":{"command":"/old/concat","args":["--mcp"]}}}"#,
         )
         .unwrap();
@@ -775,7 +904,7 @@ trust_level = \"trusted\"
 
     #[test]
     fn codex_has_its_concat_table_replaced_in_place() {
-        let after = toml_with(CODEX, Some(EXE)).unwrap().unwrap();
+        let after = toml_with("Codex", CODEX, Some(EXE)).unwrap().unwrap();
         assert_eq!(
             after,
             format!(
@@ -800,7 +929,7 @@ trust_level = \"trusted\"
 
     #[test]
     fn codex_has_its_concat_table_taken_out_leaving_one_gap() {
-        let after = toml_with(CODEX, None).unwrap().unwrap();
+        let after = toml_with("Codex", CODEX, None).unwrap().unwrap();
         assert_eq!(
             after,
             "\
@@ -816,33 +945,33 @@ trust_level = \"trusted\"
 "
         );
         // Nothing to take out is no change at all.
-        assert_eq!(toml_with(&after, None).unwrap(), None);
+        assert_eq!(toml_with("Codex", &after, None).unwrap(), None);
     }
 
     #[test]
     fn codex_without_concat_gets_the_table_at_the_end() {
         let theirs = "model = \"gpt-5\"\n\n[projects.\"/a\"]\ntrust_level = \"trusted\"";
-        let after = toml_with(theirs, Some(EXE)).unwrap().unwrap();
+        let after = toml_with("Codex", theirs, Some(EXE)).unwrap().unwrap();
         assert_eq!(
             after,
             format!("{theirs}\n\n[mcp_servers.concat]\ncommand = \"{EXE}\"\nargs = [\"--mcp\"]\n")
         );
-        let empty = toml_with("", Some(EXE)).unwrap().unwrap();
+        let empty = toml_with("Codex", "", Some(EXE)).unwrap().unwrap();
         assert!(empty.starts_with("[mcp_servers.concat]\n"));
     }
 
     #[test]
     fn codex_listing_concat_inline_is_refused_not_mangled() {
         let inline = "[mcp_servers]\nconcat = { command = \"/old/concat\" }\n";
-        assert!(toml_with(inline, Some(EXE)).is_err());
-        assert!(toml_with(inline, None).is_err());
-        assert!(toml_with("this is = not [toml", Some(EXE)).is_err());
+        assert!(toml_with("Codex", inline, Some(EXE)).is_err());
+        assert!(toml_with("Codex", inline, None).is_err());
+        assert!(toml_with("Codex", "this is = not [toml", Some(EXE)).is_err());
     }
 
     #[test]
     fn a_windows_path_is_written_as_a_toml_string() {
         let exe = r"C:\Program Files\Concat\concat.exe";
-        let after = toml_with("", Some(exe)).unwrap().unwrap();
+        let after = toml_with("Codex", "", Some(exe)).unwrap().unwrap();
         assert!(after.contains(r#"command = "C:\\Program Files\\Concat\\concat.exe""#));
         assert_eq!(toml_command_in(&after).as_deref(), Some(exe));
     }
@@ -861,7 +990,7 @@ trust_level = \"trusted\"
         let root = scratch("codex");
         let places = places(&root);
         fs::create_dir_all(&places.codex_home).unwrap();
-        fs::write(places.codex_file(), CODEX).unwrap();
+        fs::write(places.codex_home.join("config.toml"), CODEX).unwrap();
         let exe = Path::new(EXE);
         assert_eq!(
             link(App::Codex, &places, exe),
@@ -875,6 +1004,81 @@ trust_level = \"trusted\"
         );
         disconnect(App::Codex, &places).unwrap();
         assert_eq!(link(App::Codex, &places, exe), Link::Off);
+    }
+
+    #[test]
+    fn the_other_agents_are_listed_only_where_they_are_installed() {
+        let root = scratch("others-missing");
+        let places = places(&root);
+        for app in App::ALL {
+            assert_eq!(
+                app.always_listed(),
+                matches!(app, App::ClaudeCode | App::ClaudeApp | App::Codex)
+            );
+        }
+        assert_eq!(link(App::Cursor, &places, Path::new(EXE)), Link::Missing);
+    }
+
+    #[test]
+    fn every_json_agent_is_connected_through_its_own_file() {
+        let root = scratch("json-agents");
+        let places = places(&root);
+        let exe = Path::new(EXE);
+        for (app, file, made) in [
+            (
+                App::Antigravity,
+                ".gemini/config/mcp_config.json",
+                ".gemini/antigravity",
+            ),
+            (App::Cursor, ".cursor/mcp.json", ".cursor"),
+            (App::Kiro, ".kiro/settings/mcp.json", ".kiro"),
+            (App::Devin, ".config/devin/mcp_config.json", ".config/devin"),
+        ] {
+            fs::create_dir_all(places.home.join(made)).unwrap();
+            assert_eq!(link(app, &places, exe), Link::Off, "{app:?}");
+            connect(app, &places, exe).unwrap();
+            assert_eq!(link(app, &places, exe), Link::On, "{app:?}");
+            let written: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(places.home.join(file)).unwrap()).unwrap();
+            assert_eq!(written["mcpServers"]["concat"]["command"], EXE, "{app:?}");
+            disconnect(app, &places).unwrap();
+            assert_eq!(link(app, &places, exe), Link::Off, "{app:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_config_file_is_a_config_with_nothing_in_it() {
+        // Antigravity makes its file empty, and reads one that is.
+        let root = scratch("empty-json");
+        let places = places(&root);
+        fs::create_dir_all(places.home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(places.home.join(".gemini/antigravity")).unwrap();
+        fs::write(places.home.join(".gemini/config/mcp_config.json"), "").unwrap();
+        connect(App::Antigravity, &places, Path::new(EXE)).unwrap();
+        assert_eq!(link(App::Antigravity, &places, Path::new(EXE)), Link::On);
+    }
+
+    #[test]
+    fn grok_build_is_connected_through_its_toml_like_codex() {
+        let root = scratch("grok");
+        let places = places(&root);
+        fs::create_dir_all(places.home.join(".grok")).unwrap();
+        let file = places.home.join(".grok/config.toml");
+        fs::write(&file, "[ui]\ntheme = \"dark\"\n").unwrap();
+        let exe = Path::new(EXE);
+        assert_eq!(link(App::GrokBuild, &places, exe), Link::Off);
+        connect(App::GrokBuild, &places, exe).unwrap();
+        assert_eq!(link(App::GrokBuild, &places, exe), Link::On);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            text.starts_with("[ui]\ntheme = \"dark\"\n\n[mcp_servers.concat]\n"),
+            "{text}"
+        );
+        disconnect(App::GrokBuild, &places).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "[ui]\ntheme = \"dark\"\n"
+        );
     }
 
     #[cfg(unix)]

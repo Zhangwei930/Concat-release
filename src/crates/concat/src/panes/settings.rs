@@ -425,11 +425,12 @@ impl SettingsPane {
                         );
                         self.ai_failed = None;
                         let said = if connected {
-                            t(match app {
-                                AiApp::ClaudeCode => "settings.aiConnectedClaudeCode",
-                                AiApp::ClaudeApp => "settings.aiConnectedClaude",
-                                AiApp::Codex => "settings.aiConnectedCodex",
-                            })
+                            match app {
+                                AiApp::ClaudeCode => t("settings.aiConnectedClaudeCode"),
+                                AiApp::ClaudeApp => t("settings.aiConnectedClaude"),
+                                AiApp::Codex => t("settings.aiConnectedCodex"),
+                                _ => tf("settings.aiConnectedOther", &[&app.name()]),
+                            }
                         } else {
                             tf("settings.aiDisconnected", &[&app.name()])
                         };
@@ -936,9 +937,11 @@ impl SettingsPane {
         self.ai_failed = None;
         let connect = match link {
             Link::Missing => {
+                // Only the apps listed when they are missing are shown
+                // missing; see `ai_app_links`.
                 let page = match app {
-                    AiApp::ClaudeCode | AiApp::ClaudeApp => "https://claude.ai/download",
                     AiApp::Codex => "https://openai.com/chatgpt/download/",
+                    _ => "https://claude.ai/download",
                 };
                 if let Err(error) = platform::open_link(page) {
                     studio.notify(&error, true);
@@ -1607,8 +1610,9 @@ const DOWNLOAD_SOURCE_NAMES: [&str; 5] = [
 ];
 
 /// A switch's state as the log says it.
-/// Where each AI app stands with this Concat. None on a phone, where there
-/// is no Claude Code or Codex to point at it.
+/// Where each AI app stands with this Concat: the three most people come
+/// for whether or not they are here, and any other agent this computer
+/// has. None on a phone, where there is no agent to point at it.
 fn ai_app_links() -> Vec<(AiApp, Link)> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         return Vec::new();
@@ -1620,6 +1624,7 @@ fn ai_app_links() -> Vec<(AiApp, Link)> {
     AiApp::ALL
         .iter()
         .map(|&app| (app, ai_apps::link(app, &places, &exe)))
+        .filter(|(app, link)| app.always_listed() || *link != Link::Missing)
         .collect()
 }
 

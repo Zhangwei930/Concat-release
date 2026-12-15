@@ -674,6 +674,7 @@
   "settings.aiConnectedClaude": "Claude 已连接。把 Claude 应用退出再打开，就能让它在 Concat 里剪片。",
   "settings.aiConnectedClaudeCode": "Claude Code 已连接。新开一个 Claude Code 对话，就能让它在 Concat 里剪片。",
   "settings.aiConnectedCodex": "Codex 已连接。新开一个 Codex 对话，就能让它在 Concat 里剪片。",
+  "settings.aiConnectedOther": "{0} 已连接。在 {0} 里新开一个对话，就能让它在 Concat 里剪片。",
   "settings.aiDisconnect": "断开",
   "settings.aiDisconnected": "{0} 已和 Concat 断开。",
   "settings.aiElsewhere": "连着另一个 Concat",
