@@ -48,9 +48,11 @@ pub const AGENT_ENV: &str = "CONCAT_AGENT_NAME";
 
 /// The project to have open before the agent's first call: a folder, as
 /// `project_open` takes it. The window sets it when it asks an agent to
-/// edit the project on its screen, so the agent starts from the project
-/// already open and its summary in the server's instructions - two calls
-/// it no longer makes, each a turn of the agent's thinking.
+/// edit the project on its screen, and hands the agent the project's
+/// summary with the request (see [`crate::summary_through_window`]), so the
+/// agent's first call can be the edit. The summary is not put in the
+/// instructions: a client may cut those short, and half a timeline is
+/// worse than none.
 pub const OPEN_ENV: &str = "CONCAT_MCP_OPEN";
 
 /// The name a client is shown by, from what it calls itself: the agents
@@ -373,9 +375,9 @@ struct Server {
     instructions: String,
 }
 
-/// The instructions, with the project at `path` opened for the agent and
-/// its summary after them; or with why it could not be, so the agent
-/// opens it itself and hears the same refusal.
+/// The instructions, with the project at `path` opened for the agent; or
+/// with why it could not be, so the agent opens it itself and hears the
+/// same refusal.
 fn opened(toolbox: &Toolbox, backend: &mut dyn Backend, path: &str) -> String {
     let cancelled = AtomicBool::new(false);
     let context = Context {
@@ -386,11 +388,9 @@ fn opened(toolbox: &Toolbox, backend: &mut dyn Backend, path: &str) -> String {
     let outcome = toolbox.call("project_open", json!({ "path": path }), context);
     match outcome {
         Some(Outcome {
-            structured: Some(summary),
-            is_error: false,
-            ..
+            is_error: false, ..
         }) => format!(
-            "{INSTRUCTIONS}\n\nThe project `{path}` is open already: start editing it without project_open or timeline_read. Its summary, as timeline_read gives it:\n{summary}"
+            "{INSTRUCTIONS}\n\nThe project `{path}` is open already: edit it without project_open."
         ),
         Some(outcome) => {
             let why = outcome

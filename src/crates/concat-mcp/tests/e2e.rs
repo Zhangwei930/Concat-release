@@ -456,8 +456,8 @@ fn through_a_running_server_the_agent_shares_its_api() {
 }
 
 /// Asked to by the window, the server opens the project before the agent's
-/// first call and hands it the summary with its instructions: the agent's
-/// first call can be an edit, and that edit is told as what it changed.
+/// first call and says so: the agent's first call can be an edit, and that
+/// edit is told as what it changed.
 #[test]
 fn a_project_named_at_start_is_open_before_the_first_call() {
     let scratch = tempfile::tempdir().expect("scratch");
@@ -486,10 +486,6 @@ fn a_project_named_at_start_is_open_before_the_first_call() {
     assert!(
         instructions.contains(&format!("The project `{path}` is open already")),
         "{instructions}"
-    );
-    assert!(
-        instructions.contains("\"timeline\""),
-        "the summary: {instructions}"
     );
 
     let titled = agent.tool(
