@@ -72,6 +72,8 @@ Tools are named for what they do, and their argument schemas are generated from 
 | Picture | `clip_masks`, `mask_key_set`, `clip_stabilize`, `timeline_background` |
 | Titles and captions | `title_add`, `shapes_list` (the Stickers cards and the style each places), `title_style_words` (some words in another colour, weight, size...), `title_clear_word_styles`, `captions_add` (on a caption lane of their own; restyle them all with `edit_apply` and `setCaptionLook`) |
 | Keyframes and effects | `keyframe_set`, `keyframe_clear`, `effects_list`, `effect_layer_add`, `effect_key_set` |
+| Transitions | `transitions_set` (one transition on every cut of a lane in one step - a cross-fade unless another is named - shortened where a clip is short; `id: "none"` takes them off) |
+| Voice | `narration_add` (words read aloud and laid on the timeline in one call, the music under it turned down when asked; on a Mac, Chinese, Japanese and Korean are read in the Mac's own voice, with nothing to download), `models_list`, `models_download` |
 | Anything else | `edit_apply` (any edit command, or a batch of them as one undo step), `edit_undo`, `edit_redo` |
 | Templates | `template_list`, `template_instantiate` |
 | Export | `export_start`, `export_status`, `export_wait` (with progress), `export_cancel` |

@@ -39,6 +39,15 @@ const WAIT_LONGEST: f64 = 600.0;
 const TRANSCRIBE_DEFAULT: f64 = 300.0;
 /// How many stages an export has, for one progress figure across them.
 const STAGES: usize = 5;
+/// How long `narration_add` waits for its reading when told nothing: a
+/// minute of words is read in seconds by any voice but the studio one.
+const NARRATE_DEFAULT: f64 = 120.0;
+/// The transition `transitions_set` lays when told none: a cross-fade.
+pub(crate) const CROSS_FADE: &str = "concat.dissolve";
+/// How long its transitions last when told nothing.
+const TRANSITION_DEFAULT: f64 = 0.5;
+/// The shortest transition the document keeps.
+const TRANSITION_SHORTEST: f64 = 0.1;
 
 /// Where a stage comes in an export, from 0. A job's status names the
 /// stage the exporter reports - "rendering" (or "rendering in software",
@@ -91,6 +100,11 @@ pub enum Action {
     /// A whole cut from a sentence, made with the other tools: see
     /// [`crate::quick`].
     QuickCut,
+    /// `speech.speak`, its job waited for, the file imported and laid on
+    /// the timeline: a narration in one call.
+    Narrate,
+    /// One transition on every cut of a lane: a batch of `updateClip`s.
+    Transitions,
 }
 
 /// How a reply is shown to the agent.
@@ -477,6 +491,15 @@ pub fn catalogue() -> Vec<Tool> {
             "models.download",
             Raw,
         ),
+        Tool {
+            name: "narration_add",
+            title: "Add a narration",
+            description: "Reads `text` aloud and lays it on the timeline in one call: the words are read into a sound file in the project's folder, imported into the bin, and placed from `start` seconds (0 when absent) on `trackId`, or on the lowest lane free for its length (a new one on top when none is). Leave `model` and `voice` out and they are chosen for the text: Chinese, Japanese and Korean are read by the computer's own voice (\"system-voice\": on a Mac, a voice of the text's language), anything else by the many-voices model when it is downloaded, else by the system voice; name them (ids from `models_list`) to choose. `speed` 1 is the voice's own pace. `musicVolume` turns every other sound clip it plays over down to that volume (0.3 keeps music under a voice). Waits for the reading up to `timeoutSeconds` (120 by default). Returns what changed and `narration`: the new clip's id, its file, start, length, model and voice. Captions of it go on as for any speech, so they meet the voice: hear the new clip with `captions_transcribe`, correct the words to the text read, and lay them with `captions_place`.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            action: Action::Narrate,
+        },
         command(
             "keyframe_set",
             "Set a keyframe",
@@ -516,6 +539,15 @@ pub fn catalogue() -> Vec<Tool> {
             Raw,
         )
         .reading(),
+        Tool {
+            name: "transitions_set",
+            title: "Set transitions on every cut",
+            description: "Puts one transition on every cut of a lane in one undoable step: each clip that starts where the one before it on the lane ends gets `id` - a package from `effects_list` with kind \"transition\"; \"concat.dissolve\" (a cross-fade) when absent, others such as \"concat.fade-black\", \"concat.fade-white\", \"concat.flash-transition\", \"concat.push\", \"concat.slide\", \"concat.zoom-transition\", \"concat.whip-pan\", \"concat.glitch-transition\" - on its cut in, lasting `duration` seconds (0.5 when absent), shortened to half the shorter clip where one on either side is short, and passed over where that leaves under a tenth of a second. `trackId` is the lane; when absent, the lane with the most videos and pictures. `clipIds` limits it to the cuts into those clips. `id` \"none\" takes the transitions off instead. Returns what changed and `cuts`, how many cuts it set.",
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            action: Action::Transitions,
+        },
         method(
             "project_cover",
             "Write the project's cover",
@@ -853,6 +885,85 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
             "required": ["path", "request"],
         })),
         Action::MediaLook => schemas.method("media.frames"),
+        Action::Narrate => {
+            let speak = schemas.method("speech.speak")?;
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "path": speak.pointer("/properties/path")?.clone(),
+                    "text": {
+                        "type": "string",
+                        "description": "The words to read, as they are to be said.",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "A speech model's id from `models_list`; chosen for the text when absent.",
+                    },
+                    "voice": {
+                        "type": "integer",
+                        "description": "A voice's id from `models_list`, one the model's family reads with; the family's own when absent.",
+                    },
+                    "speed": {
+                        "type": "number",
+                        "minimum": 0.25,
+                        "maximum": 4,
+                        "default": 1,
+                        "description": "Speaking rate; 1 is the voice's own pace.",
+                    },
+                    "start": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Where it starts, in seconds on the timeline.",
+                    },
+                    "trackId": {
+                        "type": "string",
+                        "description": "The lane it goes on; the lowest free for its length when absent.",
+                    },
+                    "musicVolume": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "description": "Turns every other sound clip it plays over down to this volume; nothing is turned down when absent.",
+                    },
+                    "timeoutSeconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": WAIT_LONGEST,
+                        "default": NARRATE_DEFAULT,
+                        "description": "How long to wait for the reading, in seconds.",
+                    },
+                },
+                "required": ["path", "text"],
+            }))
+        }
+        Action::Transitions => Some(json!({
+            "type": "object",
+            "properties": {
+                "path": schemas.method("project.get")?.pointer("/properties/path")?.clone(),
+                "id": {
+                    "type": "string",
+                    "default": CROSS_FADE,
+                    "description": "The transition package, from `effects_list` with kind \"transition\"; \"none\" takes them off.",
+                },
+                "duration": {
+                    "type": "number",
+                    "minimum": TRANSITION_SHORTEST,
+                    "default": TRANSITION_DEFAULT,
+                    "description": "How long each transition lasts, in seconds.",
+                },
+                "trackId": {
+                    "type": "string",
+                    "description": "The lane; the one with the most videos and pictures when absent.",
+                },
+                "clipIds": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Only the cuts into these clips.",
+                },
+            },
+            "required": ["path"],
+        })),
         Action::Mask => {
             let update = schemas.command("updateClip")?;
             let mut masks = update
@@ -999,6 +1110,26 @@ fn run(
         Action::MediaLook => look(arguments, backend),
         // Made of the other tools, so made where they are: Toolbox::call.
         Action::QuickCut => Err(ApiError::failed("quick_cut is made by the toolbox")),
+        Action::Narrate => narrate(arguments, backend, context.cancelled, context.progress)
+            .map(|(view, said)| {
+                let mut out = seen.changed(path, summary::view(&view));
+                if let Some(fields) = out.as_object_mut() {
+                    fields.insert("narration".to_owned(), said);
+                }
+                Outcome::json(out)
+            })
+            .or_else(|still| match still {
+                Unfinished::Running(note) => Ok(Outcome::json(note)),
+                Unfinished::Refused(error) => Err(error),
+            }),
+        Action::Transitions => {
+            let (view, cuts) = transitions(arguments, backend)?;
+            let mut out = seen.changed(path, summary::view(&view));
+            if let Some(fields) = out.as_object_mut() {
+                fields.insert("cuts".to_owned(), json!(cuts));
+            }
+            Ok(Outcome::json(out))
+        }
         Action::Mask => {
             let result = backend.call(mask(arguments)?)?;
             Ok(Outcome::json(seen.changed(path, summary::view(&result))))
@@ -1163,12 +1294,524 @@ fn transcribe(
             "state": "running",
             "note": "still hearing: follow `job` with export_wait; its status carries the segments once done",
         }))),
-        _ => Err(status
-            .get("error")
-            .cloned()
-            .and_then(|error| serde_json::from_value::<ApiError>(error).ok())
-            .unwrap_or_else(|| ApiError::failed("the transcription did not finish"))),
+        _ => Err(job_failure(&status, "the transcription did not finish")),
     }
+}
+
+/// The error a job ended in, or `fallback` when its status names none.
+fn job_failure(status: &Value, fallback: &str) -> ApiError {
+    status
+        .get("error")
+        .cloned()
+        .and_then(|error| serde_json::from_value::<ApiError>(error).ok())
+        .unwrap_or_else(|| ApiError::failed(fallback))
+}
+
+/// A number among `arguments`, when it is there.
+fn number(arguments: &Value, field: &str) -> Result<Option<f64>, ApiError> {
+    match arguments.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(given) => given
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(Some)
+            .ok_or_else(|| ApiError::invalid(format!("invalid arguments: `{field}` is a number"))),
+    }
+}
+
+/// A string among `arguments`, when it is there.
+fn text<'a>(arguments: &'a Value, field: &str) -> Result<Option<&'a str>, ApiError> {
+    match arguments.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(given)) => Ok(Some(given)),
+        Some(_) => Err(ApiError::invalid(format!(
+            "invalid arguments: `{field}` is a string"
+        ))),
+    }
+}
+
+/// Why a narration did not come back laid.
+pub(crate) enum Unfinished {
+    /// The reading goes on past the wait; what to tell the agent of it.
+    Running(Value),
+    /// It was refused, or failed.
+    Refused(ApiError),
+}
+
+impl From<ApiError> for Unfinished {
+    fn from(error: ApiError) -> Self {
+        Unfinished::Refused(error)
+    }
+}
+
+/// A narration read into a file and imported into the bin.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Read {
+    /// The sound file, in the project's folder.
+    pub file: String,
+    /// Its id in the bin.
+    pub media: String,
+    /// How long it is, in seconds.
+    pub seconds: f64,
+    /// The model it was read by.
+    pub model: String,
+    /// The voice it was read in.
+    pub voice: i64,
+}
+
+/// Whether `text` is written in Chinese, Japanese or Korean, which only
+/// the system voice reads in this build.
+fn eastern(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            u32::from(c),
+            0x1100..=0x11FF
+                | 0x3040..=0x30FF
+                | 0x3130..=0x318F
+                | 0x31F0..=0x31FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+        )
+    })
+}
+
+/// The model and voice `text` is read in, from what `models.list` says is
+/// on this computer: those named; a named one's partner; or, naming
+/// neither, the first ready of the families that read it - the system
+/// voice for Chinese, Japanese and Korean, which nothing else reads in
+/// this build, and for anything else the many voices, the system's, then
+/// the studio's.
+pub(crate) fn choose_voice(
+    text: &str,
+    models: &Value,
+    model: Option<&str>,
+    voice: Option<i64>,
+) -> Result<(String, i64), ApiError> {
+    let empty = Vec::new();
+    let speech = models["speech"].as_array().unwrap_or(&empty);
+    let voices = models["voices"].as_array().unwrap_or(&empty);
+    let family_of_model = |id: &str| {
+        speech
+            .iter()
+            .find(|known| known["id"] == id)
+            .and_then(|known| known["family"].as_str())
+    };
+    let family_of_voice = |id: i64| {
+        voices
+            .iter()
+            .find(|known| known["id"] == id)
+            .and_then(|known| known["family"].as_str())
+    };
+    let downloaded = |id: &str| {
+        speech
+            .iter()
+            .any(|known| known["id"] == id && known["downloaded"] == true)
+    };
+    let ready = |family: &str| {
+        speech
+            .iter()
+            .find(|known| known["family"] == family && known["downloaded"] == true)
+            .and_then(|known| known["id"].as_str())
+    };
+    // A family's own voice: Kokoro's Heart, the one its card grades best;
+    // another's first, a recording to clone from aside.
+    let own_voice = |family: &str| {
+        let of = || {
+            voices.iter().filter(move |known| {
+                known["family"] == family && known["name"] != "chatterbox_clone"
+            })
+        };
+        of().find(|known| known["name"] == "af_heart")
+            .or_else(|| of().next())
+            .and_then(|known| known["id"].as_i64())
+    };
+    let eastern = eastern(text);
+    let (model, family) = match (model, voice) {
+        (Some(model), _) => {
+            let family = family_of_model(model).ok_or_else(|| {
+                ApiError::invalid(format!(
+                    "there is no speech model {model:?}: models_list names them"
+                ))
+            })?;
+            if !downloaded(model) {
+                return Err(ApiError::invalid(format!(
+                    "{model} is not downloaded: download it with models_download (kind \"speech\")"
+                )));
+            }
+            (model.to_owned(), family)
+        }
+        (None, Some(voice)) => {
+            let family = family_of_voice(voice).ok_or_else(|| {
+                ApiError::invalid(format!("there is no voice {voice}: models_list names them"))
+            })?;
+            let model = ready(family).ok_or_else(|| {
+                ApiError::invalid(format!(
+                    "no model that reads voice {voice} is downloaded: download one with models_download (kind \"speech\")"
+                ))
+            })?;
+            (model.to_owned(), family)
+        }
+        (None, None) => {
+            let order: &[&str] = if eastern {
+                &["system"]
+            } else {
+                &["kokoro", "system", "chatterbox"]
+            };
+            match order
+                .iter()
+                .find_map(|family| Some((ready(family)?, *family)))
+            {
+                Some((model, family)) => (model.to_owned(), family),
+                None if eastern => {
+                    return Err(ApiError::invalid(
+                        "nothing on this computer reads Chinese, Japanese or Korean aloud: a Mac reads them in its own voice (\"system-voice\"), and the many-voices model reads English, Spanish, Italian, Portuguese and Hindi",
+                    ));
+                }
+                None => {
+                    return Err(ApiError::invalid(
+                        "no voice is downloaded to read with: download one with models_download (kind \"speech\") - \"kokoro-82m-v1.0\" is quick and light",
+                    ));
+                }
+            }
+        }
+    };
+    if eastern && family != "system" {
+        return Err(ApiError::invalid(format!(
+            "{model} does not read Chinese, Japanese or Korean in this build: leave `model` out, or name \"system-voice\", the computer's own voice"
+        )));
+    }
+    let voice = match voice {
+        Some(voice) if family_of_voice(voice) == Some(family) => voice,
+        Some(voice) => {
+            return Err(ApiError::invalid(format!(
+                "voice {voice} is not one {model} reads with: models_list gives each voice's family"
+            )));
+        }
+        None => own_voice(family)
+            .ok_or_else(|| ApiError::failed(format!("{model} has no voice to read with")))?,
+    };
+    Ok((model, voice))
+}
+
+/// Reads the `text` of `arguments` aloud into the project at `path` - in
+/// their `model` and `voice`, or those chosen for it, at their `speed` -
+/// and imports the file into its bin: what `narration_add` and a quick
+/// cut's narration share. With the editor view after the import.
+pub(crate) fn read_aloud(
+    path: &str,
+    arguments: &Value,
+    timeout: f64,
+    backend: &mut dyn Backend,
+    cancelled: &AtomicBool,
+    progress: Option<&dyn Fn(f64, f64, String)>,
+) -> Result<(Read, Value), Unfinished> {
+    let words = text(arguments, "text")?
+        .map(str::trim)
+        .filter(|words| !words.is_empty())
+        .ok_or_else(|| ApiError::invalid("invalid arguments: `text` is the words to read"))?;
+    let voice = match arguments.get("voice") {
+        None | Some(Value::Null) => None,
+        Some(given) => Some(given.as_i64().ok_or_else(|| {
+            ApiError::invalid("invalid arguments: `voice` is a voice's id, a whole number")
+        })?),
+    };
+    let speed = number(arguments, "speed")?;
+    let models = backend.call(request("models.list", json!({}))?)?;
+    let (model, voice) = choose_voice(words, &models, text(arguments, "model")?, voice)?;
+    let mut speak = json!({ "path": path, "text": words, "model": model, "voice": voice });
+    if let Some(speed) = speed {
+        speak["speed"] = json!(speed.clamp(0.25, 4.0));
+    }
+    let started = backend.call(request("speech.speak", speak)?)?;
+    let job = started["job"]
+        .as_str()
+        .ok_or_else(|| ApiError::failed("the reading began without naming its job"))?
+        .to_owned();
+    let status = wait_job(json!({ "job": job }), timeout, backend, cancelled, progress)?;
+    match status["state"].as_str().unwrap_or_default() {
+        "done" => {}
+        "running" => {
+            return Err(Unfinished::Running(json!({
+                "job": job,
+                "state": "running",
+                "note": "still reading: follow `job` with export_wait; once done its `output` is the sound file - import it with media_import and lay it with clip_add",
+            })));
+        }
+        _ => return Err(job_failure(&status, "the reading did not finish").into()),
+    }
+    let file = status["output"]
+        .as_str()
+        .filter(|file| !file.is_empty())
+        .ok_or_else(|| ApiError::failed("the reading finished without naming its file"))?
+        .to_owned();
+    let view = backend.call(request(
+        "media.import",
+        json!({ "path": path, "file": file }),
+    )?)?;
+    let summary = summary::view(&view);
+    let bin = summary["media"].as_array().cloned().unwrap_or_default();
+    let imported = summary["createdId"]
+        .as_str()
+        .and_then(|id| bin.iter().find(|media| media["id"] == id))
+        .or_else(|| bin.iter().find(|media| media["path"] == file.as_str()))
+        .ok_or_else(|| ApiError::failed("the narration did not reach the bin"))?;
+    let read = Read {
+        media: imported["id"].as_str().unwrap_or_default().to_owned(),
+        seconds: imported["duration"].as_f64().unwrap_or(0.0),
+        file,
+        model,
+        voice,
+    };
+    Ok((read, view))
+}
+
+/// `narration_add`: the text read aloud, the file imported and laid on
+/// the timeline, and what it plays over turned down when asked. With the
+/// last editor view, and what to tell of the narration.
+fn narrate(
+    mut arguments: Value,
+    backend: &mut dyn Backend,
+    cancelled: &AtomicBool,
+    progress: Option<&dyn Fn(f64, f64, String)>,
+) -> Result<(Value, Value), Unfinished> {
+    let timeout = take_timeout(&mut arguments, NARRATE_DEFAULT)?;
+    let path = text(&arguments, "path")?
+        .ok_or_else(|| ApiError::invalid("invalid arguments: missing field `path`"))?
+        .to_owned();
+    let start = number(&arguments, "start")?.unwrap_or(0.0).max(0.0);
+    let music = number(&arguments, "musicVolume")?.map(|volume| volume.clamp(0.0, 1.0));
+    let track = text(&arguments, "trackId")?.map(str::to_owned);
+    let (read, _) = read_aloud(&path, &arguments, timeout, backend, cancelled, progress)?;
+    let command = match &track {
+        Some(track) => {
+            json!({ "op": "addClip", "mediaId": read.media, "trackId": track, "start": start })
+        }
+        None => json!({ "op": "addClipAtFirstFree", "mediaId": read.media, "start": start }),
+    };
+    let mut view = backend.call(request(
+        "edit.apply",
+        json!({ "path": path, "command": command }),
+    )?)?;
+    let laid = summary::view(&view);
+    let clip = laid["createdId"]
+        .as_str()
+        .and_then(|id| {
+            laid["timeline"]["clips"]
+                .as_array()?
+                .iter()
+                .find(|clip| clip["id"] == id)
+        })
+        .cloned()
+        .ok_or_else(|| ApiError::failed("the narration was laid without an id"))?;
+    let id = clip["id"].as_str().unwrap_or_default().to_owned();
+    let from = clip["start"].as_f64().unwrap_or(start);
+    let to = clip["end"].as_f64().unwrap_or(from + read.seconds);
+    let mut turned = 0;
+    if let Some(volume) = music {
+        let under = turn_down(&laid, &id, from, to, volume);
+        turned = under.len();
+        if !under.is_empty() {
+            view = backend.call(request(
+                "edit.apply",
+                json!({ "path": path, "command": { "op": "batch", "commands": under } }),
+            )?)?;
+        }
+    }
+    let said = json!({
+        "clipId": id,
+        "mediaId": read.media,
+        "file": read.file,
+        "start": from,
+        "duration": round3(to - from),
+        "model": read.model,
+        "voice": read.voice,
+        "turnedDown": turned,
+    });
+    Ok((view, said))
+}
+
+/// The `updateClip`s that turn every sound clip of `summary`'s timeline
+/// playing between `from` and `to` - `clip` aside - down to `volume`.
+pub(crate) fn turn_down(
+    summary: &Value,
+    clip: &str,
+    from: f64,
+    to: f64,
+    volume: f64,
+) -> Vec<Value> {
+    summary["timeline"]["clips"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|other| other["kind"] == "audio" && other["id"] != clip)
+        .filter(|other| {
+            other["start"].as_f64().unwrap_or(f64::MAX) < to
+                && other["end"].as_f64().unwrap_or(0.0) > from
+        })
+        .map(|other| {
+            json!({ "op": "updateClip", "clipId": other["id"], "patch": { "volume": volume } })
+        })
+        .collect()
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+/// How far apart a clip's end and the next one's start may be and still
+/// be a cut: a frame at 50 fps.
+const CUT_SLACK: f64 = 0.02;
+
+/// Whether a clip can have a transition on its cut in: a picture of some
+/// kind - not a sound, a layer, or a transition laid as a clip.
+fn takes_transition(clip: &Value) -> bool {
+    matches!(
+        clip["kind"].as_str(),
+        Some("video" | "image" | "timeline" | "text" | "shape")
+    )
+}
+
+/// The lane of `clips` with the most videos and pictures.
+pub(crate) fn picture_lane(clips: &[Value]) -> Option<String> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for clip in clips
+        .iter()
+        .filter(|clip| matches!(clip["kind"].as_str(), Some("video" | "image")))
+    {
+        let Some(lane) = clip["track"].as_str() else {
+            continue;
+        };
+        match counts.iter_mut().find(|(known, _)| *known == lane) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((lane, 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .rev()
+        .max_by_key(|(_, count)| *count)
+        .map(|(lane, _)| lane.to_owned())
+}
+
+/// The `updateClip`s that put `transition` - or, with none, take it off -
+/// on every cut of `lane`, into the clips `only` names when it names any:
+/// each clip that starts where the one before it ends, its transition
+/// `duration` long, or half the shorter of the two where that is less, and
+/// none where that leaves under the shortest the document keeps.
+pub(crate) fn cut_commands(
+    clips: &[Value],
+    lane: &str,
+    only: Option<&[String]>,
+    transition: Option<&str>,
+    duration: f64,
+) -> Vec<Value> {
+    let seconds = |clip: &Value, key: &str| clip[key].as_f64().unwrap_or(0.0);
+    let mut on: Vec<&Value> = clips
+        .iter()
+        .filter(|clip| clip["track"] == lane && takes_transition(clip))
+        .collect();
+    on.sort_by(|a, b| seconds(a, "start").total_cmp(&seconds(b, "start")));
+    let wanted =
+        |clip: &Value| only.is_none_or(|only| only.iter().any(|id| clip["id"] == id.as_str()));
+    let Some(transition) = transition else {
+        return on
+            .into_iter()
+            .filter(|clip| clip.get("transitionIn").is_some() && wanted(clip))
+            .map(|clip| {
+                json!({ "op": "updateClip", "clipId": clip["id"], "patch": { "transitionIn": null } })
+            })
+            .collect();
+    };
+    on.windows(2)
+        .filter_map(|pair| {
+            let (before, after) = (pair[0], pair[1]);
+            if (seconds(after, "start") - seconds(before, "end")).abs() > CUT_SLACK
+                || !wanted(after)
+            {
+                return None;
+            }
+            let room = seconds(before, "duration").min(seconds(after, "duration")) / 2.0;
+            let length = duration.min(room);
+            (length >= TRANSITION_SHORTEST).then(|| {
+                json!({ "op": "updateClip", "clipId": after["id"],
+                        "patch": { "transitionIn": { "id": transition, "duration": round3(length) } } })
+            })
+        })
+        .collect()
+}
+
+/// `transitions_set`: one transition on every cut of a lane, as one
+/// batch. With the editor view after it and how many cuts it set.
+fn transitions(arguments: Value, backend: &mut dyn Backend) -> Result<(Value, usize), ApiError> {
+    let path = text(&arguments, "path")?
+        .ok_or_else(|| ApiError::invalid("invalid arguments: missing field `path`"))?;
+    let id = text(&arguments, "id")?.unwrap_or(CROSS_FADE);
+    let duration = number(&arguments, "duration")?.unwrap_or(TRANSITION_DEFAULT);
+    if duration < TRANSITION_SHORTEST {
+        return Err(ApiError::invalid(format!(
+            "invalid arguments: a transition lasts at least {TRANSITION_SHORTEST} s"
+        )));
+    }
+    let only: Option<Vec<String>> = match arguments.get("clipIds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(ids)) => Some(
+            ids.iter()
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect::<Option<_>>()
+                .ok_or_else(|| ApiError::invalid("invalid arguments: `clipIds` are clip ids"))?,
+        ),
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "invalid arguments: `clipIds` is a list of clip ids",
+            ));
+        }
+    };
+    let transition = if id == "none" {
+        None
+    } else {
+        // A package this build has: one it does not know renders as a
+        // plain cut, which would say nothing of the mistake.
+        let known = backend.call(request("catalogue.list", json!({ "kind": "transition" }))?)?;
+        if !known
+            .as_array()
+            .is_some_and(|packages| packages.iter().any(|package| package["id"] == id))
+        {
+            return Err(ApiError::invalid(format!(
+                "there is no transition {id:?}: effects_list with kind \"transition\" names them"
+            )));
+        }
+        Some(id)
+    };
+    let read = backend.call(request("project.get", json!({ "path": path }))?)?;
+    let clips = summary::view(&read)["timeline"]["clips"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let lane = match text(&arguments, "trackId")? {
+        Some(lane) => lane.to_owned(),
+        None => picture_lane(&clips).ok_or_else(|| {
+            ApiError::invalid(
+                "there are no videos or pictures on the timeline to put transitions between",
+            )
+        })?,
+    };
+    let commands = cut_commands(&clips, &lane, only.as_deref(), transition, duration);
+    if commands.is_empty() {
+        return Err(ApiError::invalid(match transition {
+            Some(_) => {
+                "there is no cut on that lane to put a transition on: no clip there starts where another ends, or the clips are too short for one"
+            }
+            None => "no clip on that lane has a transition to take off",
+        }));
+    }
+    let count = commands.len();
+    let view = backend.call(request(
+        "edit.apply",
+        json!({ "path": path, "command": { "op": "batch", "commands": commands } }),
+    )?)?;
+    Ok((view, count))
 }
 
 /// A job's status once it has ended, or when the time is up (with a note
@@ -1483,6 +2126,14 @@ mod tests {
                 json!({ "path": "/tmp/Cut", "timelineId": "tl1", "on": false }),
             ),
             ("effects_list", json!({ "kind": "transition" })),
+            (
+                "transitions_set",
+                json!({ "path": "/tmp/Cut", "id": "concat.fade-black", "duration": 0.4, "trackId": "t1", "clipIds": ["c2"] }),
+            ),
+            (
+                "narration_add",
+                json!({ "path": "/tmp/Cut", "text": "秋天的京都。", "start": 0.5, "speed": 1.1, "musicVolume": 0.3, "timeoutSeconds": 60 }),
+            ),
             ("template_list", json!({})),
             ("shapes_list", json!({})),
             ("clips_bounds", json!({ "path": "/tmp/Cut" })),
@@ -1570,7 +2221,7 @@ mod tests {
                 Action::Mask => mask(sample.clone()),
                 // No one request: its sample fits its schema, and that is
                 // all there is to check here.
-                Action::QuickCut => continue,
+                Action::QuickCut | Action::Narrate | Action::Transitions => continue,
             };
             let built = built.unwrap_or_else(|error| panic!("{name}: {error}"));
             // Back again: the request as the API writes it fits the API's
@@ -1633,6 +2284,136 @@ mod tests {
         assert_eq!(
             *seen.borrow(),
             vec![(50.0, 100.0), (60.0, 100.0), (99.9, 100.0), (100.0, 100.0)]
+        );
+    }
+
+    /// What `models.list` says of a computer with the many voices and the
+    /// system voice ready, and the studio voice not downloaded.
+    fn models(kokoro: bool, system: bool) -> Value {
+        json!({
+            "transcribers": [],
+            "speech": [
+                { "id": "chatterbox-turbo-q8", "family": "chatterbox", "downloaded": false },
+                { "id": "kokoro-82m-v1.0", "family": "kokoro", "downloaded": kokoro },
+                { "id": "system-voice", "family": "system", "downloaded": system },
+            ],
+            "voices": [
+                { "id": 2000, "name": "af_elizabeth", "family": "chatterbox" },
+                { "id": 2099, "name": "chatterbox_clone", "family": "chatterbox" },
+                { "id": 0, "name": "af_alloy", "family": "kokoro" },
+                { "id": 3, "name": "af_heart", "family": "kokoro" },
+                { "id": 48, "name": "zf_xiaoxiao", "family": "kokoro" },
+                { "id": 3000, "name": "system_default", "family": "system" },
+            ],
+        })
+    }
+
+    #[test]
+    fn a_narration_is_read_by_a_voice_that_reads_its_language() {
+        let both = models(true, true);
+        let chosen = |text: &str, models: &Value, model: Option<&str>, voice: Option<i64>| {
+            choose_voice(text, models, model, voice)
+        };
+        // Chinese by the system voice, anything else by the many voices.
+        assert_eq!(
+            chosen("秋天的京都。", &both, None, None).expect("chosen"),
+            ("system-voice".to_owned(), 3000)
+        );
+        assert_eq!(
+            chosen("Autumn in Kyoto.", &both, None, None).expect("chosen"),
+            ("kokoro-82m-v1.0".to_owned(), 3)
+        );
+        assert_eq!(
+            chosen("Autumn in Kyoto.", &models(false, true), None, None).expect("chosen"),
+            ("system-voice".to_owned(), 3000)
+        );
+        // A voice named finds its model; a model named, its own voice.
+        assert_eq!(
+            chosen("Autumn.", &both, None, Some(0)).expect("chosen"),
+            ("kokoro-82m-v1.0".to_owned(), 0)
+        );
+        assert_eq!(
+            chosen("Autumn.", &both, Some("system-voice"), None).expect("chosen"),
+            ("system-voice".to_owned(), 3000)
+        );
+        let refused = |text: &str, models: &Value, model: Option<&str>, voice: Option<i64>| {
+            choose_voice(text, models, model, voice)
+                .expect_err("refused")
+                .message
+        };
+        // Nothing but the system voice reads Chinese in this build, even
+        // in a Chinese voice of another family.
+        assert!(
+            refused("秋天。", &both, Some("kokoro-82m-v1.0"), None)
+                .contains("does not read Chinese")
+        );
+        assert!(refused("秋天。", &both, None, Some(48)).contains("does not read Chinese"));
+        assert!(refused("秋天。", &models(true, false), None, None).contains("Chinese"));
+        assert!(refused("Autumn.", &models(false, false), None, None).contains("models_download"));
+        assert!(
+            refused("Autumn.", &both, Some("chatterbox-turbo-q8"), None).contains("not downloaded")
+        );
+        assert!(
+            refused("Autumn.", &both, Some("kokoro-82m-v1.0"), Some(3000)).contains("is not one")
+        );
+        assert!(refused("Autumn.", &both, Some("nope"), None).contains("models_list"));
+    }
+
+    fn clip(id: &str, track: &str, kind: &str, start: f64, end: f64) -> Value {
+        json!({ "id": id, "track": track, "kind": kind, "start": start, "end": end,
+                "duration": ((end - start) * 1000.0_f64).round() / 1000.0 })
+    }
+
+    #[test]
+    fn a_transition_goes_on_each_cut_and_fits_the_clips_either_side() {
+        let mut clips = vec![
+            clip("a", "t1", "video", 0.0, 2.0),
+            clip("b", "t1", "image", 2.0, 2.6),
+            clip("c", "t1", "video", 2.6, 5.0),
+            clip("d", "t1", "video", 5.0, 5.15),
+            clip("e", "t1", "video", 5.15, 7.0),
+            clip("f", "t1", "video", 8.0, 10.0),
+            clip("title", "t0", "text", 0.0, 3.0),
+            clip("song", "t2", "audio", 0.0, 10.0),
+        ];
+        assert_eq!(picture_lane(&clips).as_deref(), Some("t1"));
+        let set = cut_commands(&clips, "t1", None, Some(CROSS_FADE), 0.5);
+        // b is 0.6 s, so the cuts either side of it take 0.3; d is too
+        // short for any; f follows a gap, which is no cut.
+        assert_eq!(
+            set,
+            [
+                json!({ "op": "updateClip", "clipId": "b", "patch": { "transitionIn": { "id": CROSS_FADE, "duration": 0.3 } } }),
+                json!({ "op": "updateClip", "clipId": "c", "patch": { "transitionIn": { "id": CROSS_FADE, "duration": 0.3 } } }),
+            ]
+        );
+        let only = ["c".to_owned()];
+        assert_eq!(
+            cut_commands(&clips, "t1", Some(&only), Some("concat.push"), 0.2),
+            [
+                json!({ "op": "updateClip", "clipId": "c", "patch": { "transitionIn": { "id": "concat.push", "duration": 0.2 } } })
+            ]
+        );
+        assert!(cut_commands(&clips, "t2", None, Some(CROSS_FADE), 0.5).is_empty());
+        // Off: every clip that has one, and only those.
+        clips[2]["transitionIn"] = json!({ "id": CROSS_FADE, "duration": 0.3 });
+        assert_eq!(
+            cut_commands(&clips, "t1", None, None, 0.5),
+            [json!({ "op": "updateClip", "clipId": "c", "patch": { "transitionIn": null } })]
+        );
+    }
+
+    #[test]
+    fn a_narration_turns_down_only_the_sound_it_plays_over() {
+        let summary = json!({ "timeline": { "clips": [
+            clip("song", "t3", "audio", 0.0, 10.0),
+            clip("voice", "t4", "audio", 0.5, 5.0),
+            clip("later", "t3", "audio", 11.0, 12.0),
+            clip("shot", "t1", "video", 0.0, 10.0),
+        ] } });
+        assert_eq!(
+            turn_down(&summary, "voice", 0.5, 5.0, 0.3),
+            [json!({ "op": "updateClip", "clipId": "song", "patch": { "volume": 0.3 } })]
         );
     }
 

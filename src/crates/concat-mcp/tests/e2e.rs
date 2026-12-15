@@ -617,3 +617,145 @@ fn a_quick_cut_is_made_from_a_sentence_on_a_timeline_of_its_own() {
     assert_eq!(captions["cannot"], json!(["字幕"]));
     agent.end();
 }
+
+/// A tool call the server refuses: its error, in its words.
+fn refused(agent: &mut Agent, name: &str, arguments: Value) -> String {
+    let (_, reply) = agent.ask(
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    );
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{name} was not refused: {reply}");
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn every_cut_takes_a_transition_and_a_narration_is_read_over_the_music() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let home = scratch.path();
+    let mut agent = Agent::spawn(home, "headless", &[]);
+    agent.ask(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "1" },
+        }),
+    );
+    agent.tool(
+        "project_create",
+        json!({ "location": home.to_string_lossy(), "name": "Story" }),
+    );
+    let path = home.join("Story").to_string_lossy().into_owned();
+    let mut ids = Vec::new();
+    for (name, kind) in [
+        ("a.mp4", "video"),
+        ("b.mp4", "video"),
+        ("c.mp4", "video"),
+        ("song.mp3", "audio"),
+    ] {
+        let added = agent.tool(
+            "edit_apply",
+            json!({ "path": path, "command": { "op": "addMedia", "item": {
+                "path": format!("/nowhere/{name}"), "name": name, "duration": 10.0,
+                "kind": kind, "width": 1280, "height": 720, "hasAudio": kind == "audio" } } }),
+        );
+        ids.push(added["structuredContent"]["createdId"].clone());
+    }
+    let cut = agent.tool(
+        "clips_add_ranges",
+        json!({ "path": path, "start": 0.0, "ranges": [
+            { "mediaId": ids[0], "from": 0.0, "to": 2.0 },
+            { "mediaId": ids[1], "from": 0.0, "to": 2.0 },
+            { "mediaId": ids[2], "from": 0.0, "to": 2.0 },
+        ] }),
+    );
+    let tracks = cut["structuredContent"]["timeline"]["tracks"].clone();
+
+    // A cross-fade on both cuts, half a second each.
+    let set = agent.tool("transitions_set", json!({ "path": path }));
+    assert_eq!(set["structuredContent"]["cuts"], 2, "{set}");
+    let read = agent.tool("timeline_read", json!({ "path": path }));
+    let faded: Vec<&Value> = read["structuredContent"]["timeline"]["clips"]
+        .as_array()
+        .expect("clips")
+        .iter()
+        .filter_map(|clip| clip.get("transitionIn"))
+        .collect();
+    assert_eq!(
+        faded,
+        [
+            &json!({ "id": "concat.dissolve", "duration": 0.5 }),
+            &json!({ "id": "concat.dissolve", "duration": 0.5 })
+        ]
+    );
+    // A transition this build does not have is refused, not laid as a cut.
+    let why = refused(
+        &mut agent,
+        "transitions_set",
+        json!({ "path": path, "id": "concat.nothing" }),
+    );
+    assert!(why.contains("effects_list"), "{why}");
+    let off = agent.tool("transitions_set", json!({ "path": path, "id": "none" }));
+    assert_eq!(off["structuredContent"]["cuts"], 2);
+    let read = agent.tool("timeline_read", json!({ "path": path }));
+    assert!(
+        read["structuredContent"]["timeline"]["clips"]
+            .as_array()
+            .expect("clips")
+            .iter()
+            .all(|clip| clip.get("transitionIn").is_none()),
+        "{read}"
+    );
+
+    // The song under it, on a lane of its own.
+    let lane = tracks[1]["id"].clone();
+    agent.tool(
+        "clip_add",
+        json!({ "path": path, "mediaId": ids[3], "trackId": lane, "start": 0.0 }),
+    );
+    // A Mac reads Chinese in its own voice; elsewhere nothing here does,
+    // and the narration is refused saying so.
+    let words =
+        json!({ "path": path, "text": "秋天的京都，枫叶红了。", "start": 0.5, "musicVolume": 0.3 });
+    if cfg!(target_os = "macos") {
+        let said = agent.tool("narration_add", words);
+        let said = &said["structuredContent"];
+        let narration = &said["narration"];
+        assert_eq!(narration["model"], "system-voice", "{said}");
+        assert_eq!(narration["start"], 0.5);
+        assert!(
+            narration["duration"].as_f64().unwrap_or(0.0) > 1.0,
+            "{said}"
+        );
+        assert_eq!(narration["turnedDown"], 1);
+        let file = narration["file"].as_str().expect("a file");
+        assert!(
+            Path::new(file).starts_with(home.join("Story")),
+            "the narration is the project's: {file}"
+        );
+        let read = agent.tool("timeline_read", json!({ "path": path }));
+        let clips = read["structuredContent"]["timeline"]["clips"]
+            .as_array()
+            .expect("clips")
+            .clone();
+        let song = clips
+            .iter()
+            .find(|clip| clip["media"] == ids[3])
+            .expect("the song");
+        assert_eq!(song["volume"], 0.3, "the music is under the voice");
+        let voice = clips
+            .iter()
+            .find(|clip| clip["id"] == narration["clipId"])
+            .expect("the narration");
+        assert_eq!(voice["kind"], "audio");
+        assert_ne!(voice["track"], song["track"], "a lane free for it");
+    } else {
+        let why = refused(&mut agent, "narration_add", words);
+        assert!(why.contains("Chinese"), "{why}");
+    }
+    agent.end();
+}
