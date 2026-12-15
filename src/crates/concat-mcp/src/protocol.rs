@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
-use crate::tools::{Context, Toolbox};
+use crate::tools::{Context, Outcome, Toolbox};
 
 /// The newest protocol, served without a handshake.
 pub const MODERN: &str = "2026-07-28";
@@ -45,6 +45,13 @@ const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 /// Names the agent this server's calls are made for, over what its client
 /// calls itself: what the window shows its cursor by.
 pub const AGENT_ENV: &str = "CONCAT_AGENT_NAME";
+
+/// The project to have open before the agent's first call: a folder, as
+/// `project_open` takes it. The window sets it when it asks an agent to
+/// edit the project on its screen, so the agent starts from the project
+/// already open and its summary in the server's instructions - two calls
+/// it no longer makes, each a turn of the agent's thinking.
+pub const OPEN_ENV: &str = "CONCAT_MCP_OPEN";
 
 /// The name a client is shown by, from what it calls itself: the agents
 /// people know by name are called by it ("codex-mcp-client" is Codex,
@@ -187,12 +194,17 @@ pub fn serve(
     if named.is_some() {
         backend.set_agent(named.clone());
     }
+    let instructions = match std::env::var(OPEN_ENV).ok().filter(|path| !path.is_empty()) {
+        Some(path) => opened(&toolbox, backend.as_mut(), &path),
+        None => INSTRUCTIONS.to_owned(),
+    };
     let mut server = Server {
         toolbox,
         output: output.clone(),
         cancels,
         fixed: named.is_some(),
         agent: named,
+        instructions,
     };
     for incoming in queue {
         server.handle(incoming, backend.as_mut());
@@ -356,6 +368,42 @@ struct Server {
     /// outright ([`AGENT_ENV`]) rather than learnt from the client.
     agent: Option<String>,
     fixed: bool,
+    /// What the agent is told at the handshake: [`INSTRUCTIONS`], and the
+    /// project [`OPEN_ENV`] had opened, when there is one.
+    instructions: String,
+}
+
+/// The instructions, with the project at `path` opened for the agent and
+/// its summary after them; or with why it could not be, so the agent
+/// opens it itself and hears the same refusal.
+fn opened(toolbox: &Toolbox, backend: &mut dyn Backend, path: &str) -> String {
+    let cancelled = AtomicBool::new(false);
+    let context = Context {
+        backend,
+        cancelled: &cancelled,
+        progress: None,
+    };
+    let outcome = toolbox.call("project_open", json!({ "path": path }), context);
+    match outcome {
+        Some(Outcome {
+            structured: Some(summary),
+            is_error: false,
+            ..
+        }) => format!(
+            "{INSTRUCTIONS}\n\nThe project `{path}` is open already: start editing it without project_open or timeline_read. Its summary, as timeline_read gives it:\n{summary}"
+        ),
+        Some(outcome) => {
+            let why = outcome
+                .content
+                .first()
+                .and_then(|block| block["text"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            eprintln!("concat mcp: could not open {path}: {why}");
+            format!("{INSTRUCTIONS}\n\nOpening `{path}` for you did not work: {why}")
+        }
+        None => INSTRUCTIONS.to_owned(),
+    }
 }
 
 impl Server {
@@ -437,7 +485,7 @@ impl Server {
                         "protocolVersion": version,
                         "capabilities": capabilities(),
                         "serverInfo": server_info(),
-                        "instructions": INSTRUCTIONS,
+                        "instructions": self.instructions,
                     }),
                     params,
                 )
@@ -446,7 +494,7 @@ impl Server {
                 let mut result = json!({
                     "supportedVersions": supported(),
                     "capabilities": capabilities(),
-                    "instructions": INSTRUCTIONS,
+                    "instructions": self.instructions,
                 });
                 let mut meta = Map::new();
                 meta.insert(META_SERVER.to_owned(), server_info());

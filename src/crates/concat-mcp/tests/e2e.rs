@@ -454,3 +454,71 @@ fn through_a_running_server_the_agent_shares_its_api() {
     drop(other);
     server.stop();
 }
+
+/// Asked to by the window, the server opens the project before the agent's
+/// first call and hands it the summary with its instructions: the agent's
+/// first call can be an edit, and that edit is told as what it changed.
+#[test]
+fn a_project_named_at_start_is_open_before_the_first_call() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let home = scratch.path();
+    let path = home.join("Ready").to_string_lossy().into_owned();
+    let initialize = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": { "name": "e2e", "version": "1" },
+    });
+
+    let mut maker = Agent::spawn(home, "headless", &[]);
+    maker.ask("initialize", initialize.clone());
+    maker.tool(
+        "project_create",
+        json!({ "location": home.to_string_lossy(), "name": "Ready" }),
+    );
+    maker.tool("project_save", json!({ "path": path }));
+    maker.end();
+
+    let mut agent = Agent::spawn(home, "headless", &[("CONCAT_MCP_OPEN", path.clone())]);
+    let (_, welcome) = agent.ask("initialize", initialize);
+    let instructions = welcome["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(
+        instructions.contains(&format!("The project `{path}` is open already")),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("\"timeline\""),
+        "the summary: {instructions}"
+    );
+
+    let titled = agent.tool(
+        "title_add",
+        json!({ "path": path, "start": 0.0, "duration": 1.0, "above": true }),
+    );
+    let told = &titled["structuredContent"];
+    assert_eq!(told["created"].as_array().map(Vec::len), Some(1), "{told}");
+    assert!(told.get("media").is_none(), "only what changed: {told}");
+    agent.end();
+
+    // A folder that is no project is said, and the agent is left to open
+    // what it can.
+    let missing = home.join("Nothing").to_string_lossy().into_owned();
+    let mut agent = Agent::spawn(home, "headless", &[("CONCAT_MCP_OPEN", missing.clone())]);
+    let (_, welcome) = agent.ask(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "1" },
+        }),
+    );
+    let instructions = welcome["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(
+        instructions.contains(&format!("Opening `{missing}` for you did not work")),
+        "{instructions}"
+    );
+    agent.end();
+}
