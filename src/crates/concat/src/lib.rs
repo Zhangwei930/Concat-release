@@ -2482,6 +2482,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             text.to_string(),
         )));
     }));
+    app.on_settings_ai_app_pressed(on_window!(|state, index: i32| {
+        state.handle(Msg::Settings(SettingsMsg::AiAppPressed(index)));
+    }));
     app.on_settings_server_enabled_changed(on_window!(|state, on: bool| {
         state.handle(Msg::Settings(SettingsMsg::ServerEnabledChanged(on)));
     }));
