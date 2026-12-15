@@ -45,6 +45,7 @@ import {
     SystemFactData,
 } from "dialogs/settings.slint";
 import { ProjectDialog, ProjectSheetData } from "dialogs/project.slint";
+import { AskCard, AskData } from "dialogs/ask.slint";
 import {
     RelinkDialog,
     RelinkData,
@@ -180,6 +181,7 @@ export {
     ExportPhase,
     ModelData,
     AiAppData,
+    AskData,
     SettingsData,
     ChipOption,
     RecentProjectData,
@@ -414,6 +416,13 @@ export component App inherits Window {
     callback settings-download-source-changed(index: int);
     callback settings-download-base-edited(text: string);
     callback settings-ai-app-pressed(index: int);
+    /// The Ask AI card: see dialogs/ask.slint.
+    in property <AskData> ask;
+    callback ask-toggle();
+    callback ask-close();
+    callback ask-pace-chosen(index: int);
+    callback ask-submit(text: string);
+    callback ask-stop();
     callback settings-server-enabled-changed(on: bool);
     callback settings-server-host-edited(text: string);
     callback settings-server-port-edited(port: int);
@@ -750,6 +759,9 @@ export component App inherits Window {
                 minimize => { root.titlebar-minimize(); }
                 close => { root.titlebar-close(); }
                 open-settings => { root.open-settings(); }
+                ask-open: root.ask.open;
+                ask-running: root.ask.running;
+                ask-clicked => { root.ask-toggle(); }
                 add-pane(kind) => { Editor.dock-add(kind); }
                 export-clicked => { root.export-clicked(); }
             }
@@ -1101,6 +1113,19 @@ export component App inherits Window {
         data: root.confirm;
         confirmed => { root.confirm-accepted(); }
         dismissed => { root.confirm-dismissed(); }
+    }
+
+    // Under the strip's right-hand corner, over the workspace and never
+    // over a sheet: the timeline it edits stays in sight, and a sheet up
+    // puts it away as it does the strip's buttons.
+    if root.ask.open && !root.on-start && !(root.sheets-top > 0 && root.sheet-up): AskCard {
+        x: root.width - self.width - 12px - root.safe-area-insets.right;
+        y: 38px + root.safe-area-insets.top;
+        data: root.ask;
+        submit(text) => { root.ask-submit(text); }
+        stop => { root.ask-stop(); }
+        close => { root.ask-close(); }
+        pace-chosen(index) => { root.ask-pace-chosen(index); }
     }
 
     // Over everything but the tooltips and the menus, the sheets included:

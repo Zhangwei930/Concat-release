@@ -91,6 +91,7 @@ mod wayland_drop {
 use dock::{Dock, SEAT_MIN_GRAB, SEAT_MIN_H, SEAT_MIN_W};
 use host::{Host, Shell};
 use panes::Msg;
+use panes::ask::AskMsg;
 use panes::captions::CaptionsMsg;
 use panes::export::ExportMsg;
 use panes::media_bin::MediaMsg;
@@ -2481,6 +2482,21 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.handle(Msg::Settings(SettingsMsg::DownloadBaseEdited(
             text.to_string(),
         )));
+    }));
+    app.on_ask_toggle(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::Toggle));
+    }));
+    app.on_ask_close(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::Close));
+    }));
+    app.on_ask_pace_chosen(on_window!(|state, index: i32| {
+        state.handle(Msg::Ask(AskMsg::PaceChosen(index)));
+    }));
+    app.on_ask_submit(on_window!(|state, text: SharedString| {
+        state.handle(Msg::Ask(AskMsg::Submit(text.to_string())));
+    }));
+    app.on_ask_stop(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::Stop));
     }));
     app.on_settings_ai_app_pressed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::AiAppPressed(index)));
