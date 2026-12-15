@@ -30,7 +30,8 @@ export struct AskData {
     open: bool,
     /// an agent is at work on the project
     running: bool,
-    /// 0 quick, 1 balanced, 2 careful: which model, and how long it thinks
+    /// 0 local - a quick cut on this computer, no agent - then 1 quick,
+    /// 2 balanced, 3 careful: which model, and how long it thinks
     pace: int,
     /// the project's conversation, newest first, a running request at the
     /// top
@@ -107,7 +108,9 @@ export component AskCard inherits Rectangle {
         root.draft = "";
     }
 
-    width: 460px;
+    // Wide enough for the four paces beside the title in any of the
+    // languages it ships in.
+    width: 520px;
     height: layout.preferred-height;
     border-radius: Theme.r-lg;
     background: Theme.raised;
@@ -150,10 +153,11 @@ export component AskCard inherits Rectangle {
                 font-size: Theme.fs;
                 font-weight: Theme.weight-title;
                 vertical-alignment: center;
+                overflow: elide;
             }
 
             SegmentedControl {
-                options: [I18n.t("ask.quick"), I18n.t("ask.balanced"), I18n.t("ask.careful")];
+                options: [I18n.t("ask.local"), I18n.t("ask.quick"), I18n.t("ask.balanced"), I18n.t("ask.careful")];
                 current: root.data.pace;
                 enabled: !root.data.running;
                 changed(index) => { root.pace-chosen(index); }

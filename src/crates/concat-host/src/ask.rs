@@ -115,6 +115,10 @@ pub struct Conversation {
     /// What was asked and answered, oldest first.
     #[serde(default)]
     pub turns: Vec<Turn>,
+    /// The settings the last quick cut was made to, as `quick_cut` gave
+    /// them back, for "faster" to change.
+    #[serde(default)]
+    pub quick: Option<Value>,
 }
 
 /// The turns a conversation keeps to show. The agent's session holds the
@@ -150,7 +154,7 @@ impl Conversation {
     /// beside it; an empty one is no file at all.
     pub fn save(&self, config: &Path) -> io::Result<()> {
         let file = Self::file(config, &self.project);
-        if self.session.is_none() && self.turns.is_empty() {
+        if self.session.is_none() && self.turns.is_empty() && self.quick.is_none() {
             return match std::fs::remove_file(&file) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),

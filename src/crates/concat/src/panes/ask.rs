@@ -16,6 +16,11 @@
 //! project as it is at that moment, so a long conversation, or edits made
 //! by hand between requests, never leave the agent working from an old
 //! picture of it. New chat starts the project's conversation over.
+//!
+//! The first pace, Local, asks no agent: the sentence is made into a
+//! quick cut on this computer ([`concat_mcp::quick`]), through the same
+//! server, in a second or two. Its settings are kept with the
+//! conversation, so "faster" after one changes it.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_host::ask::{self, Ask, Conversation, Event, Pace, Turn};
+use serde_json::Value;
 use slint::{ModelRc, VecModel};
 
 use crate::host::on_ui;
@@ -39,7 +45,8 @@ pub enum AskMsg {
     Toggle,
     /// Put away. A request running goes on; the button shows it.
     Close,
-    /// Which model, and how long it thinks: an index into `Pace::ALL`.
+    /// Local, or which model and how long it thinks: 0 is Local, and
+    /// the rest index `Pace::ALL` from 1.
     PaceChosen(i32),
     /// A sentence to carry out.
     Submit(String),
@@ -49,6 +56,9 @@ pub enum AskMsg {
     NewChat,
     /// What the agent of run `.0` is doing.
     Event(u64, Event),
+    /// The quick cut of run `.0` is done: what `quick_cut` gave back, or
+    /// why it could not.
+    QuickDone(u64, Result<Value, String>),
 }
 
 /// The card's state.
@@ -56,6 +66,8 @@ pub enum AskMsg {
 pub struct AskPane {
     pub open: bool,
     pace: Pace,
+    /// Local: a quick cut on this computer, no agent asked.
+    local: bool,
     /// Claude Code, as found when the card last opened.
     claude: Option<PathBuf>,
     /// The conversation of the project on screen, as last read or written.
@@ -65,6 +77,8 @@ pub struct AskPane {
     notice: String,
     /// The request in flight.
     run: Option<Running>,
+    /// The quick cut in flight: its run, project and request.
+    quick: Option<(u64, PathBuf, String)>,
     /// Runs begun, so an event from one that ended is known as stale.
     runs: u64,
 }
@@ -103,7 +117,11 @@ impl AskPane {
             }
             AskMsg::Close => self.open = false,
             AskMsg::PaceChosen(index) => {
-                if let Some(pace) = usize::try_from(index).ok().and_then(|i| Pace::ALL.get(i)) {
+                self.local = index == 0;
+                if let Some(pace) = usize::try_from(index - 1)
+                    .ok()
+                    .and_then(|i| Pace::ALL.get(i))
+                {
                     self.pace = *pace;
                 }
             }
@@ -116,7 +134,7 @@ impl AskPane {
                 }
             }
             AskMsg::NewChat => {
-                if self.run.is_some() {
+                if self.busy() {
                     return;
                 }
                 self.notice.clear();
@@ -124,12 +142,19 @@ impl AskPane {
                     log::info!("ask: new chat");
                     talk.session = None;
                     talk.turns.clear();
+                    talk.quick = None;
                     let talk = talk.clone();
                     keep(&talk, studio);
                 }
             }
             AskMsg::Event(id, event) => self.event(id, event, studio),
+            AskMsg::QuickDone(id, result) => self.quick_done(id, result, studio),
         }
+    }
+
+    /// A request is in flight, an agent's or a quick cut's.
+    fn busy(&self) -> bool {
+        self.run.is_some() || self.quick.is_some()
     }
 
     /// The conversation of the project on screen, read from disk when the
@@ -147,7 +172,7 @@ impl AskPane {
     }
 
     fn submit(&mut self, text: &str, studio: &mut Studio) {
-        if text.is_empty() || self.run.is_some() {
+        if text.is_empty() || self.busy() {
             return;
         }
         self.notice.clear();
@@ -155,6 +180,10 @@ impl AskPane {
             self.notice = t("ask.noProject");
             return;
         };
+        if self.local {
+            self.quick_cut(text, project, studio);
+            return;
+        }
         let Some(claude) = self.claude.clone().or_else(ask::find_claude) else {
             self.notice = t("ask.noClaude");
             return;
@@ -174,6 +203,9 @@ impl AskPane {
         if studio.host.server.is_none() {
             let why = studio.settings.server_error.clone();
             self.notice = tf("ask.serverOff", &[&why]);
+            return;
+        }
+        if !self.serve(studio) {
             return;
         }
         let resume = self.read_talk(studio).and_then(|talk| talk.session.clone());
@@ -196,6 +228,88 @@ impl AskPane {
             }
         );
         self.start(claude, ask);
+    }
+
+    /// The window's server, on: an agent and a quick cut both reach the
+    /// project on screen through it. False, with the notice said, when it
+    /// will not start.
+    fn serve(&mut self, studio: &mut Studio) -> bool {
+        if !studio.prefs.server.enabled {
+            studio.handle(Msg::Settings(SettingsMsg::ServerEnabledChanged(true)));
+        }
+        if studio.host.server.is_none() {
+            let why = studio.settings.server_error.clone();
+            self.notice = tf("ask.serverOff", &[&why]);
+            return false;
+        }
+        true
+    }
+
+    /// Makes `text` into a quick cut of `project`, on a thread of its own:
+    /// the window's server is on this one, and the cut goes through it.
+    fn quick_cut(&mut self, text: &str, project: PathBuf, studio: &mut Studio) {
+        if !self.serve(studio) {
+            return;
+        }
+        let previous = self.read_talk(studio).and_then(|talk| talk.quick.clone());
+        self.runs += 1;
+        let id = self.runs;
+        self.quick = Some((id, project.clone(), text.to_owned()));
+        log::info!("ask: quick cut, {} chars", text.chars().count());
+        let request = text.to_owned();
+        let name = t("ask.quickTimeline");
+        let agent = t("ask.quickAgent");
+        let started = std::thread::Builder::new()
+            .name("concat quick cut".to_owned())
+            .spawn(move || {
+                let result = concat_mcp::quick_through_window(
+                    &project.to_string_lossy(),
+                    &request,
+                    previous,
+                    &name,
+                    &agent,
+                );
+                on_ui(move |studio, _, _| studio.handle(Msg::Ask(AskMsg::QuickDone(id, result))));
+            });
+        if let Err(error) = started {
+            self.quick = None;
+            self.notice = tf("ask.failed", &[&error]);
+        }
+    }
+
+    fn quick_done(&mut self, id: u64, result: Result<Value, String>, studio: &Studio) {
+        let Some((_, project, asked)) = self.quick.take_if(|(run, _, _)| *run == id) else {
+            return;
+        };
+        let mut talk = match self.talk.take() {
+            Some(talk) if talk.project == project => talk,
+            other => {
+                self.talk = other;
+                Conversation::load(&studio.host.dirs.config, &project)
+            }
+        };
+        let (reply, failed) = match &result {
+            Ok(made) => {
+                if made["made"] == true {
+                    log::info!("ask: quick cut made, {} shots", made["shots"]);
+                    talk.quick = Some(made["settings"].clone());
+                }
+                quick_reply(made)
+            }
+            Err(why) => {
+                log::warn!("ask: quick cut: {why}");
+                (tf("ask.quickFailed", &[why]), true)
+            }
+        };
+        talk.push(Turn {
+            asked,
+            reply,
+            failed,
+        });
+        keep(&talk, studio);
+        if showing(studio).as_deref() == Some(project.as_path()) || self.talk.is_none() {
+            self.talk = Some(talk);
+        }
     }
 
     /// Runs `ask` on a thread of its own, its events coming back as
@@ -340,12 +454,24 @@ impl AskPane {
         let project = showing(studio);
         let (ready, blocked) = if project.is_none() {
             (false, t("ask.noProject"))
-        } else if self.claude.is_none() {
+        } else if self.claude.is_none() && !self.local {
             (false, t("ask.noClaude"))
         } else {
             (true, String::new())
         };
         let mut turns: Vec<AskTurnData> = Vec::new();
+        if let Some((_, _, asked)) = self
+            .quick
+            .as_ref()
+            .filter(|(_, quick, _)| Some(quick) == project.as_ref())
+        {
+            turns.push(AskTurnData {
+                asked: asked.as_str().into(),
+                reply: t("ask.quickRunning").into(),
+                failed: false,
+                running: true,
+            });
+        }
         if let Some(run) = self
             .run
             .as_ref()
@@ -377,17 +503,78 @@ impl AskPane {
         }
         AskData {
             open: self.open,
-            running: self.run.is_some(),
-            pace: Pace::ALL
-                .iter()
-                .position(|pace| *pace == self.pace)
-                .unwrap_or(1) as i32,
+            running: self.busy(),
+            pace: if self.local {
+                0
+            } else {
+                Pace::ALL
+                    .iter()
+                    .position(|pace| *pace == self.pace)
+                    .map_or(2, |index| index as i32 + 1)
+            },
             turns: ModelRc::from(Rc::new(VecModel::from(turns))),
             notice: self.notice.as_str().into(),
             ready,
             blocked: blocked.into(),
         }
     }
+}
+
+/// What the card says of a quick cut: what it made, or what it could not
+/// do; and whether that was a failure.
+fn quick_reply(made: &Value) -> (String, bool) {
+    let list = |field: &str| -> Vec<String> {
+        made[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()
+    };
+    let cannot = list("cannot").join(&t("ask.quickJoin"));
+    if made["made"] != true {
+        return if cannot.is_empty() {
+            (t("ask.quickNothing"), true)
+        } else {
+            (tf("ask.quickCannot", &[&cannot]), true)
+        };
+    }
+    let seconds = made["seconds"].as_f64().unwrap_or(0.0);
+    let seconds = if seconds.fract().abs() < 0.05 {
+        format!("{seconds:.0}")
+    } else {
+        format!("{seconds:.1}")
+    };
+    let mut parts = vec![
+        tf("ask.quickSeconds", &[&seconds]),
+        tf("ask.quickShots", &[&made["shots"].as_u64().unwrap_or(0)]),
+    ];
+    match made["shape"].as_str() {
+        Some("vertical") => parts.push(t("ask.quickVertical")),
+        Some("horizontal") => parts.push(t("ask.quickHorizontal")),
+        Some("square") => parts.push(t("ask.quickSquare")),
+        _ => {}
+    }
+    if let Some(song) = made["song"].as_str() {
+        parts.push(if made["onBeat"] == true {
+            tf("ask.quickBeat", &[&song])
+        } else {
+            tf("ask.quickSong", &[&song])
+        });
+    }
+    if let Some(look) = made["look"].as_str() {
+        parts.push(tf("ask.quickLook", &[&look]));
+    }
+    if let Some(title) = made["title"].as_str() {
+        parts.push(tf("ask.quickTitle", &[&title]));
+    }
+    let name = made["timeline"]["name"].as_str().unwrap_or_default();
+    let mut reply = tf("ask.quickMade", &[&name, &parts.join(&t("ask.quickJoin"))]);
+    if !cannot.is_empty() {
+        reply.push(' ');
+        reply.push_str(&tf("ask.quickAlsoCannot", &[&cannot]));
+    }
+    (reply, false)
 }
 
 /// The folder of the project on screen.
@@ -426,7 +613,33 @@ fn first_line(said: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::first_line;
+    use super::{first_line, quick_reply};
+    use serde_json::json;
+
+    #[test]
+    fn a_quick_cut_is_told_as_what_it_made() {
+        let (said, failed) = quick_reply(&json!({
+            "made": true, "timeline": { "id": "tl9", "name": "Quick cut 2" },
+            "seconds": 20.0, "shots": 20, "song": "beat.m4a", "onBeat": true,
+            "shape": "vertical", "look": "Mono", "title": "Summer", "cannot": ["captions"],
+        }));
+        assert!(!failed);
+        for part in [
+            "Quick cut 2",
+            "20",
+            "beat.m4a",
+            "Mono",
+            "Summer",
+            "captions",
+        ] {
+            assert!(said.contains(part), "{part} in {said}");
+        }
+        assert!(!said.contains("20.0"), "{said}");
+        let (said, failed) = quick_reply(&json!({ "made": false, "cannot": ["captions"] }));
+        assert!(failed && said.contains("captions"), "{said}");
+        let (_, failed) = quick_reply(&json!({ "made": false, "cannot": [] }));
+        assert!(failed);
+    }
 
     #[test]
     fn what_the_agent_said_is_one_line_a_card_can_hold() {
