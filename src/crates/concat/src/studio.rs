@@ -1029,6 +1029,7 @@ same_with_models! {
     same_key_row: crate::ui::KeyRowData => keys;
     same_export: crate::ui::ExportData => resolutions, rates, rate_details;
     same_settings: crate::ui::SettingsData => shortcuts, ai_apps;
+    same_ask: crate::ui::AskData => turns;
     same_relink: crate::ui::RelinkData => items;
     same_start: crate::ui::StartData => rate_options;
     same_captions: crate::ui::CaptionsSheetData => sources;

@@ -9,6 +9,7 @@
   "ask.done": "剪好了。",
   "ask.failed": "沒能完成：{0}",
   "ask.hint": "Enter 送出 · Shift+Enter 換行",
+  "ask.newChat": "新對話",
   "ask.noClaude": "這台電腦上沒有 Claude Code，可以在 設定 › 自動化 裡下載。",
   "ask.noProject": "先打開一個專案。",
   "ask.noTools": "Claude 沒連上 Concat 的剪輯工具，只能聊天。請確認 設定 › 自動化 裡「指令碼與應用程式」開著。",

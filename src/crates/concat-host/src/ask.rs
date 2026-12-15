@@ -19,14 +19,16 @@
 //! request that follows another on the same project continues the same
 //! session (`--resume`), so "now make it shorter" knows what "it" is.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 
 use crate::ai_apps;
 
@@ -85,16 +87,100 @@ pub struct Ask {
     pub summary: Option<String>,
 }
 
-/// What the agent is told besides the request, after Claude Code's own.
-fn guide(project: &Path, summary: Option<&str>) -> String {
-    let start = match summary {
-        Some(summary) => format!(
-            "its whole summary, as timeline_read gives it, is below, so start editing at once, \
-             without project_open or timeline_read.\n\nSummary: {summary}"
-        ),
-        None => String::from("read it once with timeline_read, then edit."),
-    };
-    let guide = format!(
+/// One request and how it went, as the card lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    /// What the person typed.
+    pub asked: String,
+    /// What the agent said it did, or why it could not.
+    pub reply: String,
+    /// It could not.
+    #[serde(default)]
+    pub failed: bool,
+}
+
+/// A project's conversation with the agent: the session the next request
+/// goes on with, and what was asked and answered, oldest first. Kept in
+/// Concat's config folder, a file per project, so a request after Concat
+/// was closed and opened again still goes on from the last one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    /// The project it is about: a file named by a digest of this, so the
+    /// name is checked against it when read.
+    #[serde(default)]
+    pub project: PathBuf,
+    /// Claude Code's session, to `--resume`.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// What was asked and answered, oldest first.
+    #[serde(default)]
+    pub turns: Vec<Turn>,
+}
+
+/// The turns a conversation keeps to show. The agent's session holds the
+/// whole of it, and Claude Code folds the oldest into a summary when it
+/// grows long, so a long conversation goes on working.
+pub const TURNS_KEPT: usize = 100;
+
+impl Conversation {
+    /// Where `project`'s conversation is kept, under `config`.
+    pub fn file(config: &Path, project: &Path) -> PathBuf {
+        let digest = sha2::Sha256::digest(project.to_string_lossy().as_bytes());
+        let name: String = digest
+            .iter()
+            .take(10)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        config.join("ask").join(format!("{name}.json"))
+    }
+
+    /// `project`'s conversation, or a new one when there is none to read.
+    pub fn load(config: &Path, project: &Path) -> Conversation {
+        std::fs::read_to_string(Self::file(config, project))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Conversation>(&text).ok())
+            .filter(|kept| kept.project == project)
+            .unwrap_or_else(|| Conversation {
+                project: project.to_owned(),
+                ..Conversation::default()
+            })
+    }
+
+    /// Writes it where [`Conversation::load`] reads it, through a file
+    /// beside it; an empty one is no file at all.
+    pub fn save(&self, config: &Path) -> io::Result<()> {
+        let file = Self::file(config, &self.project);
+        if self.session.is_none() && self.turns.is_empty() {
+            return match std::fs::remove_file(&file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        }
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let partial = file.with_extension("json.partial");
+        std::fs::write(&partial, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&partial, &file)
+    }
+
+    /// A turn more, the oldest let go past [`TURNS_KEPT`].
+    pub fn push(&mut self, turn: Turn) {
+        self.turns.push(turn);
+        let over = self.turns.len().saturating_sub(TURNS_KEPT);
+        self.turns.drain(..over);
+    }
+}
+
+/// What the agent is told besides the requests, after Claude Code's own.
+///
+/// The same for every request of a conversation, and it has to be:
+/// Claude Code records a conversation's system prompt at its first request
+/// and sends that record with every later one, whatever a later launch
+/// passes. So what changes from request to request - the project as it
+/// is now - goes in each request itself ([`message`]).
+fn guide(project: &Path) -> String {
+    format!(
         "You are editing a video in Concat, the video editor open on this computer, for the \
          person who typed the request. Use only the concat tools. The project on their screen is \
          `{}`, and it is open already. Every edit shows in their window as you make it, with \
@@ -106,10 +192,26 @@ fn guide(project: &Path, summary: Option<&str>) -> String {
          export, close or create projects unless asked: the window saves by itself.\n\n\
          When you are done, reply in one or two short sentences, in the language of the request, \
          saying what you changed. If it cannot be done in Concat, say so in one sentence and \
-         change nothing.\n\nThe project: ",
+         change nothing.\n\n\
+         Each request comes with the project as it is at that moment - its whole summary, as \
+         timeline_read gives it - so start editing at once, without project_open or \
+         timeline_read. Trust that summary over anything earlier in the conversation: the person \
+         may have changed the project by hand since. A request that comes without one means \
+         read the timeline once, then edit.",
         project.display()
-    );
-    guide + &start
+    )
+}
+
+/// What the agent is sent for `ask`: the project as it is now, when it was
+/// read, then the request.
+pub fn message(ask: &Ask) -> String {
+    match &ask.summary {
+        Some(summary) => format!(
+            "The project now (timeline_read's summary):\n{summary}\n\nThe request:\n{}",
+            ask.request
+        ),
+        None => ask.request.clone(),
+    }
 }
 
 /// The `claude` command for `ask`, for the program at `claude`. The
@@ -138,7 +240,7 @@ pub fn command(claude: &Path, ask: &Ask) -> Command {
         .args(["--allowedTools", "mcp__concat"])
         .args(["--permission-mode", "dontAsk"])
         .arg("--append-system-prompt")
-        .arg(guide(&ask.project, ask.summary.as_deref()));
+        .arg(guide(&ask.project));
     if let Some(session) = &ask.resume {
         command.args(["--resume", session]);
     }
@@ -299,7 +401,7 @@ pub fn run(claude: &Path, ask: &Ask, stop: &AtomicBool, mut on: impl FnMut(Event
     };
     if let Some(mut input) = child.stdin.take() {
         // A request it could not be given is one it will say it lacks.
-        let _ = input.write_all(ask.request.as_bytes());
+        let _ = input.write_all(message(ask).as_bytes());
     }
     let output = child.stdout.take();
     let errors = child.stderr.take();
@@ -464,10 +566,61 @@ mod tests {
         assert_eq!(concat["env"]["CONCAT_MCP_OPEN"], "/Users/me/Cut");
         let guide = after("--append-system-prompt");
         assert!(guide.contains("`/Users/me/Cut`"), "{guide}");
-        assert!(guide.ends_with("Summary: {\"timeline\":{}}"), "{guide}");
+        // The project as it is now goes with the request, never in the
+        // prompt Claude Code records once per conversation.
+        assert!(!guide.contains("\"timeline\""), "{guide}");
+        assert_eq!(
+            message(&asked),
+            "The project now (timeline_read's summary):\n{\"timeline\":{}}\n\nThe request:\n-make it 30 seconds"
+        );
+        asked.summary = None;
+        assert_eq!(message(&asked), "-make it 30 seconds");
         // The request goes in on the input, never as an argument.
         assert!(!args.iter().any(|arg| arg.contains("make it 30 seconds")));
         assert_eq!(command.get_current_dir(), Some(Path::new("/Users/me/Cut")));
+    }
+
+    #[test]
+    fn a_conversation_is_kept_per_project_and_read_back() {
+        let config = tempfile::tempdir().unwrap();
+        let project = Path::new("/Users/me/Cut");
+        let mut talk = Conversation::load(config.path(), project);
+        assert_eq!(talk.project, project);
+        assert!(talk.turns.is_empty() && talk.session.is_none());
+
+        talk.session = Some("s1".into());
+        talk.push(Turn {
+            asked: "red title".into(),
+            reply: "Done.".into(),
+            failed: false,
+        });
+        talk.save(config.path()).unwrap();
+        assert_eq!(Conversation::load(config.path(), project), talk);
+        // Another project has a conversation of its own.
+        let other = Conversation::load(config.path(), Path::new("/Users/me/Other"));
+        assert!(other.turns.is_empty());
+
+        // Started over, it is gone.
+        let fresh = Conversation {
+            project: project.to_owned(),
+            ..Conversation::default()
+        };
+        fresh.save(config.path()).unwrap();
+        assert!(!Conversation::file(config.path(), project).exists());
+    }
+
+    #[test]
+    fn a_long_conversation_keeps_its_newest_turns() {
+        let mut talk = Conversation::default();
+        for n in 0..TURNS_KEPT + 5 {
+            talk.push(Turn {
+                asked: n.to_string(),
+                reply: String::new(),
+                failed: false,
+            });
+        }
+        assert_eq!(talk.turns.len(), TURNS_KEPT);
+        assert_eq!(talk.turns[0].asked, "5");
     }
 
     #[cfg(unix)]
@@ -494,6 +647,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"heard: %
         let mut asked = ask();
         asked.project = dir.path().to_owned();
         asked.request = String::from("add a title\n");
+        asked.summary = None;
         let mut events = Vec::new();
         run(&claude, &asked, &AtomicBool::new(false), |event| {
             events.push(event)

@@ -9,6 +9,7 @@
   "ask.done": "Done.",
   "ask.failed": "Couldn't finish: {0}",
   "ask.hint": "Return sends · Shift+Return for a new line",
+  "ask.newChat": "New chat",
   "ask.noClaude": "Claude Code isn't on this computer. Get it from Settings › Automation.",
   "ask.noProject": "Open a project first.",
   "ask.noTools": "Concat's tools didn't start for Claude, so it can only talk. Check that Scripts and apps is on in Settings › Automation.",

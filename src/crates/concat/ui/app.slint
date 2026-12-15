@@ -45,7 +45,7 @@ import {
     SystemFactData,
 } from "dialogs/settings.slint";
 import { ProjectDialog, ProjectSheetData } from "dialogs/project.slint";
-import { AskCard, AskData } from "dialogs/ask.slint";
+import { AskCard, AskData, AskTurnData } from "dialogs/ask.slint";
 import {
     RelinkDialog,
     RelinkData,
@@ -182,6 +182,7 @@ export {
     ModelData,
     AiAppData,
     AskData,
+    AskTurnData,
     SettingsData,
     ChipOption,
     RecentProjectData,
@@ -423,6 +424,7 @@ export component App inherits Window {
     callback ask-pace-chosen(index: int);
     callback ask-submit(text: string);
     callback ask-stop();
+    callback ask-new-chat();
     callback settings-server-enabled-changed(on: bool);
     callback settings-server-host-edited(text: string);
     callback settings-server-port-edited(port: int);
@@ -1126,6 +1128,7 @@ export component App inherits Window {
         stop => { root.ask-stop(); }
         close => { root.ask-close(); }
         pace-chosen(index) => { root.ask-pace-chosen(index); }
+        new-chat => { root.ask-new-chat(); }
     }
 
     // Over everything but the tooltips and the menus, the sheets included:

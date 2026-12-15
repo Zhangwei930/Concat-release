@@ -9,6 +9,7 @@
   "ask.done": "剪好了。",
   "ask.failed": "没能完成：{0}",
   "ask.hint": "回车发送 · Shift+回车换行",
+  "ask.newChat": "新对话",
   "ask.noClaude": "这台电脑上没有 Claude Code，可以在 设置 › 自动化 里下载。",
   "ask.noProject": "先打开一个工程。",
   "ask.noTools": "Claude 没连上 Concat 的剪辑工具，只能聊天。请确认 设置 › 自动化 里“脚本和应用”开着。",

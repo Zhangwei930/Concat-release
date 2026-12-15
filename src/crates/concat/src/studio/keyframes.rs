@@ -1968,10 +1968,9 @@ impl Studio {
             same_settings,
             |data| app.set_settings(data),
         );
-        let ask = self.ask.data(self);
-        if app.get_ask() != ask {
-            app.set_ask(ask);
-        }
+        set_changed(app.get_ask(), self.ask.data(self), same_ask, |data| {
+            app.set_ask(data);
+        });
         sync(&models.transcribers, self.settings.transcriber_rows());
         sync(&models.voices, self.settings.voice_rows());
         sync(&models.versions, self.settings.version_rows());

@@ -7,12 +7,23 @@ import { Glyph, Icon } from "../icons.slint";
 import { Button } from "../primitives/modal.slint";
 import { IconButton } from "../primitives/panel.slint";
 import { SegmentedControl } from "../primitives/segmented-control.slint";
+import { PaneScroll } from "../workspace/pane.slint";
 
 // Ask AI: a sentence typed here becomes edits an agent makes on the
 // project on screen, each one landing on the timeline as it is made, with
 // the agent's cursor showing where. A card and not a sheet, hung under
 // the strip at the right: the point is to watch the timeline while the
 // agent works on it, so nothing here may cover it.
+
+/// One request of the project's conversation, and what came of it.
+export struct AskTurnData {
+    asked: string,
+    /// what the agent did, why it could not, or - running - what it is
+    /// doing now
+    reply: string,
+    failed: bool,
+    running: bool,
+}
 
 /// The card, as the window knows it.
 export struct AskData {
@@ -21,18 +32,58 @@ export struct AskData {
     running: bool,
     /// 0 quick, 1 balanced, 2 careful: which model, and how long it thinks
     pace: int,
-    /// what the person asked last, shown above what came of it
-    asked: string,
-    /// what the agent is doing now, what it did, or why it could not
-    status: string,
-    /// the status is a failure
-    failed: bool,
-    /// the edits it has made so far, as tool calls
-    steps: int,
+    /// the project's conversation, newest first, a running request at the
+    /// top
+    turns: [AskTurnData],
+    /// what stood in the way of the last request before it was made
+    notice: string,
     /// a project is open and there is an agent to edit it; when not,
     /// `blocked` says why and the field waits
     ready: bool,
     blocked: string,
+}
+
+// A turn: what was asked, small and dim, and under it the reply.
+component TurnRow inherits VerticalLayout {
+    in property <AskTurnData> turn;
+    /// the dot beside a running reply is lit
+    in property <bool> lit;
+
+    spacing: 3px;
+
+    Text {
+        text: I18n.t1("ask.you", root.turn.asked);
+        color: Theme.fg-muted;
+        font-size: Theme.fs-prose;
+        font-italic: true;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        if root.turn.running: VerticalLayout {
+            alignment: start;
+            padding-top: 4px;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.accent;
+                opacity: root.lit ? 1.0 : 0.3;
+
+                animate opacity { duration: 500ms; easing: ease-in-out; }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.turn.reply;
+            color: root.turn.failed ? Theme.danger : Theme.fg;
+            font-size: Theme.fs-prose;
+            wrap: word-wrap;
+        }
+    }
 }
 
 export component AskCard inherits Rectangle {
@@ -42,6 +93,7 @@ export component AskCard inherits Rectangle {
     callback stop();
     callback close();
     callback pace-chosen(index: int);
+    callback new-chat();
 
     /// What is typed, held here: a TextInput drops its binding on the
     /// first keystroke, and nothing in Rust needs it before it is sent.
@@ -163,44 +215,41 @@ export component AskCard inherits Rectangle {
             }
         }
 
-        if root.data.asked != "": Text {
-            text: root.data.asked;
-            color: Theme.fg-muted;
+        if root.data.notice != "": Text {
+            text: root.data.notice;
+            color: Theme.danger;
             font-size: Theme.fs-prose;
-            font-italic: true;
             wrap: word-wrap;
         }
 
-        if root.data.status != "": HorizontalLayout {
-            spacing: 8px;
+        // The conversation, newest first, scrolling past a few turns so
+        // the card never grows over the timeline.
+        if root.data.turns.length > 0: PaneScroll {
+            height: Math.min(turns.preferred-height, 260px);
 
-            if root.data.running: VerticalLayout {
-                alignment: start;
-                padding-top: 4px;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.accent;
-                    opacity: root.blink-on ? 1.0 : 0.3;
-
-                    animate opacity { duration: 500ms; easing: ease-in-out; }
+            turns := VerticalLayout {
+                spacing: 12px;
+                for turn in root.data.turns: TurnRow {
+                    turn: turn;
+                    lit: root.blink-on;
                 }
-            }
-
-            Text {
-                horizontal-stretch: 1;
-                text: root.data.running && root.data.steps > 0
-                    ? root.data.status + "  ·  " + I18n.t1("ask.steps", root.data.steps)
-                    : root.data.status;
-                color: root.data.failed ? Theme.danger : Theme.fg;
-                font-size: Theme.fs-prose;
-                wrap: word-wrap;
             }
         }
 
         HorizontalLayout {
             spacing: 8px;
+
+            // Starts the project's conversation over: the agent forgets
+            // what was said, and the turns go.
+            if root.data.turns.length > 0 && !root.data.running: VerticalLayout {
+                alignment: center;
+                Button {
+                    ghost: true;
+                    label: I18n.t("ask.newChat");
+                    glyph: Glyph.plus;
+                    clicked => { root.new-chat(); }
+                }
+            }
 
             Text {
                 horizontal-stretch: 1;

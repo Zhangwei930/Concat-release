@@ -2498,6 +2498,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_ask_stop(on_window!(|state| {
         state.handle(Msg::Ask(AskMsg::Stop));
     }));
+    app.on_ask_new_chat(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::NewChat));
+    }));
     app.on_settings_ai_app_pressed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::AiAppPressed(index)));
     }));
