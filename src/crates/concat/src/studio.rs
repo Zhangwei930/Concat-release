@@ -62,6 +62,7 @@ fn colour_of_showing(doc: &Doc) -> model::ColorSpace {
     })
 }
 
+pub(crate) mod agents;
 mod backdrop;
 mod beats;
 mod consolidate;
@@ -760,6 +761,8 @@ pub struct Models {
     pub tabs: Rc<VecModel<TimelineTabData>>,
     pub tracks: Rc<VecModel<TrackData>>,
     pub clips: Rc<VecModel<ClipData>>,
+    /// The agents' cursors on the lanes (live mode).
+    pub agents: Rc<VecModel<AgentCursorData>>,
     pub stage: Rc<VecModel<StageItemData>>,
     pub guides: Rc<VecModel<StageGuideData>>,
     pub media: Rc<VecModel<MediaItemData>>,
@@ -877,6 +880,7 @@ impl Models {
             tabs: Rc::new(VecModel::default()),
             tracks: Rc::new(VecModel::default()),
             clips: Rc::new(VecModel::default()),
+            agents: Rc::new(VecModel::default()),
             stage: Rc::new(VecModel::default()),
             guides: Rc::new(VecModel::default()),
             media: Rc::new(VecModel::default()),
@@ -1024,7 +1028,8 @@ same_with_models! {
     same_transition_choice: crate::ui::TransitionChoiceData => options, values;
     same_key_row: crate::ui::KeyRowData => keys;
     same_export: crate::ui::ExportData => resolutions, rates, rate_details;
-    same_settings: crate::ui::SettingsData => shortcuts;
+    same_settings: crate::ui::SettingsData => shortcuts, ai_apps;
+    same_ask: crate::ui::AskData => turns;
     same_relink: crate::ui::RelinkData => items;
     same_start: crate::ui::StartData => rate_options;
     same_captions: crate::ui::CaptionsSheetData => sources;
@@ -1122,6 +1127,8 @@ pub struct Studio {
     // ── the sheets and menus ──
     pub export: crate::panes::export::ExportPane,
     pub settings: crate::panes::settings::SettingsPane,
+    /// The Ask AI card, and the agent at work through it.
+    pub ask: crate::panes::ask::AskPane,
     pub relink: crate::panes::relink::RelinkPane,
     /// The notice that part of the project cannot be shown, held back while
     /// the relink dialog the same open raised is up; raised when it closes.
@@ -1156,6 +1163,9 @@ pub struct Studio {
     /// line of the activity trail; see `note_activity`.
     activity_burst: Option<crate::panes::Burst>,
     pub toast: ToastState,
+    /// The agents editing the project on screen, as their cursors on the
+    /// lanes; see `agents.rs`.
+    pub agents: agents::Agents,
 
     // ── the launch screen ──
     pub on_start: bool,
@@ -2997,6 +3007,7 @@ impl Studio {
             monitor: crate::panes::monitor::MonitorPane::default(),
             export: Default::default(),
             settings: crate::panes::settings::SettingsPane::default(),
+            ask: crate::panes::ask::AskPane::default(),
             relink: crate::panes::relink::RelinkPane::default(),
             unread_pending: None,
             confirm: None,
@@ -3011,6 +3022,7 @@ impl Studio {
             menu_token: 0,
             activity_burst: None,
             toast: ToastState::default(),
+            agents: agents::Agents::default(),
             on_start: true,
             start,
             recents,

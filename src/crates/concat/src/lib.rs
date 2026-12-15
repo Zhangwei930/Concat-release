@@ -91,6 +91,7 @@ mod wayland_drop {
 use dock::{Dock, SEAT_MIN_GRAB, SEAT_MIN_H, SEAT_MIN_W};
 use host::{Host, Shell};
 use panes::Msg;
+use panes::ask::AskMsg;
 use panes::captions::CaptionsMsg;
 use panes::export::ExportMsg;
 use panes::media_bin::MediaMsg;
@@ -594,6 +595,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_timeline_tabs(ModelRc::from(models.tabs.clone()));
         editor.set_tracks(ModelRc::from(models.tracks.clone()));
         editor.set_clips(ModelRc::from(models.clips.clone()));
+        editor.set_agents(ModelRc::from(models.agents.clone()));
         editor.set_stage_items(ModelRc::from(models.stage.clone()));
         editor.set_stage_guides(ModelRc::from(models.guides.clone()));
         editor.set_media(ModelRc::from(models.media.clone()));
@@ -2480,6 +2482,27 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.handle(Msg::Settings(SettingsMsg::DownloadBaseEdited(
             text.to_string(),
         )));
+    }));
+    app.on_ask_toggle(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::Toggle));
+    }));
+    app.on_ask_close(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::Close));
+    }));
+    app.on_ask_pace_chosen(on_window!(|state, index: i32| {
+        state.handle(Msg::Ask(AskMsg::PaceChosen(index)));
+    }));
+    app.on_ask_submit(on_window!(|state, text: SharedString| {
+        state.handle(Msg::Ask(AskMsg::Submit(text.to_string())));
+    }));
+    app.on_ask_stop(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::Stop));
+    }));
+    app.on_ask_new_chat(on_window!(|state| {
+        state.handle(Msg::Ask(AskMsg::NewChat));
+    }));
+    app.on_settings_ai_app_pressed(on_window!(|state, index: i32| {
+        state.handle(Msg::Settings(SettingsMsg::AiAppPressed(index)));
     }));
     app.on_settings_server_enabled_changed(on_window!(|state, on: bool| {
         state.handle(Msg::Settings(SettingsMsg::ServerEnabledChanged(on)));

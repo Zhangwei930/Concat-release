@@ -55,6 +55,8 @@ Through the window, the agent can also edit the project you have open, while you
 - it is autosaved like your own edits, and `project_save` is the window's save. Renaming happens in the window;
 - `project_close` only lets go: the project stays open on your screen.
 
+Each agent also shows on the timeline as a cursor of its own: a pointer in its colour with its name on a tag, gliding to the clip its last edit touched, outlining that clip for a moment and saying what it did ("Codex · Split"). Several agents at once - each through its own `concat --mcp` - each get one, so you can see whose hand every edit is. The name is what the MCP client calls itself, tidied (`codex-mcp-client` shows as Codex); set `CONCAT_AGENT_NAME` in the server's `env` to choose another. A script on the JSON-RPC socket gives its name as `"agent": "..."` beside the method.
+
 The agent's other projects are still its own, apart from the window, as before.
 
 ## What the agent can do
@@ -65,7 +67,7 @@ Tools are named for what they do, and their argument schemas are generated from 
 | --- | --- |
 | Projects | `project_list`, `project_create`, `project_open`, `project_save`, `project_close`, `project_set_video` |
 | Reading | `timeline_read` (compact: lanes, clips in time order, media, ids), `project_get` (everything), `concat_version` |
-| Media | `media_probe`, `media_import` |
+| Media | `media_probe`, `media_import`, `media_look` (pictures of a file at chosen instants, as one sheet to look at before cutting), `media_beats` (a song's tempo, beats and downbeats, to cut on the music) |
 | Editing | `clip_add`, `clips_add_sequence`, `clips_add_ranges`, `clip_trim`, `clips_split`, `clips_move`, `clips_move_to_new_lane`, `clips_remove`, `clip_update`, `clip_transform`, `clip_speed`, `clip_frame`, `track_add`, `timeline_linkage` |
 | Picture | `clip_masks`, `mask_key_set`, `clip_stabilize`, `timeline_background` |
 | Titles and captions | `title_add`, `shapes_list` (the Stickers cards and the style each places), `title_style_words` (some words in another colour, weight, size...), `title_clear_word_styles`, `captions_add` (on a caption lane of their own; restyle them all with `edit_apply` and `setCaptionLook`) |

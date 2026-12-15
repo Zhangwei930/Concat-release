@@ -149,6 +149,31 @@ export struct ClipData {
 }
 
 
+/// An agent editing the project on screen (live mode), as its cursor on
+/// the lanes draws it. Published by Rust after each of the agent's edits;
+/// the cursor glides to its new place by itself.
+export struct AgentCursorData {
+    /// The agent's name, as it gave it: "Codex".
+    name: string,
+    /// What it did last, in the window's words, shown beside the name for
+    /// a moment after each edit; empty for nothing to say.
+    action: string,
+    /// Its colour, and the colour its name is written in on it.
+    color: color,
+    ink: color,
+    /// The row and the instant the cursor points at.
+    row: int,
+    seconds: float,
+    /// The clip its last edit touched, outlined for a moment: its row,
+    /// start and length in seconds. A length of 0 outlines nothing.
+    clip-row: int,
+    clip-start: float,
+    clip-duration: float,
+    /// Up by one with each of its edits: the outline flashes and the
+    /// action shows again.
+    beat: int,
+}
+
 /// What a drag from the library will leave on the timeline if it is released
 /// where the pointer is now.
 ///

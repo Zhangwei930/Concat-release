@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
+
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { Glyph, Icon } from "../icons.slint";
+import { Button } from "../primitives/modal.slint";
+import { IconButton } from "../primitives/panel.slint";
+import { SegmentedControl } from "../primitives/segmented-control.slint";
+import { PaneScroll } from "../workspace/pane.slint";
+
+// Ask AI: a sentence typed here becomes edits an agent makes on the
+// project on screen, each one landing on the timeline as it is made, with
+// the agent's cursor showing where. A card and not a sheet, hung under
+// the strip at the right: the point is to watch the timeline while the
+// agent works on it, so nothing here may cover it.
+
+/// One request of the project's conversation, and what came of it.
+export struct AskTurnData {
+    asked: string,
+    /// what the agent did, why it could not, or - running - what it is
+    /// doing now
+    reply: string,
+    failed: bool,
+    running: bool,
+}
+
+/// The card, as the window knows it.
+export struct AskData {
+    open: bool,
+    /// an agent is at work on the project
+    running: bool,
+    /// 0 local - a quick cut on this computer, no agent - then 1 quick,
+    /// 2 balanced, 3 careful: which model, and how long it thinks
+    pace: int,
+    /// the project's conversation, newest first, a running request at the
+    /// top
+    turns: [AskTurnData],
+    /// what stood in the way of the last request before it was made
+    notice: string,
+    /// a project is open and there is an agent to edit it; when not,
+    /// `blocked` says why and the field waits
+    ready: bool,
+    blocked: string,
+}
+
+// A turn: what was asked, small and dim, and under it the reply.
+component TurnRow inherits VerticalLayout {
+    in property <AskTurnData> turn;
+    /// the dot beside a running reply is lit
+    in property <bool> lit;
+
+    spacing: 3px;
+
+    Text {
+        text: I18n.t1("ask.you", root.turn.asked);
+        color: Theme.fg-muted;
+        font-size: Theme.fs-prose;
+        font-italic: true;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        if root.turn.running: VerticalLayout {
+            alignment: start;
+            padding-top: 4px;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.accent;
+                opacity: root.lit ? 1.0 : 0.3;
+
+                animate opacity { duration: 500ms; easing: ease-in-out; }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.turn.reply;
+            color: root.turn.failed ? Theme.danger : Theme.fg;
+            font-size: Theme.fs-prose;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component AskCard inherits Rectangle {
+    in property <AskData> data;
+
+    callback submit(text: string);
+    callback stop();
+    callback close();
+    callback pace-chosen(index: int);
+    callback new-chat();
+
+    /// What is typed, held here: a TextInput drops its binding on the
+    /// first keystroke, and nothing in Rust needs it before it is sent.
+    property <string> draft;
+
+    function send() {
+        if (root.draft == "" || root.data.running || !root.data.ready) {
+            return;
+        }
+        root.submit(root.draft);
+        root.draft = "";
+    }
+
+    // Wide enough for the four paces beside the title in any of the
+    // languages it ships in.
+    width: 520px;
+    height: layout.preferred-height;
+    border-radius: Theme.r-lg;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line-strong;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: Theme.dark ? #00000066 : #00000024;
+
+    // The card's own ground takes its clicks, so one that misses a control
+    // does not fall through to the clip under the card.
+    TouchArea { }
+
+    // The caret goes to the field as the card opens: the card is made by
+    // its `if`, so this is each opening.
+    init => {
+        input.focus();
+    }
+
+    layout := VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    glyph: Glyph.sparkle;
+                    size: 14px;
+                    tint: Theme.accent;
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: I18n.t("ask.title");
+                color: Theme.fg;
+                font-size: Theme.fs;
+                font-weight: Theme.weight-title;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            SegmentedControl {
+                options: [I18n.t("ask.local"), I18n.t("ask.quick"), I18n.t("ask.balanced"), I18n.t("ask.careful")];
+                current: root.data.pace;
+                enabled: !root.data.running;
+                changed(index) => { root.pace-chosen(index); }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    glyph: Glyph.close;
+                    label: I18n.t("ask.close");
+                    clicked => { root.close(); }
+                }
+            }
+        }
+
+        Rectangle {
+            min-height: 72px;
+            border-radius: Theme.r;
+            background: Theme.field;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.accent : Colors.transparent;
+
+            input := TextInput {
+                x: 10px;
+                y: 8px;
+                width: parent.width - 20px;
+                height: parent.height - 16px;
+                text <=> root.draft;
+                single-line: false;
+                wrap: word-wrap;
+                color: Theme.fg;
+                font-size: Theme.fs-lg;
+                enabled: root.data.ready && !root.data.running;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                // Return sends and Shift+Return breaks the line; Escape
+                // puts the card away, the agent working on.
+                key-pressed(event) => {
+                    if (event.text == Key.Return && !event.modifiers.shift) {
+                        root.send();
+                        return accept;
+                    }
+                    if (event.text == Key.Escape) {
+                        root.close();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            if root.draft == "": Text {
+                x: 10px;
+                y: 8px;
+                width: parent.width - 20px;
+                text: root.data.ready ? I18n.t("ask.placeholder") : root.data.blocked;
+                color: root.data.ready ? Theme.fg-dim : Theme.danger;
+                font-size: Theme.fs-lg;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.data.notice != "": Text {
+            text: root.data.notice;
+            color: Theme.danger;
+            font-size: Theme.fs-prose;
+            wrap: word-wrap;
+        }
+
+        // The conversation, newest first, scrolling past a few turns so
+        // the card never grows over the timeline.
+        if root.data.turns.length > 0: PaneScroll {
+            height: Math.min(turns.preferred-height, 260px);
+
+            turns := VerticalLayout {
+                spacing: 12px;
+                for turn in root.data.turns: TurnRow {
+                    turn: turn;
+                    lit: root.blink-on;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            // Starts the project's conversation over: the agent forgets
+            // what was said, and the turns go.
+            if root.data.turns.length > 0 && !root.data.running: VerticalLayout {
+                alignment: center;
+                Button {
+                    ghost: true;
+                    label: I18n.t("ask.newChat");
+                    glyph: Glyph.plus;
+                    clicked => { root.new-chat(); }
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: I18n.t("ask.hint");
+                color: Theme.fg-dim;
+                font-size: Theme.fs-sm;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if root.data.running: Button {
+                label: I18n.t("ask.stop");
+                glyph: Glyph.stop;
+                clicked => { root.stop(); }
+            }
+
+            if !root.data.running: Button {
+                primary: true;
+                label: I18n.t("ask.send");
+                glyph: Glyph.sparkle;
+                enabled: root.data.ready && root.draft != "";
+                clicked => { root.send(); }
+            }
+        }
+    }
+
+    // The dot beside a running request breathes, so a long think is seen
+    // to be one and not a hang.
+    property <bool> blink-on: true;
+    Timer {
+        interval: 600ms;
+        running: root.data.running;
+        triggered => { root.blink-on = !root.blink-on; }
+    }
+}

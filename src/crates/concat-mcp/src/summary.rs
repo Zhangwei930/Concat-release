@@ -60,6 +60,115 @@ pub fn view(view: &Value) -> Value {
     summary
 }
 
+/// What an edit changed, from the summaries before and after it.
+///
+/// An agent reads the whole project once, with `timeline_read` or as
+/// `project_open` returns it, and from then on each edit tells it only
+/// what that edit did: the clips it `created` (every one of them, with
+/// its id, where a run of clips used to name the first and leave the
+/// rest to a second read), the clips it `updated` as they now are, the
+/// ids it `removed`, and the same for the bin's `media`; the lanes when
+/// they changed; and always the timeline's `duration` and whether there
+/// is anything to undo. The whole project after every edit was a page
+/// that grew with every clip, read again at every step - most of what an
+/// agent's turn took on a project of any size.
+///
+/// A different timeline showing - a rough cut laid as one of its own - is
+/// a new page, and is returned whole, as is a summary that did not read.
+pub fn changes(before: &Value, after: &Value) -> Value {
+    if before.get("unread").is_some()
+        || after.get("unread").is_some()
+        || before["timeline"]["id"] != after["timeline"]["id"]
+    {
+        return after.clone();
+    }
+    let mut out = Map::new();
+    if let Some(created) = after.get("createdId") {
+        out.insert("createdId".into(), created.clone());
+    }
+    let clips = diff(&before["timeline"]["clips"], &after["timeline"]["clips"]);
+    let media = diff(&before["media"], &after["media"]);
+    let mut changed = false;
+    for (key, list) in [("created", clips.0), ("updated", clips.1)] {
+        if !list.is_empty() {
+            changed = true;
+            out.insert(key.into(), Value::Array(list));
+        }
+    }
+    if !clips.2.is_empty() {
+        changed = true;
+        out.insert("removed".into(), json!(clips.2));
+    }
+    let mut bin = Map::new();
+    for (key, list) in [("added", media.0), ("updated", media.1)] {
+        if !list.is_empty() {
+            bin.insert(key.into(), Value::Array(list));
+        }
+    }
+    if !media.2.is_empty() {
+        bin.insert("removed".into(), json!(media.2));
+    }
+    if !bin.is_empty() {
+        changed = true;
+        out.insert("media".into(), Value::Object(bin));
+    }
+    if before["timeline"]["tracks"] != after["timeline"]["tracks"] {
+        changed = true;
+        out.insert("tracks".into(), after["timeline"]["tracks"].clone());
+    }
+    for key in ["project", "timelines"] {
+        if before.get(key) != after.get(key) {
+            changed = true;
+            out.insert(key.into(), after.get(key).cloned().unwrap_or(Value::Null));
+        }
+    }
+    if before["timeline"]["name"] != after["timeline"]["name"] {
+        changed = true;
+    }
+    if !changed {
+        out.insert("unchanged".into(), json!(true));
+    }
+    out.insert(
+        "timeline".into(),
+        json!({
+            "id": after["timeline"]["id"],
+            "name": after["timeline"]["name"],
+            "duration": after["timeline"]["duration"],
+        }),
+    );
+    out.insert("canUndo".into(), after["canUndo"].clone());
+    out.insert("canRedo".into(), after["canRedo"].clone());
+    Value::Object(out)
+}
+
+/// Two lists of things with ids, compared: those only in `after` (in its
+/// order), those in both that differ (as they are in `after`), and the ids
+/// only in `before`.
+fn diff(before: &Value, after: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let empty = Vec::new();
+    let before = before.as_array().unwrap_or(&empty);
+    let after = after.as_array().unwrap_or(&empty);
+    let old: std::collections::HashMap<&Value, &Value> =
+        before.iter().map(|thing| (&thing["id"], thing)).collect();
+    let new: std::collections::HashSet<&Value> = after.iter().map(|thing| &thing["id"]).collect();
+    let mut created = Vec::new();
+    let mut updated = Vec::new();
+    for thing in after {
+        match old.get(&thing["id"]) {
+            None => created.push(thing.clone()),
+            Some(was) if *was != thing => updated.push(thing.clone()),
+            Some(_) => {}
+        }
+    }
+    let removed = before
+        .iter()
+        .map(|thing| &thing["id"])
+        .filter(|id| !new.contains(id))
+        .cloned()
+        .collect();
+    (created, updated, removed)
+}
+
 /// The timeline showing: its lanes from the top down, and its clips in
 /// time order.
 fn timeline_of(doc: &Model, project: &Value) -> Value {
@@ -302,6 +411,77 @@ fn round(value: f64, places: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary(clips: Value, media: Value) -> Value {
+        json!({
+            "project": { "name": "P", "width": 1080, "height": 1920, "fps": 30.0 },
+            "canUndo": true, "canRedo": false,
+            "media": media,
+            "timeline": {
+                "id": "tl1", "name": "Timeline 1", "duration": 4.0,
+                "tracks": [{ "id": "t2", "index": 0 }],
+                "clips": clips,
+            },
+        })
+    }
+
+    #[test]
+    fn an_edit_says_only_what_it_changed() {
+        let a = json!({ "id": "c1", "kind": "video", "start": 0.0, "end": 2.0 });
+        let b = json!({ "id": "c2", "kind": "video", "start": 2.0, "end": 4.0 });
+        let m = json!({ "id": "m1", "kind": "video", "name": "a.mp4" });
+        let before = summary(json!([a, b]), json!([m]));
+        let moved = json!({ "id": "c2", "kind": "video", "start": 4.0, "end": 6.0 });
+        let new_one = json!({ "id": "c3", "kind": "video", "start": 6.0, "end": 8.0 });
+        let new_two = json!({ "id": "c4", "kind": "video", "start": 8.0, "end": 9.0 });
+        let mut after = summary(json!([moved, new_one, new_two]), json!([m]));
+        after["createdId"] = json!("c3");
+        after["timeline"]["duration"] = json!(9.0);
+
+        let changes = super::changes(&before, &after);
+        assert_eq!(changes["createdId"], "c3");
+        assert_eq!(
+            changes["created"],
+            json!([new_one, new_two]),
+            "every new clip, with its id"
+        );
+        assert_eq!(changes["updated"], json!([moved]));
+        assert_eq!(changes["removed"], json!(["c1"]));
+        assert_eq!(changes["timeline"]["duration"], 9.0);
+        assert_eq!(changes["canUndo"], true);
+        assert!(changes.get("media").is_none(), "the bin did not change");
+        assert!(changes.get("tracks").is_none(), "nor the lanes");
+        assert!(changes.get("unchanged").is_none());
+    }
+
+    #[test]
+    fn an_edit_that_changed_nothing_says_so() {
+        let before = summary(json!([]), json!([]));
+        let changes = super::changes(&before, &before.clone());
+        assert_eq!(changes["unchanged"], true);
+    }
+
+    #[test]
+    fn media_and_lanes_are_told_when_they_change() {
+        let before = summary(json!([]), json!([]));
+        let mut after = summary(json!([]), json!([{ "id": "m4", "name": "b.mp4" }]));
+        after["timeline"]["tracks"] =
+            json!([{ "id": "t9", "index": 0 }, { "id": "t2", "index": 1 }]);
+        let changes = super::changes(&before, &after);
+        assert_eq!(
+            changes["media"]["added"],
+            json!([{ "id": "m4", "name": "b.mp4" }])
+        );
+        assert_eq!(changes["tracks"], after["timeline"]["tracks"]);
+    }
+
+    #[test]
+    fn another_timeline_showing_is_the_whole_summary() {
+        let before = summary(json!([]), json!([]));
+        let mut after = summary(json!([{ "id": "c7" }]), json!([]));
+        after["timeline"]["id"] = json!("tl8");
+        assert_eq!(super::changes(&before, &after), after);
+    }
 
     #[test]
     fn a_view_reads_as_the_timeline_showing_in_time_order() {

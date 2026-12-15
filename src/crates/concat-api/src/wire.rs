@@ -1062,6 +1062,33 @@ fn colour_or_none(text: &str) -> Result<Option<m::Color>, String> {
     }
 }
 
+/// A change to a title's look, as [`ClipPatch::text`] carries it: the
+/// fields of a [`TextStyle`] that were written, and only those. Kept as
+/// written rather than read into a `TextStyle`, which would fill every
+/// field left out with the default's - and a patch that said only
+/// `color` put the title back to the default size, family and weight.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TextPatch(pub serde_json::Map<String, serde_json::Value>);
+
+impl TextPatch {
+    /// The look `item` has, with these fields changed: a title's own, or
+    /// the default's for a clip that is not one yet.
+    pub fn over(&self, item: &m::Item) -> Result<TextStyle, String> {
+        let base = match &item.content {
+            m::Content::Title(title) => TextStyle::of(title),
+            _ => TextStyle::default(),
+        };
+        let mut style = serde_json::to_value(base).map_err(|error| error.to_string())?;
+        if let Some(fields) = style.as_object_mut() {
+            for (key, value) in &self.0 {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        serde_json::from_value(style).map_err(|error| format!("text: {error}"))
+    }
+}
+
 impl TextStyle {
     /// The wire's spelling of a document's title.
     pub fn of(title: &m::Title) -> TextStyle {
@@ -1851,13 +1878,15 @@ pub struct ClipPatch {
     /// A shape's figure and paint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<ShapeStyle>,
-    /// A title's words and look.
+    /// A title's words and look: the fields given change, and those left
+    /// out stay as the title has them.
     #[serde(
         default,
         deserialize_with = "double",
         skip_serializing_if = "Option::is_none"
     )]
-    pub text: Option<Option<TextStyle>>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Option<TextStyle>>"))]
+    pub text: Option<Option<TextPatch>>,
     /// The transition on the cut into it; `null` takes it off.
     #[serde(
         default,
@@ -2632,7 +2661,7 @@ fn patch(item: &m::Item, model: &Model, patch: &ClipPatch) -> Result<doc::ItemPa
         keep_pitch: patch.preserve_pitch,
         shape: patch.shape.as_ref().map(ShapeStyle::doc).transpose()?,
         title: match &patch.text {
-            Some(Some(style)) => Some(style.doc()?),
+            Some(Some(given)) => Some(given.over(item)?.doc()?),
             _ => None,
         },
         cut_in: patch

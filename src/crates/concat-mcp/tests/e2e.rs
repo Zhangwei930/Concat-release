@@ -191,7 +191,8 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
     let title = titled["structuredContent"]["createdId"].clone();
     assert!(title.is_string(), "{titled}");
 
-    // "agent" in yellow, and the summary says which words wear what.
+    // "agent" in yellow, and the reply says which words wear what: the
+    // title is among what the edit `updated`, as it now is.
     let styled = agent.tool(
         "title_style_words",
         json!({
@@ -202,9 +203,13 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
             "patch": { "color": "#ffd400" },
         }),
     );
-    let clips = styled["structuredContent"]["timeline"]["clips"]
+    let clips = styled["structuredContent"]["updated"]
         .as_array()
-        .expect("clips");
+        .expect("the clips the edit changed");
+    assert!(
+        styled["structuredContent"].get("media").is_none(),
+        "an edit tells only what it changed: {styled}"
+    );
     let runs = clips
         .iter()
         .find(|clip| clip["id"] == title)
@@ -244,9 +249,16 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
         .expect("the title");
     assert_eq!(first["text"], "Hello, agent");
     assert_eq!(first["keyframed"], json!(["opacity"]));
+    // The key's edit told the title as the read shows it, and the
+    // timeline's length.
+    let keyed_title = keyed["structuredContent"]["updated"]
+        .as_array()
+        .and_then(|clips| clips.iter().find(|clip| clip["id"] == title))
+        .expect("the keyed title");
+    assert_eq!(keyed_title, first);
     assert_eq!(
-        keyed["structuredContent"]["timeline"],
-        read["structuredContent"]["timeline"]
+        keyed["structuredContent"]["timeline"]["duration"],
+        read["structuredContent"]["timeline"]["duration"]
     );
 
     // A wrong argument is the agent's to correct: a tool error, not a
@@ -263,7 +275,7 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
     assert_eq!(unknown["error"]["code"], -32602);
 
     let undone = agent.tool("edit_undo", json!({ "path": path }));
-    let after_undo = undone["structuredContent"]["timeline"]["clips"]
+    let after_undo = undone["structuredContent"]["updated"]
         .as_array()
         .and_then(|clips| clips.iter().find(|clip| clip["id"] == title))
         .expect("the title")
@@ -441,4 +453,167 @@ fn through_a_running_server_the_agent_shares_its_api() {
     agent.end();
     drop(other);
     server.stop();
+}
+
+/// Asked to by the window, the server opens the project before the agent's
+/// first call and says so: the agent's first call can be an edit, and that
+/// edit is told as what it changed.
+#[test]
+fn a_project_named_at_start_is_open_before_the_first_call() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let home = scratch.path();
+    let path = home.join("Ready").to_string_lossy().into_owned();
+    let initialize = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": { "name": "e2e", "version": "1" },
+    });
+
+    let mut maker = Agent::spawn(home, "headless", &[]);
+    maker.ask("initialize", initialize.clone());
+    maker.tool(
+        "project_create",
+        json!({ "location": home.to_string_lossy(), "name": "Ready" }),
+    );
+    maker.tool("project_save", json!({ "path": path }));
+    maker.end();
+
+    let mut agent = Agent::spawn(home, "headless", &[("CONCAT_MCP_OPEN", path.clone())]);
+    let (_, welcome) = agent.ask("initialize", initialize);
+    let instructions = welcome["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(
+        instructions.contains(&format!("The project `{path}` is open already")),
+        "{instructions}"
+    );
+
+    let titled = agent.tool(
+        "title_add",
+        json!({ "path": path, "start": 0.0, "duration": 1.0, "above": true }),
+    );
+    let told = &titled["structuredContent"];
+    assert_eq!(told["created"].as_array().map(Vec::len), Some(1), "{told}");
+    assert!(told.get("media").is_none(), "only what changed: {told}");
+    agent.end();
+
+    // A folder that is no project is said, and the agent is left to open
+    // what it can.
+    let missing = home.join("Nothing").to_string_lossy().into_owned();
+    let mut agent = Agent::spawn(home, "headless", &[("CONCAT_MCP_OPEN", missing.clone())]);
+    let (_, welcome) = agent.ask(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "1" },
+        }),
+    );
+    let instructions = welcome["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(
+        instructions.contains(&format!("Opening `{missing}` for you did not work")),
+        "{instructions}"
+    );
+    agent.end();
+}
+
+/// A quick cut from a sentence, in one call: a timeline of its own at the
+/// length and shape asked, the bin's footage taken in turn, the title on
+/// top, and the timeline that was showing left as it was. A follow-up
+/// changes that cut's settings; a request for what it cannot do makes
+/// nothing and says so.
+#[test]
+fn a_quick_cut_is_made_from_a_sentence_on_a_timeline_of_its_own() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let home = scratch.path();
+    let mut agent = Agent::spawn(home, "headless", &[]);
+    agent.ask(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "1" },
+        }),
+    );
+    let made = agent.tool(
+        "project_create",
+        json!({ "location": home.to_string_lossy(), "name": "Quick" }),
+    );
+    let first_timeline = made["structuredContent"]["timeline"]["id"].clone();
+    let path = home.join("Quick").to_string_lossy().into_owned();
+    // Footage described rather than probed: no file is read to cut it.
+    for (name, kind, seconds) in [
+        ("beach.mp4", "video", Some(6.0)),
+        ("city.mp4", "video", Some(6.0)),
+        ("dog.png", "image", None),
+    ] {
+        agent.tool(
+            "edit_apply",
+            json!({ "path": path, "command": { "op": "addMedia", "item": {
+                "path": format!("/nowhere/{name}"), "name": name, "duration": seconds,
+                "kind": kind, "width": 1280, "height": 720, "hasAudio": false } } }),
+        );
+    }
+
+    let cut = agent.tool(
+        "quick_cut",
+        json!({ "path": path, "request": "12 秒竖版，标题“Hello”，不要 dog", "name": "快剪" }),
+    );
+    let cut = &cut["structuredContent"];
+    assert_eq!(cut["made"], true, "{cut}");
+    assert_eq!(cut["seconds"], 12.0);
+    // 2.5 s a shot without a song: 0, 2.5, 5, 7.5, 10, 12.
+    assert_eq!(cut["shots"], 5);
+    assert_eq!(cut["timeline"]["name"], "快剪 1");
+    assert_eq!(cut["settings"]["skip"], json!(["dog.png"]));
+
+    let read = agent.tool("timeline_read", json!({ "path": path }));
+    let read = &read["structuredContent"];
+    assert_eq!(
+        read["timeline"]["id"], cut["timeline"]["id"],
+        "the cut is showing"
+    );
+    assert_eq!(read["project"]["width"], 1080);
+    assert_eq!(read["project"]["height"], 1920);
+    assert_eq!(read["timeline"]["duration"], 12.0);
+    let clips = read["timeline"]["clips"].as_array().expect("clips");
+    let pictures: Vec<&Value> = clips
+        .iter()
+        .filter(|clip| clip["kind"] == "video")
+        .collect();
+    assert_eq!(pictures.len(), 5);
+    let media: Vec<&Value> = pictures.iter().map(|clip| &clip["media"]).collect();
+    assert_ne!(media[0], media[1], "the footage taken in turn");
+    assert!(
+        clips
+            .iter()
+            .any(|clip| clip["kind"] == "text" && clip["text"] == "Hello"),
+        "{read}"
+    );
+    // The timeline that was showing is as it was: empty.
+    let timelines = read["timelines"].as_array().expect("two timelines");
+    assert!(
+        timelines
+            .iter()
+            .any(|timeline| timeline["id"] == first_timeline)
+    );
+
+    // "Faster" changes the last cut; the shape and title stay.
+    let faster = agent.tool(
+        "quick_cut",
+        json!({ "path": path, "request": "再快一点", "previous": cut["settings"], "name": "快剪" }),
+    );
+    let faster = &faster["structuredContent"];
+    assert_eq!(faster["settings"]["pace"], "fast");
+    assert_eq!(faster["settings"]["shape"], "vertical");
+    assert_eq!(faster["timeline"]["name"], "快剪 2");
+    assert_eq!(faster["shots"], 10, "1.2 s a shot over 12 s");
+
+    let captions = agent.tool("quick_cut", json!({ "path": path, "request": "加字幕" }));
+    let captions = &captions["structuredContent"];
+    assert_eq!(captions["made"], false);
+    assert_eq!(captions["cannot"], json!(["字幕"]));
+    agent.end();
 }

@@ -14,7 +14,9 @@
 //! them. A tool is added, never renamed; a removed one would be a version
 //! bump of this server.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use concat_api::{ApiError, ErrorCode, Request};
@@ -84,6 +86,11 @@ pub enum Action {
     Mask,
     /// `preview.frame`, as an image.
     PreviewFrame,
+    /// `media.frames`, as an image and the instants it shows.
+    MediaLook,
+    /// A whole cut from a sentence, made with the other tools: see
+    /// [`crate::quick`].
+    QuickCut,
 }
 
 /// How a reply is shown to the agent.
@@ -172,6 +179,15 @@ pub fn catalogue() -> Vec<Tool> {
     use Reply::{Raw, Summary};
     vec![
         Tool {
+            name: "quick_cut",
+            title: "Make a quick cut",
+            description: "Makes a whole cut of an open project in one call, on a new timeline of its own (the one that was showing stays as it was): the bin's videos and pictures taken in turn, a different stretch of a video each time; cut on the beats of the bin's first song - every other beat when fast, a bar when steady, two when calm - or at a steady length without one; stills pushed in slowly; the song faded out at the end; a blurred fill where the frame's shape leaves room; a look over it and a title at the start when asked. `request` is what the cut should be in the person's words, English or Chinese (\"30 s vertical, fast, on the beat, black and white, title: Summer\"), read for length, pace, frame, beat, look, music, title and which files. Pass the `settings` an earlier quick_cut returned as `previous`, and a request like \"faster\" or \"20 seconds\" changes that cut. Returns what it made and the settings it used; `made: false` when the request names nothing it does, and `cannot` lists what it was asked for and does not do (captions, a voice, transitions...). The fastest way to a first cut: make one, then refine it with the other tools.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            action: Action::QuickCut,
+        },
+        Tool {
             name: "concat_version",
             title: "Concat version",
             description: "What this Concat speaks: the API version, the build, its capabilities, and how this MCP server reaches it (`mcp.mode`: \"window\" when it goes through the open Concat window's server, \"headless\" when it runs the editor engine itself). Through the window, `live` lists the projects open on its screen: those are edited in place, with the person watching. Call it first if unsure what is available.",
@@ -259,10 +275,27 @@ pub fn catalogue() -> Vec<Tool> {
             Summary,
         )
         .idempotent(),
+        Tool {
+            name: "media_look",
+            title: "Look at a file",
+            description: "Shows what a video or picture file holds, before it is cut: pictures of it at chosen instants as one sheet to look at, left to right then down. Give `times` (seconds into the file, up to 16) or let `count` pictures (6 by default, up to 16) spread across `from`..`to` (the whole file when absent); `width` is each picture's, 480 pixels by default. A picture file is one picture. Look at every file before choosing its moments: pick the stretches whose pictures are sharp, lit and moving, leave out the black, blurred or empty ones, and order the shots so each leads into the next. Nothing in any project changes.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            action: Action::MediaLook,
+        },
+        method(
+            "media_beats",
+            "Hear a song's beats",
+            "Listens to a song (or a video's sound) and returns its `tempo` (beats a minute), its length in `seconds`, every beat in `beats` and the beats that start a bar in `downbeats`, as seconds into the file - the same beats the window marks on the song's clip. To cut on the music: lay the song at timeline second S playing from the file's start, then end each shot on S + a beat (a downbeat for the big changes, every beat or every second beat for fast runs), so every cut lands on the beat. A few seconds for a song the first time; with `path` (a project folder) the beats are kept in its cache, which the window reads too, and come back at once after.",
+            "media.beats",
+            Raw,
+        )
+        .idempotent(),
         method(
             "edit_apply",
             "Apply an edit",
-            "Applies any one edit command to an open project, as one undoable step. `command` is an object tagged by `op` - every edit the window can make is one, with the same limits and refusals; the typed tools below are the common ones. `{\"op\": \"batch\", \"commands\": [...]}` applies several commands as one atomic, undoable step: all land or none does, and `createdId` is the last id minted inside. A refusal comes back as the sentence the window would show, with nothing changed. Returns the project summary; a command that creates something puts its id in `createdId`.",
+            "Applies any one edit command to an open project, as one undoable step. `command` is an object tagged by `op` - every edit the window can make is one, with the same limits and refusals; the typed tools below are the common ones. `{\"op\": \"batch\", \"commands\": [...]}` applies several commands as one atomic, undoable step: all land or none does, and `createdId` is the last id minted inside. A refusal comes back as the sentence the window would show, with nothing changed. Returns what the edit changed; a command that creates something puts its id in `createdId`, and every clip it made is in `created`.",
             "edit.apply",
             Summary,
         ),
@@ -289,13 +322,13 @@ pub fn catalogue() -> Vec<Tool> {
         command(
             "clips_add_sequence",
             "Place clips end to end",
-            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run that is neither hidden nor muted; on a named lane the run lands there together, `ripple: true` making room for all of it, or on one new lane just above where a clip across `start` leaves none. `createdId` is the first clip's id; `timeline_read` lists the rest.",
+            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run that is neither hidden nor muted; on a named lane the run lands there together, `ripple: true` making room for all of it, or on one new lane just above where a clip across `start` leaves none. `created` lists every new clip with its id; `createdId` is the first's.",
             "addClipsInSequence",
         ),
         command(
             "clips_add_ranges",
             "Cut chosen moments into a rough cut",
-            "Lays stretches of files end to end from `start` seconds, in one undoable step: each of `ranges` is a `mediaId` from the bin and the seconds `from` and `to` of that file's own time, and becomes a clip showing only that stretch - its trims pull the rest of the file back out. This is how moments chosen from a long recording become a rough cut: hear the recording with `captions_transcribe` (for a clip that plays the whole file at its own pace, its times are the file's), choose whole answers by their words, and lay them here in the order the story wants. A `to` past the file's end is its end; a still, or a range empty or past its file, is refused and nothing is laid. With no `trackId` the cut is a new timeline of its own, which is then the one showing - the one `timeline_read` reads and `export_start` renders - while the recording's timeline stays as it was, so the recording is neither heard under the cut nor exported with it. On a named lane the run lands there together: with `ripple: true` what starts from `start` on moves right to make room for all of it; where a clip across `start` leaves no room, the whole run goes on one new lane just above and nothing moves. `createdId` is the first clip's id; `timeline_read` lists the rest.",
+            "Lays stretches of files end to end from `start` seconds, in one undoable step: each of `ranges` is a `mediaId` from the bin and the seconds `from` and `to` of that file's own time, and becomes a clip showing only that stretch - its trims pull the rest of the file back out. This is how moments chosen from a long recording become a rough cut: hear the recording with `captions_transcribe` (for a clip that plays the whole file at its own pace, its times are the file's), choose whole answers by their words, and lay them here in the order the story wants. A `to` past the file's end is its end; a still, or a range empty or past its file, is refused and nothing is laid. With no `trackId` the cut is a new timeline of its own, which is then the one showing - the one `timeline_read` reads and `export_start` renders - while the recording's timeline stays as it was, so the recording is neither heard under the cut nor exported with it, and the reply is that timeline whole. On a named lane the run lands there together: with `ripple: true` what starts from `start` on moves right to make room for all of it; where a clip across `start` leaves no room, the whole run goes on one new lane just above and nothing moves. `created` lists every new clip with its id; `createdId` is the first's.",
             "addClipRanges",
         ),
         command(
@@ -581,7 +614,9 @@ pub struct Outcome {
 
 impl Outcome {
     fn json(value: Value) -> Outcome {
-        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+        // Compact: an agent reads JSON as well without the indent, and the
+        // indent was a third of what it was given to read.
+        let text = value.to_string();
         Outcome {
             content: vec![json!({ "type": "text", "text": text })],
             structured: value.is_object().then_some(value),
@@ -619,6 +654,48 @@ pub struct Context<'a> {
 pub struct Toolbox {
     tools: Vec<(Tool, Value)>,
     schemas: Schemas,
+    seen: Seen,
+}
+
+/// The summary each open project was last told as, by the `path` it was
+/// named by: what an edit's [`summary::changes`] are counted from.
+#[derive(Default)]
+struct Seen(Mutex<HashMap<String, Value>>);
+
+impl Seen {
+    /// The whole summary, told and remembered: an open, a read.
+    fn whole(&self, path: Option<&str>, summary: Value) -> Value {
+        if let Some(path) = path {
+            self.lock().insert(path.to_owned(), summary.clone());
+        }
+        summary
+    }
+
+    /// What changed since the project was last told; the whole summary
+    /// when it never was (a path written another way included, which is
+    /// only a longer reply).
+    fn changed(&self, path: Option<&str>, summary: Value) -> Value {
+        let Some(path) = path else {
+            return summary;
+        };
+        let mut seen = self.lock();
+        let told = match seen.get(path) {
+            Some(before) => summary::changes(before, &summary),
+            None => summary.clone(),
+        };
+        seen.insert(path.to_owned(), summary);
+        told
+    }
+
+    fn forget(&self, path: Option<&str>) {
+        if let Some(path) = path {
+            self.lock().remove(path);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Value>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Toolbox {
@@ -635,7 +712,11 @@ impl Toolbox {
                 (tool, schema)
             })
             .collect();
-        Toolbox { tools, schemas }
+        Toolbox {
+            tools,
+            schemas,
+            seen: Seen::default(),
+        }
     }
 
     /// `tools/list`'s list.
@@ -677,10 +758,42 @@ impl Toolbox {
             Value::Null => Value::Object(Map::new()),
             other => other,
         };
-        Some(match run(tool, arguments, context) {
+        if matches!(tool.action, Action::QuickCut) {
+            return Some(match self.quick_cut(&arguments, context) {
+                Ok(outcome) => outcome,
+                Err(error) => Outcome::error(&error),
+            });
+        }
+        Some(match run(tool, arguments, context, &self.seen) {
             Ok(outcome) => outcome,
             Err(error) => Outcome::error(&error),
         })
+    }
+}
+
+impl Toolbox {
+    /// `quick_cut`: made here rather than in [`run`], since it is made of
+    /// the other tools.
+    fn quick_cut(&self, arguments: &Value, context: Context<'_>) -> Result<Outcome, ApiError> {
+        let text = |field: &str| {
+            arguments[field].as_str().ok_or_else(|| {
+                ApiError::invalid(format!("invalid arguments: missing field `{field}`"))
+            })
+        };
+        let path = text("path")?;
+        let request = text("request")?;
+        let previous = match arguments.get("previous").filter(|given| !given.is_null()) {
+            Some(given) => Some(
+                serde_json::from_value::<crate::quick::Settings>(given.clone()).map_err(
+                    |error| ApiError::invalid(format!("invalid arguments: previous: {error}")),
+                )?,
+            ),
+            None => None,
+        };
+        let name = arguments["name"].as_str().unwrap_or("Quick cut");
+        crate::quick::run(self, context.backend, path, request, previous, name)
+            .map(Outcome::json)
+            .map_err(ApiError::failed)
     }
 }
 
@@ -720,6 +833,26 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
             Some(schema)
         }
         Action::PreviewFrame => schemas.method("preview.frame"),
+        Action::QuickCut => Some(json!({
+            "type": "object",
+            "properties": {
+                "path": schemas.method("project.get")?.pointer("/properties/path")?.clone(),
+                "request": {
+                    "type": "string",
+                    "description": "What the cut should be, in the person's words.",
+                },
+                "previous": {
+                    "type": "object",
+                    "description": "The `settings` an earlier quick_cut returned, for the request to change.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "What the new timeline is called, before its number; \"Quick cut\" when absent.",
+                },
+            },
+            "required": ["path", "request"],
+        })),
+        Action::MediaLook => schemas.method("media.frames"),
         Action::Mask => {
             let update = schemas.command("updateClip")?;
             let mut masks = update
@@ -801,19 +934,51 @@ fn edit(op: &str, mut arguments: Value) -> Result<Request, ApiError> {
     request("edit.apply", json!({ "path": path, "command": arguments }))
 }
 
-fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, ApiError> {
+fn run(
+    tool: &Tool,
+    arguments: Value,
+    context: Context<'_>,
+    seen: &Seen,
+) -> Result<Outcome, ApiError> {
     let backend = context.backend;
+    // The project a call names, for what it was last told. A new project
+    // is named by where it was made.
+    let path = match (tool.name, arguments.get("path")) {
+        (_, Some(path)) => path.as_str().map(str::to_owned),
+        ("project_create", None) => {
+            match (arguments["location"].as_str(), arguments["name"].as_str()) {
+                (Some(location), Some(name)) => Some(
+                    std::path::Path::new(location)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let path = path.as_deref();
     match tool.action {
         Action::Method { method, reply } => {
             let result = backend.call(request(method, arguments)?)?;
             Ok(Outcome::json(match reply {
-                Reply::Raw => result,
-                Reply::Summary => summary::view(&result),
+                Reply::Raw => {
+                    if tool.name == "project_close" {
+                        seen.forget(path);
+                    }
+                    result
+                }
+                // Opening is reading: the whole project, once.
+                Reply::Summary if matches!(tool.name, "project_open" | "project_create") => {
+                    seen.whole(path, summary::view(&result))
+                }
+                Reply::Summary => seen.changed(path, summary::view(&result)),
             }))
         }
         Action::Command { op } => {
             let result = backend.call(edit(op, arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.changed(path, summary::view(&result))))
         }
         Action::Version => {
             let mut result = backend.call(request("version", arguments)?)?;
@@ -822,18 +987,21 @@ fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, A
         }
         Action::TimelineRead => {
             let result = backend.call(request("project.get", arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.whole(path, summary::view(&result))))
         }
         Action::Captions => {
             let result = backend.call(captions(arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.changed(path, summary::view(&result))))
         }
         Action::ExportWait => export_wait(arguments, backend, context.cancelled, context.progress),
         Action::Transcribe => transcribe(arguments, backend, context.cancelled, context.progress),
         Action::PreviewFrame => preview(arguments, backend),
+        Action::MediaLook => look(arguments, backend),
+        // Made of the other tools, so made where they are: Toolbox::call.
+        Action::QuickCut => Err(ApiError::failed("quick_cut is made by the toolbox")),
         Action::Mask => {
             let result = backend.call(mask(arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.changed(path, summary::view(&result))))
         }
     }
 }
@@ -1062,6 +1230,47 @@ fn wait_job(
 }
 
 /// `preview_frame`: the picture as an image, or the file written.
+/// `media_look`: the sheet as an image, and which instant each picture
+/// is, said so the agent can name the moment it chooses.
+fn look(arguments: Value, backend: &mut dyn Backend) -> Result<Outcome, ApiError> {
+    let result = backend.call(request("media.frames", arguments)?)?;
+    let Some(png) = result.pointer("/picture/png").and_then(Value::as_str) else {
+        return Ok(Outcome::json(result));
+    };
+    let times: Vec<f64> = result["times"]
+        .as_array()
+        .map(|times| times.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    let columns = result["columns"].as_u64().unwrap_or(1).max(1);
+    let still = result["still"].as_bool().unwrap_or(false);
+    let text = if still {
+        "A picture file: one picture, the whole of it.".to_owned()
+    } else {
+        let listed: Vec<String> = times.iter().map(|time| format!("{time} s")).collect();
+        let length = result["duration"]
+            .as_f64()
+            .map(|seconds| format!(" of a file {seconds:.3} s long"))
+            .unwrap_or_default();
+        format!(
+            "{} pictures{length}, {columns} to a row, left to right then down, at: {}.",
+            times.len(),
+            listed.join(", ")
+        )
+    };
+    let mut structured = result.clone();
+    if let Some(picture) = structured.get_mut("picture").and_then(Value::as_object_mut) {
+        picture.remove("png");
+    }
+    Ok(Outcome {
+        content: vec![
+            json!({ "type": "image", "data": png, "mimeType": "image/png" }),
+            json!({ "type": "text", "text": text }),
+        ],
+        structured: Some(structured),
+        is_error: false,
+    })
+}
+
 fn preview(mut arguments: Value, backend: &mut dyn Backend) -> Result<Outcome, ApiError> {
     let wants_file = arguments
         .get("output")
@@ -1121,6 +1330,10 @@ mod tests {
     /// One call each tool may take, as an agent would write it.
     fn samples() -> Vec<(&'static str, Value)> {
         vec![
+            (
+                "quick_cut",
+                json!({ "path": "/tmp/Cut", "request": "30 s vertical, fast", "previous": { "pace": "calm" } }),
+            ),
             ("concat_version", json!({})),
             ("project_list", json!({})),
             (
@@ -1140,6 +1353,14 @@ mod tests {
             (
                 "media_import",
                 json!({ "path": "/tmp/Cut", "file": "/tmp/a.mp4" }),
+            ),
+            (
+                "media_look",
+                json!({ "file": "/tmp/a.mp4", "from": 2.0, "to": 8.0, "count": 4, "width": 320 }),
+            ),
+            (
+                "media_beats",
+                json!({ "path": "/tmp/Cut", "file": "/tmp/song.mp3" }),
             ),
             (
                 "edit_apply",
@@ -1345,7 +1566,11 @@ mod tests {
                     request("captions.transcribe", sample)
                 }
                 Action::PreviewFrame => request("preview.frame", sample.clone()),
+                Action::MediaLook => request("media.frames", sample.clone()),
                 Action::Mask => mask(sample.clone()),
+                // No one request: its sample fits its schema, and that is
+                // all there is to check here.
+                Action::QuickCut => continue,
             };
             let built = built.unwrap_or_else(|error| panic!("{name}: {error}"));
             // Back again: the request as the API writes it fits the API's

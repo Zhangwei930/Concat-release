@@ -371,6 +371,49 @@ pub enum Request {
         #[serde(default)]
         per_second: Option<f32>,
     },
+    /// A song's beats: where each falls in the file, which start a bar,
+    /// and the tempo - heard by the same listening the window's Beats
+    /// marks come from, so a cut laid on them lands where the window
+    /// draws them. Kept in `path`'s cache when it names a project, which
+    /// the window reads too: a song is heard once.
+    #[serde(rename = "media.beats")]
+    MediaBeats {
+        /// A project whose cache keeps the beats, if any. Need not be
+        /// open; nothing in it changes but its cache.
+        #[serde(default)]
+        path: Option<String>,
+        /// The file: a song, or a video with sound.
+        file: String,
+        /// Which of its sound streams, by index; the first when absent.
+        #[serde(default)]
+        stream: Option<u32>,
+    },
+    /// Pictures of a file at chosen instants, laid out as one sheet, to
+    /// look at what footage shows before cutting it: either at `times`,
+    /// or `count` spread evenly across `from`..`to` (the whole file when
+    /// absent). A still is one picture.
+    #[serde(rename = "media.frames")]
+    MediaFrames {
+        /// The video or picture file.
+        file: String,
+        /// Seconds into the file to show, in order; at most 16. When
+        /// given, `from`, `to` and `count` are not used.
+        #[serde(default)]
+        times: Option<Vec<f64>>,
+        /// Seconds into the file where the spread starts; 0 when absent.
+        #[serde(default)]
+        from: Option<f64>,
+        /// Seconds into the file where the spread ends; its end when
+        /// absent.
+        #[serde(default)]
+        to: Option<f64>,
+        /// How many pictures to spread, 1 to 16; 6 when absent.
+        #[serde(default)]
+        count: Option<u32>,
+        /// Each picture's width in pixels, 64 to 960; 480 when absent.
+        #[serde(default)]
+        width: Option<u32>,
+    },
     /// The project's cover as a PNG: the picture `edit.apply` `setCover`
     /// chose, the frame it names, or with none a frame early in the edit.
     /// What a projects screen's card and a phone's cover square show.
@@ -584,6 +627,11 @@ impl Request {
             | Request::CaptionsStyles { .. }
             | Request::CaptionsCancel { .. }
             | Request::MediaFilmstrip { .. }
+            // Not the window's to run though it may name a project: its
+            // `path` is only where the beats are kept, and the listening
+            // takes seconds the window's thread would stand still for.
+            | Request::MediaBeats { .. }
+            | Request::MediaFrames { .. }
             | Request::ShapesList
             | Request::ModelsList
             | Request::ModelsDownload { .. }
@@ -873,6 +921,10 @@ pub enum Reply {
     Bounds(Vec<ClipBounds>),
     /// [`Request::MediaPeaks`].
     Peaks(PeaksInfo),
+    /// [`Request::MediaBeats`].
+    Beats(BeatsInfo),
+    /// [`Request::MediaFrames`].
+    Frames(FramesInfo),
     /// [`Request::CaptionsList`].
     Captions(Vec<CaptionInfo>),
     /// [`Request::CaptionsEdit`].
@@ -922,6 +974,42 @@ pub struct PeaksInfo {
     pub max: Vec<f32>,
     /// Slices a second.
     pub per_second: f32,
+}
+
+/// A song's beats, in seconds into its file.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeatsInfo {
+    /// Beats a minute; absent with fewer than two beats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<f64>,
+    /// How long the sound listened to is.
+    pub seconds: f64,
+    /// Every beat, in order, to the millisecond.
+    pub beats: Vec<f64>,
+    /// The beats that start a bar: the strongest places to cut.
+    pub downbeats: Vec<f64>,
+}
+
+/// Pictures of a file, as one sheet.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FramesInfo {
+    /// The sheet: the pictures left to right, then down, `columns` to a
+    /// row.
+    pub picture: Picture,
+    /// The instant each picture shows, seconds into the file, in the
+    /// sheet's order.
+    pub times: Vec<f64>,
+    /// How many pictures a row holds.
+    pub columns: u32,
+    /// How long the file is, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    /// The file is one picture.
+    pub still: bool,
 }
 
 /// The speech models and voices on offer.

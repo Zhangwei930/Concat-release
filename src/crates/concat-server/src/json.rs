@@ -335,7 +335,7 @@ fn connection<S: Socket>(mut stream: S, door: Door, id: u64, peer: Peer, pending
             continue;
         }
         let (id, response) = match Call::parse(&line) {
-            Ok(call) => (call.id, door.hub.call(call.request)),
+            Ok(call) => (call.id, door.hub.call_as(call.request, call.agent)),
             Err((id, error)) => (id, Response::Error(error)),
         };
         if !outbox.send(Message::Reply { id, response }) {

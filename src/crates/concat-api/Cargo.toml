@@ -14,7 +14,9 @@ concat-export.workspace = true
 concat-host.workspace = true
 # Transcription, for captions.transcribe: whisper.cpp, run on the
 # scheduler's background lane like the window's Captions sheet.
-concat-speech.workspace = true
+# Beats, for media.beats: the window's own listening, so a cut an agent
+# lays on them lands on the marks the window draws.
+concat-speech = { workspace = true, features = ["beats"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 # The frame method hands back a PNG: the one picture format every

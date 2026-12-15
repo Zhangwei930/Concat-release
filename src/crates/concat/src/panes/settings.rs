@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_core::Halt;
+use concat_host::ai_apps::{self, App as AiApp, Link};
 use concat_host::models::SourcePreference;
 use concat_host::updates::{self, Fixed, Installed, Release, Standing, Version};
 use slint::{ModelRc, SharedString, VecModel};
@@ -33,7 +34,7 @@ use crate::panes::{Msg, server_edit};
 use crate::platform;
 use crate::prefs;
 use crate::studio::Studio;
-use crate::ui::{ModelData, SettingsData, ShortcutData};
+use crate::ui::{AiAppData, ModelData, SettingsData, ShortcutData};
 
 /// Everything that can happen to the settings sheet.
 #[derive(Clone, Debug)]
@@ -78,6 +79,19 @@ pub enum SettingsMsg {
     MagneticChanged(bool),
     DownloadSourceChanged(i32),
     DownloadBaseEdited(String),
+    /// The button on an AI app's row on the Automation page, by row:
+    /// get the app, connect it, point it here, or disconnect it.
+    AiAppPressed(i32),
+    /// Where each AI app stands, looked up off the window's thread.
+    AiAppsChecked(Vec<(AiApp, Link)>),
+    /// A connect or a disconnect is done: whether it took, and where
+    /// every app stands after it.
+    AiAppDone {
+        app: AiApp,
+        connected: bool,
+        result: Result<(), String>,
+        links: Vec<(AiApp, Link)>,
+    },
     ServerEnabledChanged(bool),
     /// The address half of where the server listens; the port is its own
     /// field, so a person types "127.0.0.1" and "7420" and never a colon.
@@ -285,6 +299,15 @@ pub struct SettingsPane {
     /// The Scripts and apps page's address, port and token as typed and
     /// not yet applied.
     server_draft: server_edit::Draft,
+    /// The AI apps on the Automation page, and where each stands, as last
+    /// looked up: on opening the sheet and the page, and after a press.
+    ai_apps: Vec<(AiApp, Link)>,
+    /// The app a press is connecting or disconnecting now. One at a time:
+    /// two at once could each rewrite a file the other just read.
+    ai_busy: Option<AiApp>,
+    /// The app whose last press failed, and why, said on its row until
+    /// the next press or the next look.
+    ai_failed: Option<(AiApp, String)>,
     /// Why the last Apply did not take: the new address could not be
     /// listened on. The draft stays, and so does what was in effect.
     server_apply_error: String,
@@ -341,6 +364,9 @@ impl SettingsPane {
                 self.drop_server_draft();
                 self.refresh(studio);
                 self.open = true;
+                if self.tab == SERVER_PAGE {
+                    Self::check_ai_apps();
+                }
             }
             SettingsMsg::Close => {
                 // A row left listening when the sheet goes would take
@@ -356,6 +382,10 @@ impl SettingsPane {
                 // applied, later, by someone who forgot it was there.
                 if index != SERVER_PAGE {
                     self.drop_server_draft();
+                } else {
+                    // An app installed, or connected from a terminal,
+                    // since the page was last open shows as it is now.
+                    Self::check_ai_apps();
                 }
                 self.tab = index;
                 // The Version page looks for the releases the first time it
@@ -363,6 +393,54 @@ impl SettingsPane {
                 // without a press; the button looks again.
                 if index == VERSION_PAGE && !self.checked {
                     self.check_updates();
+                }
+            }
+            SettingsMsg::AiAppPressed(index) => self.press_ai_app(index, studio),
+            SettingsMsg::AiAppsChecked(links) => {
+                // A look that started before a press finished is older
+                // than what the press found.
+                if self.ai_busy.is_none() {
+                    self.ai_apps = links;
+                    self.ai_failed = None;
+                }
+            }
+            SettingsMsg::AiAppDone {
+                app,
+                connected,
+                result,
+                links,
+            } => {
+                self.ai_busy = None;
+                self.ai_apps = links;
+                match result {
+                    Ok(()) => {
+                        log::info!(
+                            "settings: {} {}",
+                            app.name(),
+                            if connected {
+                                "connected"
+                            } else {
+                                "disconnected"
+                            }
+                        );
+                        self.ai_failed = None;
+                        let said = if connected {
+                            // The Claude app reads its list once, as it opens;
+                            // every other app, at its next chat.
+                            match app {
+                                AiApp::ClaudeApp => t("settings.aiConnectedClaude"),
+                                _ => tf("settings.aiConnectedOther", &[&app.name()]),
+                            }
+                        } else {
+                            tf("settings.aiDisconnected", &[&app.name()])
+                        };
+                        studio.notify(&said, false);
+                    }
+                    Err(error) => {
+                        log::warn!("settings: {} could not be changed: {error}", app.name());
+                        studio.notify(&tf("settings.aiFailed", &[&app.name(), &error]), true);
+                        self.ai_failed = Some((app, error));
+                    }
                 }
             }
             SettingsMsg::ShortcutCapture(id) => self.capturing = Some(id),
@@ -832,6 +910,110 @@ impl SettingsPane {
         );
     }
 
+    /// Looks up where each AI app stands, off the window's thread: one of
+    /// the files read is Claude Code's, which grows to megabytes. The
+    /// answer comes back as [`SettingsMsg::AiAppsChecked`].
+    fn check_ai_apps() {
+        spawn_long(ai_app_links, |studio, _, _, links| {
+            studio.handle(Msg::Settings(SettingsMsg::AiAppsChecked(links)));
+        });
+    }
+
+    /// The button on an AI app's row. Connecting turns on Scripts and apps
+    /// as well, when it is off: an app reaches the project on screen
+    /// through it, and without it every edit would land in a copy the
+    /// window never shows.
+    fn press_ai_app(&mut self, index: i32, studio: &mut Studio) {
+        let Some((app, link)) = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.ai_apps.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if self.ai_busy.is_some() {
+            return;
+        }
+        self.ai_failed = None;
+        let connect = match link {
+            Link::Missing => {
+                // Only the apps listed when they are missing are shown
+                // missing; see `ai_app_links`.
+                let page = match app {
+                    AiApp::Codex => "https://openai.com/chatgpt/download/",
+                    _ => "https://claude.ai/download",
+                };
+                if let Err(error) = platform::open_link(page) {
+                    studio.notify(&error, true);
+                }
+                return;
+            }
+            Link::On => false,
+            Link::Off | Link::Elsewhere(_) => true,
+        };
+        if connect && !studio.prefs.server.enabled {
+            log::info!("settings: Scripts and apps on, to connect {}", app.name());
+            studio.prefs.server.enabled = true;
+            studio.prefs.save(&studio.host.dirs);
+            self.apply_server(studio);
+        }
+        self.ai_busy = Some(app);
+        spawn_long(
+            move || {
+                let result = match (ai_apps::Places::of_this_computer(), ai_apps::this_binary()) {
+                    (None, _) => {
+                        Err("there is no home folder to find the app's settings in".into())
+                    }
+                    (_, Err(error)) => Err(format!("Concat could not find itself: {error}")),
+                    (Some(places), Ok(exe)) if connect => ai_apps::connect(app, &places, &exe),
+                    (Some(places), Ok(_)) => ai_apps::disconnect(app, &places),
+                };
+                (result, ai_app_links())
+            },
+            move |studio, _, _, (result, links)| {
+                studio.handle(Msg::Settings(SettingsMsg::AiAppDone {
+                    app,
+                    connected: connect,
+                    result,
+                    links,
+                }));
+            },
+        );
+    }
+
+    /// The Automation page's AI app rows.
+    fn ai_app_rows(&self) -> Vec<AiAppData> {
+        self.ai_apps
+            .iter()
+            .map(|(app, link)| {
+                let failed = self
+                    .ai_failed
+                    .as_ref()
+                    .filter(|(failed, _)| failed == app)
+                    .map(|(_, why)| why.clone());
+                let status = match (&failed, link) {
+                    (Some(why), _) => why.clone(),
+                    (None, Link::Missing) => t("settings.aiNotInstalled"),
+                    (None, Link::Off) => t("settings.aiNotConnected"),
+                    (None, Link::On) => t("settings.aiConnected"),
+                    (None, Link::Elsewhere(_)) => t("settings.aiElsewhere"),
+                };
+                AiAppData {
+                    name: app.name().into(),
+                    status: status.into(),
+                    state: match link {
+                        Link::Missing => 0,
+                        Link::Off => 1,
+                        Link::On => 2,
+                        Link::Elsewhere(_) => 3,
+                    },
+                    busy: self.ai_busy == Some(*app),
+                    failed: failed.is_some(),
+                }
+            })
+            .collect()
+    }
+
     /// Drops what was typed on the server's page and not applied.
     fn drop_server_draft(&mut self) {
         self.server_draft = server_edit::Draft::default();
@@ -1289,6 +1471,7 @@ impl SettingsPane {
             magnetic: studio.prefs.magnetic(),
             download_source: self.download_source as i32,
             download_base: self.download_base.as_str().into(),
+            ai_apps: ModelRc::from(Rc::new(VecModel::from(self.ai_app_rows()))),
             server_enabled: studio.prefs.server.enabled,
             server_host: server_host.as_str().into(),
             server_port: self.server_draft.port(applied),
@@ -1427,6 +1610,24 @@ const DOWNLOAD_SOURCE_NAMES: [&str; 5] = [
 ];
 
 /// A switch's state as the log says it.
+/// Where each AI app stands with this Concat: the three most people come
+/// for whether or not they are here, and any other agent this computer
+/// has. None on a phone, where there is no agent to point at it.
+fn ai_app_links() -> Vec<(AiApp, Link)> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return Vec::new();
+    }
+    let (Some(places), Ok(exe)) = (ai_apps::Places::of_this_computer(), ai_apps::this_binary())
+    else {
+        return Vec::new();
+    };
+    AiApp::ALL
+        .iter()
+        .map(|&app| (app, ai_apps::link(app, &places, &exe)))
+        .filter(|(app, link)| app.always_listed() || *link != Link::Missing)
+        .collect()
+}
+
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
