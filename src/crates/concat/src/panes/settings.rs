@@ -425,10 +425,10 @@ impl SettingsPane {
                         );
                         self.ai_failed = None;
                         let said = if connected {
+                            // The Claude app reads its list once, as it opens;
+                            // every other app, at its next chat.
                             match app {
-                                AiApp::ClaudeCode => t("settings.aiConnectedClaudeCode"),
                                 AiApp::ClaudeApp => t("settings.aiConnectedClaude"),
-                                AiApp::Codex => t("settings.aiConnectedCodex"),
                                 _ => tf("settings.aiConnectedOther", &[&app.name()]),
                             }
                         } else {

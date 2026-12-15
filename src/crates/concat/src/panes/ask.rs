@@ -257,8 +257,8 @@ impl AskPane {
         self.quick = Some((id, project.clone(), text.to_owned()));
         log::info!("ask: quick cut, {} chars", text.chars().count());
         let request = text.to_owned();
-        let name = t("ask.quickTimeline");
-        let agent = t("ask.quickAgent");
+        let name = t("ask.quickCut");
+        let agent = name.clone();
         let started = std::thread::Builder::new()
             .name("concat quick cut".to_owned())
             .spawn(move || {
