@@ -3285,6 +3285,46 @@ mod tests {
         assert_eq!(recents[0].name, "Round trip");
     }
 
+    /// A patch's `text` changes the fields it names and leaves the rest of
+    /// the title as it was: "make it red" keeps the size it had.
+    #[test]
+    fn a_title_patch_changes_what_it_names_and_keeps_the_rest() {
+        let (mut api, scratch, _) = api();
+        let path = project(&mut api, &scratch, "Titled");
+        let added: Request = serde_json::from_value(json!({
+            "method": "edit.apply", "path": path, "command": {
+                "op": "addTextClip", "start": 0.0, "duration": 2.0,
+                "style": { "content": "Hello", "fontSize": 0.06, "fontWeight": 800,
+                           "fontFamily": "Inter" } }
+        }))
+        .expect("parses");
+        ok(api.dispatch(added));
+        let clip_id = clips(&api, &path)[0].0.to_string();
+        let red: Request = serde_json::from_value(json!({
+            "method": "edit.apply", "path": path, "command": {
+                "op": "updateClip", "clipId": clip_id, "patch": { "text": { "color": "#ff0000" } } }
+        }))
+        .expect("parses");
+        ok(api.dispatch(red));
+        let dm::Content::Title(title) = &clips(&api, &path)[0].1.content else {
+            panic!("a title");
+        };
+        assert_eq!(title.content, "Hello");
+        assert!((title.font_size - 0.06).abs() < 1e-9, "{}", title.font_size);
+        assert!((title.font_weight - 800.0).abs() < 1e-9);
+        assert_eq!(title.font_family, "Inter");
+        assert_eq!(crate::wire::TextStyle::of(title).color, "#ff0000");
+
+        // A field the style does not have is refused, as before, and
+        // changes nothing.
+        let wrong: Request = serde_json::from_value(json!({
+            "method": "edit.apply", "path": path, "command": {
+                "op": "updateClip", "clipId": clip_id, "patch": { "text": { "fontSize": "big" } } }
+        }))
+        .expect("parses");
+        assert!(matches!(api.dispatch(wrong), Response::Error(_)));
+    }
+
     /// A clip's mask over the wire, as a caller writes it: put on through
     /// `updateClip`'s patch, its numbers keyed through `setClipKey`, and
     /// read back in the project the reply carries (#239).
