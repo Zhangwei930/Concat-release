@@ -191,7 +191,8 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
     let title = titled["structuredContent"]["createdId"].clone();
     assert!(title.is_string(), "{titled}");
 
-    // "agent" in yellow, and the summary says which words wear what.
+    // "agent" in yellow, and the reply says which words wear what: the
+    // title is among what the edit `updated`, as it now is.
     let styled = agent.tool(
         "title_style_words",
         json!({
@@ -202,9 +203,13 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
             "patch": { "color": "#ffd400" },
         }),
     );
-    let clips = styled["structuredContent"]["timeline"]["clips"]
+    let clips = styled["structuredContent"]["updated"]
         .as_array()
-        .expect("clips");
+        .expect("the clips the edit changed");
+    assert!(
+        styled["structuredContent"].get("media").is_none(),
+        "an edit tells only what it changed: {styled}"
+    );
     let runs = clips
         .iter()
         .find(|clip| clip["id"] == title)
@@ -244,9 +249,16 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
         .expect("the title");
     assert_eq!(first["text"], "Hello, agent");
     assert_eq!(first["keyframed"], json!(["opacity"]));
+    // The key's edit told the title as the read shows it, and the
+    // timeline's length.
+    let keyed_title = keyed["structuredContent"]["updated"]
+        .as_array()
+        .and_then(|clips| clips.iter().find(|clip| clip["id"] == title))
+        .expect("the keyed title");
+    assert_eq!(keyed_title, first);
     assert_eq!(
-        keyed["structuredContent"]["timeline"],
-        read["structuredContent"]["timeline"]
+        keyed["structuredContent"]["timeline"]["duration"],
+        read["structuredContent"]["timeline"]["duration"]
     );
 
     // A wrong argument is the agent's to correct: a tool error, not a
@@ -263,7 +275,7 @@ fn an_agent_edits_previews_and_exports_a_project_headless() {
     assert_eq!(unknown["error"]["code"], -32602);
 
     let undone = agent.tool("edit_undo", json!({ "path": path }));
-    let after_undo = undone["structuredContent"]["timeline"]["clips"]
+    let after_undo = undone["structuredContent"]["updated"]
         .as_array()
         .and_then(|clips| clips.iter().find(|clip| clip["id"] == title))
         .expect("the title")

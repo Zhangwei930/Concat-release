@@ -14,7 +14,9 @@
 //! them. A tool is added, never renamed; a removed one would be a version
 //! bump of this server.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use concat_api::{ApiError, ErrorCode, Request};
@@ -281,7 +283,7 @@ pub fn catalogue() -> Vec<Tool> {
         method(
             "edit_apply",
             "Apply an edit",
-            "Applies any one edit command to an open project, as one undoable step. `command` is an object tagged by `op` - every edit the window can make is one, with the same limits and refusals; the typed tools below are the common ones. `{\"op\": \"batch\", \"commands\": [...]}` applies several commands as one atomic, undoable step: all land or none does, and `createdId` is the last id minted inside. A refusal comes back as the sentence the window would show, with nothing changed. Returns the project summary; a command that creates something puts its id in `createdId`.",
+            "Applies any one edit command to an open project, as one undoable step. `command` is an object tagged by `op` - every edit the window can make is one, with the same limits and refusals; the typed tools below are the common ones. `{\"op\": \"batch\", \"commands\": [...]}` applies several commands as one atomic, undoable step: all land or none does, and `createdId` is the last id minted inside. A refusal comes back as the sentence the window would show, with nothing changed. Returns what the edit changed; a command that creates something puts its id in `createdId`, and every clip it made is in `created`.",
             "edit.apply",
             Summary,
         ),
@@ -308,13 +310,13 @@ pub fn catalogue() -> Vec<Tool> {
         command(
             "clips_add_sequence",
             "Place clips end to end",
-            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run that is neither hidden nor muted; on a named lane the run lands there together, `ripple: true` making room for all of it, or on one new lane just above where a clip across `start` leaves none. `createdId` is the first clip's id; `timeline_read` lists the rest.",
+            "Lays several media items (`mediaIds`, from the bin, in order) end to end starting at `start` seconds, each its media's length (5 s for a still), in one undoable step. With no `trackId` they go on the lowest lane free for the whole run that is neither hidden nor muted; on a named lane the run lands there together, `ripple: true` making room for all of it, or on one new lane just above where a clip across `start` leaves none. `created` lists every new clip with its id; `createdId` is the first's.",
             "addClipsInSequence",
         ),
         command(
             "clips_add_ranges",
             "Cut chosen moments into a rough cut",
-            "Lays stretches of files end to end from `start` seconds, in one undoable step: each of `ranges` is a `mediaId` from the bin and the seconds `from` and `to` of that file's own time, and becomes a clip showing only that stretch - its trims pull the rest of the file back out. This is how moments chosen from a long recording become a rough cut: hear the recording with `captions_transcribe` (for a clip that plays the whole file at its own pace, its times are the file's), choose whole answers by their words, and lay them here in the order the story wants. A `to` past the file's end is its end; a still, or a range empty or past its file, is refused and nothing is laid. With no `trackId` the cut is a new timeline of its own, which is then the one showing - the one `timeline_read` reads and `export_start` renders - while the recording's timeline stays as it was, so the recording is neither heard under the cut nor exported with it. On a named lane the run lands there together: with `ripple: true` what starts from `start` on moves right to make room for all of it; where a clip across `start` leaves no room, the whole run goes on one new lane just above and nothing moves. `createdId` is the first clip's id; `timeline_read` lists the rest.",
+            "Lays stretches of files end to end from `start` seconds, in one undoable step: each of `ranges` is a `mediaId` from the bin and the seconds `from` and `to` of that file's own time, and becomes a clip showing only that stretch - its trims pull the rest of the file back out. This is how moments chosen from a long recording become a rough cut: hear the recording with `captions_transcribe` (for a clip that plays the whole file at its own pace, its times are the file's), choose whole answers by their words, and lay them here in the order the story wants. A `to` past the file's end is its end; a still, or a range empty or past its file, is refused and nothing is laid. With no `trackId` the cut is a new timeline of its own, which is then the one showing - the one `timeline_read` reads and `export_start` renders - while the recording's timeline stays as it was, so the recording is neither heard under the cut nor exported with it, and the reply is that timeline whole. On a named lane the run lands there together: with `ripple: true` what starts from `start` on moves right to make room for all of it; where a clip across `start` leaves no room, the whole run goes on one new lane just above and nothing moves. `created` lists every new clip with its id; `createdId` is the first's.",
             "addClipRanges",
         ),
         command(
@@ -600,7 +602,9 @@ pub struct Outcome {
 
 impl Outcome {
     fn json(value: Value) -> Outcome {
-        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+        // Compact: an agent reads JSON as well without the indent, and the
+        // indent was a third of what it was given to read.
+        let text = value.to_string();
         Outcome {
             content: vec![json!({ "type": "text", "text": text })],
             structured: value.is_object().then_some(value),
@@ -638,6 +642,48 @@ pub struct Context<'a> {
 pub struct Toolbox {
     tools: Vec<(Tool, Value)>,
     schemas: Schemas,
+    seen: Seen,
+}
+
+/// The summary each open project was last told as, by the `path` it was
+/// named by: what an edit's [`summary::changes`] are counted from.
+#[derive(Default)]
+struct Seen(Mutex<HashMap<String, Value>>);
+
+impl Seen {
+    /// The whole summary, told and remembered: an open, a read.
+    fn whole(&self, path: Option<&str>, summary: Value) -> Value {
+        if let Some(path) = path {
+            self.lock().insert(path.to_owned(), summary.clone());
+        }
+        summary
+    }
+
+    /// What changed since the project was last told; the whole summary
+    /// when it never was (a path written another way included, which is
+    /// only a longer reply).
+    fn changed(&self, path: Option<&str>, summary: Value) -> Value {
+        let Some(path) = path else {
+            return summary;
+        };
+        let mut seen = self.lock();
+        let told = match seen.get(path) {
+            Some(before) => summary::changes(before, &summary),
+            None => summary.clone(),
+        };
+        seen.insert(path.to_owned(), summary);
+        told
+    }
+
+    fn forget(&self, path: Option<&str>) {
+        if let Some(path) = path {
+            self.lock().remove(path);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Value>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Toolbox {
@@ -654,7 +700,11 @@ impl Toolbox {
                 (tool, schema)
             })
             .collect();
-        Toolbox { tools, schemas }
+        Toolbox {
+            tools,
+            schemas,
+            seen: Seen::default(),
+        }
     }
 
     /// `tools/list`'s list.
@@ -696,7 +746,7 @@ impl Toolbox {
             Value::Null => Value::Object(Map::new()),
             other => other,
         };
-        Some(match run(tool, arguments, context) {
+        Some(match run(tool, arguments, context, &self.seen) {
             Ok(outcome) => outcome,
             Err(error) => Outcome::error(&error),
         })
@@ -821,19 +871,51 @@ fn edit(op: &str, mut arguments: Value) -> Result<Request, ApiError> {
     request("edit.apply", json!({ "path": path, "command": arguments }))
 }
 
-fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, ApiError> {
+fn run(
+    tool: &Tool,
+    arguments: Value,
+    context: Context<'_>,
+    seen: &Seen,
+) -> Result<Outcome, ApiError> {
     let backend = context.backend;
+    // The project a call names, for what it was last told. A new project
+    // is named by where it was made.
+    let path = match (tool.name, arguments.get("path")) {
+        (_, Some(path)) => path.as_str().map(str::to_owned),
+        ("project_create", None) => {
+            match (arguments["location"].as_str(), arguments["name"].as_str()) {
+                (Some(location), Some(name)) => Some(
+                    std::path::Path::new(location)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let path = path.as_deref();
     match tool.action {
         Action::Method { method, reply } => {
             let result = backend.call(request(method, arguments)?)?;
             Ok(Outcome::json(match reply {
-                Reply::Raw => result,
-                Reply::Summary => summary::view(&result),
+                Reply::Raw => {
+                    if tool.name == "project_close" {
+                        seen.forget(path);
+                    }
+                    result
+                }
+                // Opening is reading: the whole project, once.
+                Reply::Summary if matches!(tool.name, "project_open" | "project_create") => {
+                    seen.whole(path, summary::view(&result))
+                }
+                Reply::Summary => seen.changed(path, summary::view(&result)),
             }))
         }
         Action::Command { op } => {
             let result = backend.call(edit(op, arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.changed(path, summary::view(&result))))
         }
         Action::Version => {
             let mut result = backend.call(request("version", arguments)?)?;
@@ -842,11 +924,11 @@ fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, A
         }
         Action::TimelineRead => {
             let result = backend.call(request("project.get", arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.whole(path, summary::view(&result))))
         }
         Action::Captions => {
             let result = backend.call(captions(arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.changed(path, summary::view(&result))))
         }
         Action::ExportWait => export_wait(arguments, backend, context.cancelled, context.progress),
         Action::Transcribe => transcribe(arguments, backend, context.cancelled, context.progress),
@@ -854,7 +936,7 @@ fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, A
         Action::MediaLook => look(arguments, backend),
         Action::Mask => {
             let result = backend.call(mask(arguments)?)?;
-            Ok(Outcome::json(summary::view(&result)))
+            Ok(Outcome::json(seen.changed(path, summary::view(&result))))
         }
     }
 }
