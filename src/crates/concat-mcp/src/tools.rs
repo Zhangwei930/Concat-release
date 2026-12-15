@@ -88,6 +88,9 @@ pub enum Action {
     PreviewFrame,
     /// `media.frames`, as an image and the instants it shows.
     MediaLook,
+    /// A whole cut from a sentence, made with the other tools: see
+    /// [`crate::quick`].
+    QuickCut,
 }
 
 /// How a reply is shown to the agent.
@@ -175,6 +178,15 @@ impl Tool {
 pub fn catalogue() -> Vec<Tool> {
     use Reply::{Raw, Summary};
     vec![
+        Tool {
+            name: "quick_cut",
+            title: "Make a quick cut",
+            description: "Makes a whole cut of an open project in one call, on a new timeline of its own (the one that was showing stays as it was): the bin's videos and pictures taken in turn, a different stretch of a video each time; cut on the beats of the bin's first song - every other beat when fast, a bar when steady, two when calm - or at a steady length without one; stills pushed in slowly; the song faded out at the end; a blurred fill where the frame's shape leaves room; a look over it and a title at the start when asked. `request` is what the cut should be in the person's words, English or Chinese (\"30 s vertical, fast, on the beat, black and white, title: Summer\"), read for length, pace, frame, beat, look, music, title and which files. Pass the `settings` an earlier quick_cut returned as `previous`, and a request like \"faster\" or \"20 seconds\" changes that cut. Returns what it made and the settings it used; `made: false` when the request names nothing it does, and `cannot` lists what it was asked for and does not do (captions, a voice, transitions...). The fastest way to a first cut: make one, then refine it with the other tools.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            action: Action::QuickCut,
+        },
         Tool {
             name: "concat_version",
             title: "Concat version",
@@ -746,10 +758,42 @@ impl Toolbox {
             Value::Null => Value::Object(Map::new()),
             other => other,
         };
+        if matches!(tool.action, Action::QuickCut) {
+            return Some(match self.quick_cut(&arguments, context) {
+                Ok(outcome) => outcome,
+                Err(error) => Outcome::error(&error),
+            });
+        }
         Some(match run(tool, arguments, context, &self.seen) {
             Ok(outcome) => outcome,
             Err(error) => Outcome::error(&error),
         })
+    }
+}
+
+impl Toolbox {
+    /// `quick_cut`: made here rather than in [`run`], since it is made of
+    /// the other tools.
+    fn quick_cut(&self, arguments: &Value, context: Context<'_>) -> Result<Outcome, ApiError> {
+        let text = |field: &str| {
+            arguments[field].as_str().ok_or_else(|| {
+                ApiError::invalid(format!("invalid arguments: missing field `{field}`"))
+            })
+        };
+        let path = text("path")?;
+        let request = text("request")?;
+        let previous = match arguments.get("previous").filter(|given| !given.is_null()) {
+            Some(given) => Some(
+                serde_json::from_value::<crate::quick::Settings>(given.clone()).map_err(
+                    |error| ApiError::invalid(format!("invalid arguments: previous: {error}")),
+                )?,
+            ),
+            None => None,
+        };
+        let name = arguments["name"].as_str().unwrap_or("Quick cut");
+        crate::quick::run(self, context.backend, path, request, previous, name)
+            .map(Outcome::json)
+            .map_err(ApiError::failed)
     }
 }
 
@@ -789,6 +833,25 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
             Some(schema)
         }
         Action::PreviewFrame => schemas.method("preview.frame"),
+        Action::QuickCut => Some(json!({
+            "type": "object",
+            "properties": {
+                "path": schemas.method("project.get")?.pointer("/properties/path")?.clone(),
+                "request": {
+                    "type": "string",
+                    "description": "What the cut should be, in the person's words.",
+                },
+                "previous": {
+                    "type": "object",
+                    "description": "The `settings` an earlier quick_cut returned, for the request to change.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "What the new timeline is called, before its number; \"Quick cut\" when absent.",
+                },
+            },
+            "required": ["path", "request"],
+        })),
         Action::MediaLook => schemas.method("media.frames"),
         Action::Mask => {
             let update = schemas.command("updateClip")?;
@@ -934,6 +997,8 @@ fn run(
         Action::Transcribe => transcribe(arguments, backend, context.cancelled, context.progress),
         Action::PreviewFrame => preview(arguments, backend),
         Action::MediaLook => look(arguments, backend),
+        // Made of the other tools, so made where they are: Toolbox::call.
+        Action::QuickCut => Err(ApiError::failed("quick_cut is made by the toolbox")),
         Action::Mask => {
             let result = backend.call(mask(arguments)?)?;
             Ok(Outcome::json(seen.changed(path, summary::view(&result))))
@@ -1265,6 +1330,10 @@ mod tests {
     /// One call each tool may take, as an agent would write it.
     fn samples() -> Vec<(&'static str, Value)> {
         vec![
+            (
+                "quick_cut",
+                json!({ "path": "/tmp/Cut", "request": "30 s vertical, fast", "previous": { "pace": "calm" } }),
+            ),
             ("concat_version", json!({})),
             ("project_list", json!({})),
             (
@@ -1499,6 +1568,9 @@ mod tests {
                 Action::PreviewFrame => request("preview.frame", sample.clone()),
                 Action::MediaLook => request("media.frames", sample.clone()),
                 Action::Mask => mask(sample.clone()),
+                // No one request: its sample fits its schema, and that is
+                // all there is to check here.
+                Action::QuickCut => continue,
             };
             let built = built.unwrap_or_else(|error| panic!("{name}: {error}"));
             // Back again: the request as the API writes it fits the API's

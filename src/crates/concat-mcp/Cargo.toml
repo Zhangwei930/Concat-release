@@ -14,6 +14,8 @@ concat-doc.workspace = true
 # The window's server, reached as a client, and the file that says where
 # it is.
 concat-server.workspace = true
+# A quick cut's settings, kept by the window between requests; see quick.rs.
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 
 [dev-dependencies]

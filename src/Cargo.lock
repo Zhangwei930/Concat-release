@@ -1351,6 +1351,7 @@ dependencies = [
  "concat-api",
  "concat-doc",
  "concat-server",
+ "serde",
  "serde_json",
  "tempfile",
 ]
