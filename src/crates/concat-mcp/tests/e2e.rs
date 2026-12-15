@@ -759,3 +759,117 @@ fn every_cut_takes_a_transition_and_a_narration_is_read_over_the_music() {
     }
     agent.end();
 }
+
+/// Pictures an agent made, a song and a sentence: a cut with a transition
+/// on every cut and the narration read over it - on a Mac, whose own
+/// voice reads Chinese.
+#[test]
+fn a_quick_cut_of_pictures_takes_transitions_and_reads_its_narration() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let scratch = tempfile::tempdir().expect("scratch");
+    let home = scratch.path();
+    let mut agent = Agent::spawn(home, "headless", &[]);
+    agent.ask(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "1" },
+        }),
+    );
+    agent.tool(
+        "project_create",
+        json!({ "location": home.to_string_lossy(), "name": "Kyoto" }),
+    );
+    let path = home.join("Kyoto").to_string_lossy().into_owned();
+    for (name, kind, seconds) in [
+        ("maple.png", "image", None),
+        ("temple.png", "image", None),
+        ("street.png", "image", None),
+        ("song.mp3", "audio", Some(40.0)),
+    ] {
+        agent.tool(
+            "edit_apply",
+            json!({ "path": path, "command": { "op": "addMedia", "item": {
+                "path": format!("/nowhere/{name}"), "name": name, "duration": seconds,
+                "kind": kind, "width": 1024, "height": 1024, "hasAudio": kind == "audio" } } }),
+        );
+    }
+
+    let cut = agent.tool(
+        "quick_cut",
+        json!({ "path": path, "request": "竖版，叠化转场，旁白：秋天的京都，枫叶红了，我们一起去看看吧。" }),
+    );
+    let cut = cut["structuredContent"].clone();
+    assert_eq!(cut["made"], true, "{cut}");
+    assert_eq!(cut["transition"], "Dissolve");
+    let spoken = cut["narration"].as_f64().expect("a narration");
+    assert!(spoken > 2.0, "{cut}");
+    // As long as the voice needs: half a second in, a second after.
+    let seconds = cut["seconds"].as_f64().expect("seconds");
+    assert!(
+        (seconds - ((0.5 + spoken + 1.0) * 10.0).ceil() / 10.0).abs() < 1e-6,
+        "{cut}"
+    );
+    let media = cut["settings"]["narrationMedia"].clone();
+    assert!(media.is_string(), "{cut}");
+
+    let read = agent.tool("timeline_read", json!({ "path": path }));
+    let read = &read["structuredContent"];
+    let clips = read["timeline"]["clips"].as_array().expect("clips");
+    let pictures: Vec<&Value> = clips
+        .iter()
+        .filter(|clip| clip["kind"] == "image")
+        .collect();
+    assert_eq!(pictures.len() as u64, cut["shots"].as_u64().expect("shots"));
+    assert!(pictures.len() > 1, "{read}");
+    // Every cut has a cross-fade; the first shot has nothing to cross from.
+    assert!(pictures[0].get("transitionIn").is_none());
+    for picture in &pictures[1..] {
+        assert_eq!(
+            picture["transitionIn"]["id"], "concat.dissolve",
+            "{picture}"
+        );
+    }
+    let voice = clips
+        .iter()
+        .find(|clip| clip["media"] == media)
+        .expect("the narration is laid");
+    assert_eq!(voice["start"], 0.5);
+    let song = clips
+        .iter()
+        .find(|clip| clip["kind"] == "audio" && clip["media"] != media)
+        .expect("the song");
+    assert_eq!(song["volume"], 0.3, "the song is under the voice");
+    let bin = read["media"].as_array().expect("bin").len();
+
+    // Faster: the same narration, not read again; shorter cross-fades.
+    let faster = agent.tool(
+        "quick_cut",
+        json!({ "path": path, "request": "再快一点", "previous": cut["settings"] }),
+    );
+    let faster = &faster["structuredContent"];
+    assert_eq!(faster["made"], true, "{faster}");
+    assert_eq!(faster["settings"]["narrationMedia"], media);
+    let read = agent.tool("timeline_read", json!({ "path": path }));
+    let read = &read["structuredContent"];
+    assert_eq!(
+        read["media"].as_array().expect("bin").len(),
+        bin,
+        "nothing read again"
+    );
+    let faded = read["timeline"]["clips"]
+        .as_array()
+        .expect("clips")
+        .iter()
+        .filter_map(|clip| clip.get("transitionIn"))
+        .map(|transition| transition["duration"].as_f64().unwrap_or(0.0))
+        .collect::<Vec<_>>();
+    assert!(
+        !faded.is_empty() && faded.iter().all(|seconds| *seconds <= 0.25),
+        "{faded:?}"
+    );
+    agent.end();
+}

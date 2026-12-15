@@ -79,6 +79,10 @@ Tools are named for what they do, and their argument schemas are generated from 
 | Export | `export_start`, `export_status`, `export_wait` (with progress), `export_cancel` |
 | Looking | `preview_frame` (the composited frame as an image), `project_cover` (the project's cover as a PNG), `clips_bounds` (where each title and shape is drawn) |
 
+### Pictures to a video
+
+An agent that makes pictures - Codex, Antigravity, any that can write image files - can turn them into a video in a few calls: `project_create`, `media_import` for each picture (and a song, if there is one), then `quick_cut` with the brief in the person's words, such as `20 s vertical, dissolve transitions, title: Kyoto, narration: Autumn in Kyoto, when the maples turn red.`, then `export_start` and `export_wait`. The narration is read aloud, the cut made as long as it needs and the song turned down under it; on a Mac a Chinese narration is read in the Mac's own voice. Captions of it go on as for any speech, with `captions_transcribe` and `captions_place`.
+
 Edits stay in memory until `project_save`, as in the window. Times are seconds; a keyframe's position is a fraction of its clip (0 to 1); sizes and offsets are fractions of the frame.
 
 ## Protocol

@@ -7,10 +7,11 @@
 //! The sentence is read for a handful of settings ([`Settings`]) by plain
 //! matching of words, in English and Chinese ([`understand`]): how long,
 //! how fast the shots change, which frame, on the beat or not, which look,
-//! music or none, a title, which files. A request after a quick cut starts
-//! from that cut's settings, so "faster" and "make it 20 seconds" are
-//! understood; what it cannot do - captions, a voice, transitions - is
-//! named back, for an agent to do instead.
+//! music or none, a title, a transition on every cut, words read aloud
+//! over it, which files. A request after a quick cut starts from that
+//! cut's settings, so "faster" and "make it 20 seconds" are understood;
+//! what it cannot do - captions, sound effects, slow motion - is named
+//! back, for an agent to do instead.
 //!
 //! The cut ([`cut`]) is laid by the same tools an agent uses, through any
 //! backend - the window's, where every step shows with the cut's own
@@ -18,8 +19,11 @@
 //! it was: the bin's footage taken in turn, a stretch of each; cut on the
 //! song's beats (every other beat when fast, a bar when steady, two when
 //! calm) or at a steady length without one; stills pushed in slowly; the
-//! song under it all, faded at the end; a blurred fill where the frame's
-//! shape leaves room; the look over everything, and the title first.
+//! transition asked for on every cut; the narration read and laid from
+//! half a second in, the cut as long as it needs, and the song under it
+//! all turned down beneath the voice, faded at the end; a blurred fill
+//! where the frame's shape leaves room; the look over everything, and the
+//! title first.
 
 use std::sync::atomic::AtomicBool;
 
@@ -27,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
-use crate::tools::{Context, Outcome, Toolbox};
+use crate::tools::{Context, Outcome, Toolbox, Unfinished};
 
 /// How fast the shots change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -72,6 +76,15 @@ impl Pace {
             Pace::Fast => 2,
             Pace::Steady => 4,
             Pace::Calm => 8,
+        }
+    }
+
+    /// How long a transition between its shots lasts.
+    fn transition_seconds(self) -> f64 {
+        match self {
+            Pace::Fast => 0.25,
+            Pace::Steady => 0.5,
+            Pace::Calm => 0.8,
         }
     }
 }
@@ -120,6 +133,14 @@ pub struct Settings {
     pub no_music: bool,
     /// Words over the first seconds.
     pub title: Option<String>,
+    /// A transition on every cut, by its package's id.
+    pub transition: Option<String>,
+    /// Words read aloud over the cut.
+    pub narration: Option<String>,
+    /// The narration as it was read for the last cut, by its id in the
+    /// bin: read again only when its words change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narration_media: Option<String>,
     /// Only these files, by name as the bin has them.
     pub only: Vec<String>,
     /// Not these files.
@@ -161,9 +182,18 @@ const GENERIC: &[&str] = &[
 /// What a quick cut does not do, and the words that ask for it.
 const CANNOT: &[&[&str]] = &[
     &["字幕", "subtitle", "caption"],
-    &["配音", "旁白", "解说", "voiceover", "voice-over", "narrat"],
+    // A voice with no words given: an agent writes them.
+    &[
+        "配音",
+        "旁白",
+        "解说",
+        "口播",
+        "朗读",
+        "voiceover",
+        "voice-over",
+        "narrat",
+    ],
     &["音效", "sound effect", "sfx", "whoosh"],
-    &["转场", "transition"],
     &["贴纸", "表情包", "sticker", "emoji"],
     &["慢动作", "慢放", "slow motion", "slow-mo", "slowmo"],
     &[
@@ -320,6 +350,95 @@ const NO_TITLE: &[&str] = &[
     "no title",
     "remove the title",
 ];
+const NO_NARRATION: &[&str] = &[
+    "去掉旁白",
+    "不要旁白",
+    "删掉旁白",
+    "去掉配音",
+    "不要配音",
+    "删掉配音",
+    "去掉解说",
+    "不要解说",
+    "no narration",
+    "no voiceover",
+    "no voice-over",
+    "without narration",
+    "remove the narration",
+];
+/// The words that introduce a narration's text: "旁白：...".
+const NARRATION: &[&str] = &[
+    "旁白",
+    "配音",
+    "解说",
+    "口播",
+    "朗读",
+    "narration",
+    "voiceover",
+    "voice-over",
+    "voice over",
+];
+const NO_TRANSITION: &[&str] = &[
+    "不要转场",
+    "去掉转场",
+    "删掉转场",
+    "不加转场",
+    "无转场",
+    "硬切",
+    "no transition",
+    "without transition",
+    "remove the transition",
+    "hard cut",
+];
+/// Words that ask for a transition and name none: a cross-fade.
+const TRANSITION: &[&str] = &["转场", "过渡", "transition"];
+/// The transitions a sentence can name, the package each is, and whether
+/// the words ask for a transition alone or only beside one of
+/// [`TRANSITION`]: "推" and "zoom" mean more than a transition.
+const TRANSITIONS: &[(&[&str], &str, bool)] = &[
+    (
+        &[
+            "叠化",
+            "溶解",
+            "交叉淡",
+            "dissolve",
+            "cross-fade",
+            "crossfade",
+            "cross fade",
+        ],
+        "concat.dissolve",
+        true,
+    ),
+    (&["闪白", "白闪"], "concat.flash-transition", true),
+    (
+        &["黑场", "fade to black", "dip to black"],
+        "concat.fade-black",
+        true,
+    ),
+    (
+        &["白场", "fade to white", "dip to white"],
+        "concat.fade-white",
+        true,
+    ),
+    (
+        &["甩镜", "快甩", "whip pan", "whip-pan"],
+        "concat.whip-pan",
+        true,
+    ),
+    (&["百叶窗", "blinds"], "concat.blinds", true),
+    (&["闪光", "flash"], "concat.flash-transition", false),
+    (&["推", "push"], "concat.push", false),
+    (&["滑", "slide"], "concat.slide", false),
+    (&["缩放", "zoom"], "concat.zoom-transition", false),
+    (&["故障", "glitch"], "concat.glitch-transition", false),
+    (
+        &["漏光", "光斑", "light leak"],
+        "concat.light-leak-transition",
+        false,
+    ),
+    (&["模糊", "blur"], "concat.blur-dissolve", false),
+    (&["旋转", "spin"], "concat.spin", false),
+    (&["擦除", "划像", "wipe"], "concat.linear-wipe", false),
+];
 const ONLY: &[&str] = &["只用", "只要", "仅用", "只放", "only", "just"];
 const SKIP: &[&str] = &[
     "不要",
@@ -387,10 +506,29 @@ const LOOKS: &[(&[&str], &str)] = &[
 /// Reads `text` for a quick cut's settings, over `before` - the last cut's,
 /// or the defaults. `names` are the bin's files, for "only" and "not".
 pub fn understand(text: &str, before: &Settings, names: &[String]) -> Understood {
-    let original = text.trim();
-    let mut lower = original.to_lowercase().replace('：', ":");
     let mut settings = before.clone();
     let mut heard = false;
+    // The narration first: its words, read aloud, are read for nothing
+    // else - "快乐的一天" in it is no fast pace.
+    let original = match narration_in(text.trim()) {
+        Some((words, rest)) => {
+            if settings.narration.as_deref() != Some(words.as_str()) {
+                settings.narration_media = None;
+            }
+            settings.narration = Some(words);
+            heard = true;
+            rest
+        }
+        None => text.trim().to_owned(),
+    };
+    let original = original.as_str();
+    let mut lower = original.to_lowercase().replace('：', ":");
+    if let Some(word) = NO_NARRATION.iter().find(|word| lower.contains(*word)) {
+        settings.narration = None;
+        settings.narration_media = None;
+        lower = lower.replace(word, " ");
+        heard = true;
+    }
 
     // The title first, so its words are read for nothing else.
     if contains(&lower, NO_TITLE) {
@@ -503,6 +641,11 @@ pub fn understand(text: &str, before: &Settings, names: &[String]) -> Understood
         heard = true;
     }
 
+    if let Some(transition) = transition_in(&mut lower) {
+        settings.transition = transition;
+        heard = true;
+    }
+
     if contains(&lower, NO_LOOK) {
         settings.look = None;
         heard = true;
@@ -523,6 +666,101 @@ pub fn understand(text: &str, before: &Settings, names: &[String]) -> Understood
 
 fn contains(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
+}
+
+/// The transition `lower` asks for - `Some(None)` for none at all, `None`
+/// when it says nothing of transitions - with its words taken out, so
+/// "zoom" or "slide" is read for nothing else.
+fn transition_in(lower: &mut String) -> Option<Option<String>> {
+    if let Some(word) = NO_TRANSITION.iter().find(|word| lower.contains(*word)) {
+        *lower = lower.replace(word, " ");
+        return Some(None);
+    }
+    let asked = contains(lower, TRANSITION);
+    let named = TRANSITIONS.iter().find_map(|(words, id, alone)| {
+        (*alone || asked)
+            .then(|| words.iter().find(|word| lower.contains(*word)))
+            .flatten()
+            .map(|word| (*word, *id))
+    });
+    match named {
+        Some((word, id)) => {
+            *lower = lower.replace(word, " ");
+            for word in TRANSITION {
+                *lower = lower.replace(word, " ");
+            }
+            Some(Some(id.to_owned()))
+        }
+        None if asked => {
+            for word in TRANSITION {
+                *lower = lower.replace(word, " ");
+            }
+            Some(Some(crate::tools::CROSS_FADE.to_owned()))
+        }
+        None => None,
+    }
+}
+
+/// A narration in `original`: the words after "旁白：" / "配音是" /
+/// "narration:" and the like - quoted, or to the end of the sentence, as
+/// a narration of several sentences is - with what is left of `original`
+/// once it is taken out.
+fn narration_in(original: &str) -> Option<(String, String)> {
+    let folded = original.to_lowercase();
+    if folded.len() != original.len() {
+        return None;
+    }
+    for (at, word) in NARRATION
+        .iter()
+        .filter_map(|word| folded.find(word).map(|at| (at, *word)))
+        .collect::<std::collections::BTreeMap<_, _>>()
+    {
+        let after = &original[at + word.len()..];
+        let trimmed = after.trim_start();
+        let trimmed = trimmed
+            .strip_prefix("内容")
+            .or_else(|| trimmed.strip_prefix("文案"))
+            .unwrap_or(trimmed)
+            .trim_start();
+        // Quoted: the words in the quotes that open right after the word.
+        let quoted = [
+            ('“', '”'),
+            ('「', '」'),
+            ('『', '』'),
+            ('"', '"'),
+            ('‘', '’'),
+            ('\'', '\''),
+        ]
+        .iter()
+        .find_map(|(open, close)| {
+            let inner = trimmed
+                .strip_prefix([':', '：'])
+                .map_or(trimmed, str::trim_start)
+                .strip_prefix(*open)?;
+            let end = inner.find(*close)?;
+            Some((inner[..end].trim(), &inner[end + close.len_utf8()..]))
+        });
+        if let Some((words, rest)) = quoted {
+            if words.is_empty() {
+                continue;
+            }
+            let rest = format!("{} {}", &original[..at], rest);
+            return Some((words.to_owned(), rest.trim().to_owned()));
+        }
+        // "旁白：..." / "配音是..." / "narration: ...", to the end.
+        let Some(words) = [":", "：", "是", "为", "说", " is "]
+            .iter()
+            .find_map(|mark| trimmed.strip_prefix(mark))
+        else {
+            continue;
+        };
+        let words = words.trim();
+        if words.is_empty() {
+            continue;
+        }
+        return Some((words.to_owned(), original[..at].trim().to_owned()));
+    }
+    None
 }
 
 /// `word` as `original` has it, to the end of the word it starts:
@@ -898,6 +1136,66 @@ pub struct Made {
     pub look: Option<String>,
     /// Its title.
     pub title: Option<String>,
+    /// The transition on its cuts, by its package's name.
+    pub transition: Option<String>,
+    /// How long its narration is.
+    pub narration: Option<f64>,
+    /// The narration's id in the bin.
+    pub narration_media: Option<String>,
+}
+
+/// When a narration starts: just after the cut has begun.
+const NARRATION_LEAD: f64 = 0.5;
+/// How loud the song is under a narration.
+const UNDER_A_VOICE: f64 = 0.3;
+/// How long a narration may take to read.
+const READING: f64 = 120.0;
+
+/// A narration in the bin: its id there, and how long it is.
+struct Said {
+    media: String,
+    seconds: f64,
+}
+
+/// The narration of `words`: the one the last cut read while it is still
+/// in the bin, else read now.
+fn narration(
+    backend: &mut dyn Backend,
+    path: &str,
+    summary: &Value,
+    settings: &Settings,
+    words: &str,
+) -> Result<Said, String> {
+    if let Some(id) = &settings.narration_media
+        && let Some(seconds) = summary["media"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|media| media["id"] == id.as_str())
+            .and_then(|media| media["duration"].as_f64())
+            .filter(|seconds| *seconds > 0.0)
+    {
+        return Ok(Said {
+            media: id.clone(),
+            seconds,
+        });
+    }
+    let cancelled = AtomicBool::new(false);
+    match crate::tools::read_aloud(
+        path,
+        &json!({ "text": words }),
+        READING,
+        backend,
+        &cancelled,
+        None,
+    ) {
+        Ok((read, _)) => Ok(Said {
+            media: read.media,
+            seconds: read.seconds,
+        }),
+        Err(Unfinished::Running(_)) => Err(String::from("the narration took too long to read")),
+        Err(Unfinished::Refused(error)) => Err(error.message),
+    }
 }
 
 /// Runs one tool and gives back its result as JSON, or the sentence it was
@@ -1009,6 +1307,8 @@ pub fn bin(summary: &Value) -> (Vec<Footage>, Vec<Song>) {
                 seconds,
                 aspect,
             }),
+            // A narration Concat read is no song to cut to.
+            Some("audio") if is_narration(&name) => {}
             Some("audio") => songs.push(Song {
                 id,
                 name,
@@ -1019,6 +1319,12 @@ pub fn bin(summary: &Value) -> (Vec<Footage>, Vec<Song>) {
         }
     }
     (footage, songs)
+}
+
+/// Whether a file in the bin is a narration Concat read: the speech it
+/// writes is `speech-<voice>-<time>.wav`.
+fn is_narration(name: &str) -> bool {
+    name.starts_with("speech-") && name.ends_with(".wav")
 }
 
 /// The files' names in a project summary's bin.
@@ -1078,10 +1384,21 @@ pub fn cut(
         .ok()
         .and_then(|heard| serde_json::from_value(heard).ok()),
     };
-    let total = settings.seconds.unwrap_or_else(|| match &song {
-        Some(song) if song.seconds >= 3.0 => song.seconds.min(60.0),
-        _ => 30.0,
-    });
+    // The narration read first: the cut is as long as it needs, and
+    // nothing is made when it cannot be read.
+    let narration = match &settings.narration {
+        Some(words) => Some(narration(backend, path, summary, settings, words)?),
+        None => None,
+    };
+    let total = match (settings.seconds, &narration) {
+        (Some(seconds), Some(said)) => seconds.max(NARRATION_LEAD + said.seconds + 0.5),
+        (None, Some(said)) => NARRATION_LEAD + said.seconds + 1.0,
+        (seconds, None) => seconds.unwrap_or_else(|| match &song {
+            Some(song) if song.seconds >= 3.0 => song.seconds.min(60.0),
+            _ => 30.0,
+        }),
+    };
+    let total = (total * 10.0).ceil() / 10.0;
     let points = cut_points(total, beats.as_ref(), settings.pace);
     let lengths: Vec<f64> = points.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let shots = shots(&footage, &lengths);
@@ -1102,12 +1419,17 @@ pub fn cut(
                 .collect()
         })
         .unwrap_or_default();
-    let [top, _, music_lane, picture_lane] = tracks.as_slice() else {
+    let [top, voice_lane, music_lane, picture_lane] = tracks.as_slice() else {
         return Err(String::from(
             "the new timeline does not have its four lanes",
         ));
     };
-    let (top, music_lane, picture_lane) = (top.clone(), music_lane.clone(), picture_lane.clone());
+    let (top, voice_lane, music_lane, picture_lane) = (
+        top.clone(),
+        voice_lane.clone(),
+        music_lane.clone(),
+        picture_lane.clone(),
+    );
     let earlier = summary["timelines"].as_array().map_or(0, |timelines| {
         timelines
             .iter()
@@ -1218,7 +1540,34 @@ pub fn cut(
     }
     flush(&mut run, run_start, backend)?;
 
-    // The song under it, cut at the end and faded out.
+    // The transition on every cut, as long as the pace allows.
+    let transition = match &settings.transition {
+        Some(id) if shots.len() > 1 => {
+            call(
+                toolbox,
+                backend,
+                "transitions_set",
+                json!({ "path": path, "id": id, "trackId": picture_lane,
+                        "duration": settings.pace.transition_seconds() }),
+            )?;
+            Some(look_name(id))
+        }
+        _ => None,
+    };
+
+    // The narration, from just after the start.
+    if let Some(said) = &narration {
+        edit(
+            toolbox,
+            backend,
+            path,
+            json!({ "op": "addClip", "mediaId": said.media, "trackId": voice_lane,
+                    "start": NARRATION_LEAD }),
+        )?;
+    }
+
+    // The song under it, cut at the end and faded out - and under the
+    // voice, when there is one.
     if let Some(song) = &song {
         let placed = edit(
             toolbox,
@@ -1236,12 +1585,15 @@ pub fn cut(
                 json!({ "op": "trimClip", "clipId": clip, "edge": "end", "delta": total - length }),
             )?;
         }
+        let mut patch = json!({ "fadeOut": (total / 4.0).min(1.5) });
+        if narration.is_some() {
+            patch["volume"] = json!(UNDER_A_VOICE);
+        }
         edit(
             toolbox,
             backend,
             path,
-            json!({ "op": "updateClip", "clipId": clip,
-                    "patch": { "fadeOut": (total / 4.0).min(1.5) } }),
+            json!({ "op": "updateClip", "clipId": clip, "patch": patch }),
         )?;
     }
 
@@ -1280,6 +1632,9 @@ pub fn cut(
         shape: settings.shape,
         look,
         title: settings.title.clone(),
+        transition,
+        narration: narration.as_ref().map(|said| said.seconds),
+        narration_media: narration.map(|said| said.media),
     })
 }
 
@@ -1305,6 +1660,8 @@ pub fn run(
         }));
     }
     let made = cut(toolbox, backend, path, &summary, &understood.settings, name)?;
+    let mut settings = understood.settings;
+    settings.narration_media = made.narration_media.clone();
     Ok(json!({
         "made": true,
         "timeline": { "id": made.timeline, "name": made.name },
@@ -1315,8 +1672,10 @@ pub fn run(
         "shape": made.shape,
         "look": made.look,
         "title": made.title,
+        "transition": made.transition,
+        "narration": made.narration,
         "cannot": understood.cannot,
-        "settings": understood.settings,
+        "settings": settings,
     }))
 }
 
@@ -1338,6 +1697,8 @@ fn look_name(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CROSS: &str = crate::tools::CROSS_FADE;
 
     fn read(text: &str) -> Understood {
         understand(text, &Settings::default(), &[])
@@ -1417,6 +1778,93 @@ mod tests {
         // "no beat" is not "beat".
         assert_eq!(read("不要卡点").settings.beat, Some(false));
         assert!(read("不要音乐").settings.no_music);
+    }
+
+    #[test]
+    fn transitions_and_a_narration_are_read() {
+        let transition = |text: &str| read(text).settings.transition;
+        assert_eq!(transition("竖版，加转场").as_deref(), Some(CROSS));
+        assert_eq!(
+            transition("用闪白").as_deref(),
+            Some("concat.flash-transition")
+        );
+        assert_eq!(
+            transition("30 seconds, fade to black between shots").as_deref(),
+            Some("concat.fade-black")
+        );
+        // "推" alone means more than a transition; beside "转场" it is one.
+        assert_eq!(transition("推近一点"), None);
+        assert_eq!(transition("推的转场").as_deref(), Some("concat.push"));
+        let zoom = read("zoom transitions, fast").settings;
+        assert_eq!(zoom.transition.as_deref(), Some("concat.zoom-transition"));
+        assert_eq!(zoom.pace, Pace::Fast);
+        assert_eq!(understand("不要转场", &zoom, &[]).settings.transition, None);
+
+        // A narration to the end, its words read for nothing else.
+        let story = read("竖版，叠化转场，旁白：今天我们去京都，快乐的一天。");
+        assert_eq!(
+            story.settings.narration.as_deref(),
+            Some("今天我们去京都，快乐的一天。")
+        );
+        assert_eq!(story.settings.pace, Pace::Steady, "快乐 is no pace");
+        assert_eq!(story.settings.shape, Shape::Vertical);
+        assert_eq!(story.settings.transition.as_deref(), Some(CROSS));
+        assert!(story.heard && story.cannot.is_empty(), "{story:?}");
+        // Quoted, with settings after it; in English.
+        let quoted = read("配音“Autumn in Kyoto.” 20 秒");
+        assert_eq!(
+            quoted.settings.narration.as_deref(),
+            Some("Autumn in Kyoto.")
+        );
+        assert_eq!(quoted.settings.seconds, Some(20.0));
+        assert_eq!(
+            read("narration: The leaves turn red in Kyoto.")
+                .settings
+                .narration
+                .as_deref(),
+            Some("The leaves turn red in Kyoto.")
+        );
+        // A voice with no words is an agent's to write.
+        let voice = read("加配音");
+        assert!(!voice.heard && voice.settings.narration.is_none());
+        assert_eq!(voice.cannot, ["配音"]);
+
+        // The narration read for the last cut is kept while its words
+        // stay, and forgotten when they change or it is taken off.
+        let mut kept = story.settings.clone();
+        kept.narration_media = Some("m9".to_owned());
+        assert_eq!(
+            understand("再快一点", &kept, &[])
+                .settings
+                .narration_media
+                .as_deref(),
+            Some("m9")
+        );
+        assert_eq!(
+            understand("旁白：换一句。", &kept, &[])
+                .settings
+                .narration_media,
+            None
+        );
+        let off = understand("去掉旁白", &kept, &[]).settings;
+        assert_eq!((off.narration, off.narration_media), (None, None));
+    }
+
+    /// A narration Concat read is in the bin as a sound, and no song.
+    #[test]
+    fn a_narration_in_the_bin_is_no_song() {
+        let summary = json!({ "media": [
+            { "id": "m1", "name": "speech-system_default-1765.wav", "kind": "audio", "duration": 4.0, "path": "/p/audio/speech-system_default-1765.wav" },
+            { "id": "m2", "name": "beat.m4a", "kind": "audio", "duration": 30.0, "path": "/p/beat.m4a" },
+        ] });
+        let (_, songs) = bin(&summary);
+        assert_eq!(
+            songs
+                .iter()
+                .map(|song| song.id.as_str())
+                .collect::<Vec<_>>(),
+            ["m2"]
+        );
     }
 
     #[test]

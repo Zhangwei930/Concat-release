@@ -568,6 +568,12 @@ fn quick_reply(made: &Value) -> (String, bool) {
     if let Some(title) = made["title"].as_str() {
         parts.push(tf("ask.quickTitle", &[&title]));
     }
+    if let Some(transition) = made["transition"].as_str() {
+        parts.push(tf("ask.quickTransition", &[&transition]));
+    }
+    if let Some(narration) = made["narration"].as_f64() {
+        parts.push(tf("ask.quickNarration", &[&format!("{narration:.0}")]));
+    }
     let name = made["timeline"]["name"].as_str().unwrap_or_default();
     let mut reply = tf("ask.quickMade", &[&name, &parts.join(&t("ask.quickJoin"))]);
     if !cannot.is_empty() {
@@ -622,6 +628,7 @@ mod tests {
             "made": true, "timeline": { "id": "tl9", "name": "Quick cut 2" },
             "seconds": 20.0, "shots": 20, "song": "beat.m4a", "onBeat": true,
             "shape": "vertical", "look": "Mono", "title": "Summer", "cannot": ["captions"],
+            "transition": "Dissolve", "narration": 7.6,
         }));
         assert!(!failed);
         for part in [
@@ -630,6 +637,8 @@ mod tests {
             "beat.m4a",
             "Mono",
             "Summer",
+            "Dissolve",
+            "8",
             "captions",
         ] {
             assert!(said.contains(part), "{part} in {said}");
