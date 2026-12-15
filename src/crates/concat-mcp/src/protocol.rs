@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
-use crate::tools::{Context, Toolbox};
+use crate::tools::{Context, Outcome, Toolbox};
 
 /// The newest protocol, served without a handshake.
 pub const MODERN: &str = "2026-07-28";
@@ -45,6 +45,15 @@ const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 /// Names the agent this server's calls are made for, over what its client
 /// calls itself: what the window shows its cursor by.
 pub const AGENT_ENV: &str = "CONCAT_AGENT_NAME";
+
+/// The project to have open before the agent's first call: a folder, as
+/// `project_open` takes it. The window sets it when it asks an agent to
+/// edit the project on its screen, and hands the agent the project's
+/// summary with the request (see [`crate::summary_through_window`]), so the
+/// agent's first call can be the edit. The summary is not put in the
+/// instructions: a client may cut those short, and half a timeline is
+/// worse than none.
+pub const OPEN_ENV: &str = "CONCAT_MCP_OPEN";
 
 /// The name a client is shown by, from what it calls itself: the agents
 /// people know by name are called by it ("codex-mcp-client" is Codex,
@@ -104,7 +113,7 @@ mod code {
 }
 
 /// What the agent is told about this server, once, when it connects.
-const INSTRUCTIONS: &str = "Concat is a video editor; these tools edit its projects. A project is a folder: open one (project_open) or make one (project_create), then pass its folder as `path` to every other tool. Read timeline_read for the ids of lanes (tracks), clips and media. Times and durations are seconds on the timeline; positions within a clip (keyframes) are fractions from 0 to 1; sizes and offsets of titles and pictures are fractions of the frame. Every edit is one undoable step (edit_undo); edit_apply with a batch command makes several into one. Edits live in memory until project_save. To render, export_start then export_wait. preview_frame shows the frame at a time. A refused edit says why in the window's words and changes nothing. When this server goes through the Concat window, concat_version's `live` names the projects open on its screen: open one with project_open and every edit shows there as it is made. Captions for what someone says must meet the mouth, in every video: never time them by guess, by reading the picture, or from captions burned into the footage. Hear the clip with captions_transcribe (a transcriber from models_list; models_download it once if none is downloaded), correct the words it got wrong, and lay them with captions_place, so each caption's times are the speech's own. Footage that already carries burned-in captions out of step is covered where they sit before the heard ones go on.";
+const INSTRUCTIONS: &str = "Concat is a video editor; these tools edit its projects. A project is a folder: open one (project_open) or make one (project_create), then pass its folder as `path` to every other tool. project_open and timeline_read give the whole project: the ids of lanes (tracks), clips and media. After that, each edit returns only what it changed - `created` (every new clip, with its id), `updated` (clips as they now are), `removed` (ids), `media` and `tracks` when they changed, and the timeline's `duration` - so read the timeline again only to see all of it. Times and durations are seconds on the timeline; positions within a clip (keyframes) are fractions from 0 to 1; sizes and offsets of titles and pictures are fractions of the frame. Every edit is one undoable step (edit_undo); edit_apply with a batch command makes several into one. Edits live in memory until project_save. To render, export_start then export_wait. preview_frame shows the frame at a time. A refused edit says why in the window's words and changes nothing. When this server goes through the Concat window, concat_version's `live` names the projects open on its screen: open one with project_open and every edit shows there as it is made. Captions for what someone says must meet the mouth, in every video: never time them by guess, by reading the picture, or from captions burned into the footage. Hear the clip with captions_transcribe (a transcriber from models_list; models_download it once if none is downloaded), correct the words it got wrong, and lay them with captions_place, so each caption's times are the speech's own. Footage that already carries burned-in captions out of step is covered where they sit before the heard ones go on.";
 
 /// The server's name and version, as `serverInfo`.
 fn server_info() -> Value {
@@ -187,12 +196,17 @@ pub fn serve(
     if named.is_some() {
         backend.set_agent(named.clone());
     }
+    let instructions = match std::env::var(OPEN_ENV).ok().filter(|path| !path.is_empty()) {
+        Some(path) => opened(&toolbox, backend.as_mut(), &path),
+        None => INSTRUCTIONS.to_owned(),
+    };
     let mut server = Server {
         toolbox,
         output: output.clone(),
         cancels,
         fixed: named.is_some(),
         agent: named,
+        instructions,
     };
     for incoming in queue {
         server.handle(incoming, backend.as_mut());
@@ -356,6 +370,40 @@ struct Server {
     /// outright ([`AGENT_ENV`]) rather than learnt from the client.
     agent: Option<String>,
     fixed: bool,
+    /// What the agent is told at the handshake: [`INSTRUCTIONS`], and the
+    /// project [`OPEN_ENV`] had opened, when there is one.
+    instructions: String,
+}
+
+/// The instructions, with the project at `path` opened for the agent; or
+/// with why it could not be, so the agent opens it itself and hears the
+/// same refusal.
+fn opened(toolbox: &Toolbox, backend: &mut dyn Backend, path: &str) -> String {
+    let cancelled = AtomicBool::new(false);
+    let context = Context {
+        backend,
+        cancelled: &cancelled,
+        progress: None,
+    };
+    let outcome = toolbox.call("project_open", json!({ "path": path }), context);
+    match outcome {
+        Some(Outcome {
+            is_error: false, ..
+        }) => format!(
+            "{INSTRUCTIONS}\n\nThe project `{path}` is open already: edit it without project_open."
+        ),
+        Some(outcome) => {
+            let why = outcome
+                .content
+                .first()
+                .and_then(|block| block["text"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            eprintln!("concat mcp: could not open {path}: {why}");
+            format!("{INSTRUCTIONS}\n\nOpening `{path}` for you did not work: {why}")
+        }
+        None => INSTRUCTIONS.to_owned(),
+    }
 }
 
 impl Server {
@@ -437,7 +485,7 @@ impl Server {
                         "protocolVersion": version,
                         "capabilities": capabilities(),
                         "serverInfo": server_info(),
-                        "instructions": INSTRUCTIONS,
+                        "instructions": self.instructions,
                     }),
                     params,
                 )
@@ -446,7 +494,7 @@ impl Server {
                 let mut result = json!({
                     "supportedVersions": supported(),
                     "capabilities": capabilities(),
-                    "instructions": INSTRUCTIONS,
+                    "instructions": self.instructions,
                 });
                 let mut meta = Map::new();
                 meta.insert(META_SERVER.to_owned(), server_info());

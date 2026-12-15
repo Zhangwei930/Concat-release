@@ -14,6 +14,7 @@
 //! The panes move here one at a time from the window's controller; the
 //! export sheet is the first, and the shape the rest follow.
 
+pub mod ask;
 pub mod captions;
 pub mod export;
 pub mod media_bin;
@@ -32,6 +33,8 @@ pub mod voiceover;
 /// One thing that happened, to one pane.
 #[derive(Debug)]
 pub enum Msg {
+    /// To the Ask AI card.
+    Ask(ask::AskMsg),
     /// To the export sheet.
     Export(export::ExportMsg),
     /// To the settings sheet.

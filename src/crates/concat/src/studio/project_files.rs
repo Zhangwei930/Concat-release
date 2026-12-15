@@ -521,6 +521,11 @@ impl Studio {
             self.note_activity(activity);
         }
         match msg {
+            crate::panes::Msg::Ask(msg) => {
+                let mut pane = std::mem::take(&mut self.ask);
+                pane.update(msg, self);
+                self.ask = pane;
+            }
             crate::panes::Msg::Export(msg) => {
                 let mut pane = std::mem::take(&mut self.export);
                 pane.update(msg, self);

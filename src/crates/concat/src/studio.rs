@@ -1028,7 +1028,8 @@ same_with_models! {
     same_transition_choice: crate::ui::TransitionChoiceData => options, values;
     same_key_row: crate::ui::KeyRowData => keys;
     same_export: crate::ui::ExportData => resolutions, rates, rate_details;
-    same_settings: crate::ui::SettingsData => shortcuts;
+    same_settings: crate::ui::SettingsData => shortcuts, ai_apps;
+    same_ask: crate::ui::AskData => turns;
     same_relink: crate::ui::RelinkData => items;
     same_start: crate::ui::StartData => rate_options;
     same_captions: crate::ui::CaptionsSheetData => sources;
@@ -1126,6 +1127,8 @@ pub struct Studio {
     // ── the sheets and menus ──
     pub export: crate::panes::export::ExportPane,
     pub settings: crate::panes::settings::SettingsPane,
+    /// The Ask AI card, and the agent at work through it.
+    pub ask: crate::panes::ask::AskPane,
     pub relink: crate::panes::relink::RelinkPane,
     /// The notice that part of the project cannot be shown, held back while
     /// the relink dialog the same open raised is up; raised when it closes.
@@ -3004,6 +3007,7 @@ impl Studio {
             monitor: crate::panes::monitor::MonitorPane::default(),
             export: Default::default(),
             settings: crate::panes::settings::SettingsPane::default(),
+            ask: crate::panes::ask::AskPane::default(),
             relink: crate::panes::relink::RelinkPane::default(),
             unread_pending: None,
             confirm: None,

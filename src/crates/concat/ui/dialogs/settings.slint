@@ -64,6 +64,22 @@ export struct ShortcutData {
     custom: bool,
 }
 
+/// One AI app on the Automation page, and where it stands with this Concat.
+export struct AiAppData {
+    /// the app's own name: "Claude Code", "Claude", "Codex (ChatGPT)"
+    name: string,
+    /// "Connected", "Not connected", "Not installed", or why the last
+    /// press did not take
+    status: string,
+    /// 0 not installed, 1 not connected, 2 connected, 3 connected to
+    /// another copy of Concat
+    state: int,
+    /// connecting or disconnecting it now: its button waits
+    busy: bool,
+    /// the status is why the last press failed
+    failed: bool,
+}
+
 export struct SettingsData {
     open: bool,
     /// 0 General, 1 Appearance, 2 Transcriber, 3 Speech, 4 Remote, 5 About,
@@ -98,6 +114,9 @@ export struct SettingsData {
     download-source: int,
     /// the base URL of a custom source
     download-base: string,
+    /// the AI apps that can be connected in one press, as rows; empty
+    /// where none can be (a phone)
+    ai-apps: [AiAppData],
     /// the Concat API served on a socket while the window is open
     server-enabled: bool,
     /// the two halves of "127.0.0.1:7420", as typed: what is applied
@@ -654,6 +673,75 @@ component ShortcutRow inherits Rectangle {
     }
 }
 
+// An AI app on the Automation page: a dot that is green while the app
+// can edit here, its name, where it stands, and the one button that
+// changes that. One button, because each state has one thing to do next:
+// get the app, connect it, point it at this Concat, or let it go.
+component AiAppRow inherits Rectangle {
+    in property <AiAppData> app;
+    callback pressed();
+
+    border-radius: Theme.r;
+    border-width: 1px;
+    border-color: root.app.state == 2 ? Theme.accent : Theme.line;
+    background: root.app.state == 2 ? Theme.accent-soft : Theme.raised;
+
+    animate background, border-color { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: self.width / 2;
+                background: root.app.state == 2 ? Theme.green
+                    : root.app.state == 3 ? Theme.warn
+                    : Theme.fg-dim;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.app.name;
+                color: Theme.fg;
+                font-size: Theme.fs;
+                font-weight: Theme.weight-title;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.app.status;
+                color: root.app.failed ? Theme.danger : Theme.fg-muted;
+                font-size: Theme.fs-prose;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                label: root.app.busy ? I18n.t("settings.aiWorking")
+                    : root.app.state == 0 ? I18n.t("settings.aiGet")
+                    : root.app.state == 2 ? I18n.t("settings.aiDisconnect")
+                    : root.app.state == 3 ? I18n.t("settings.aiUseThis")
+                    : I18n.t("settings.aiConnect");
+                primary: !root.app.busy && (root.app.state == 1 || root.app.state == 3);
+                ghost: root.app.busy || root.app.state == 0 || root.app.state == 2;
+                enabled: !root.app.busy;
+                clicked => { root.pressed(); }
+            }
+        }
+    }
+}
+
 export component SettingsDialog inherits Sheet {
     in property <SettingsData> data;
     in property <[ModelData]> transcribers;
@@ -702,6 +790,8 @@ export component SettingsDialog inherits Sheet {
     callback magnetic-changed(on: bool);
     callback download-source-changed(index: int);
     callback download-base-edited(text: string);
+    /// The button on an AI app's row, by its index in `data.ai-apps`.
+    callback ai-app-pressed(index: int);
     callback server-enabled-changed(on: bool);
     callback server-host-edited(text: string);
     callback server-port-edited(port: int);
@@ -1390,9 +1480,24 @@ export component SettingsDialog inherits Sheet {
             // putting a script on another machine, and the page says
             // plainly when the address it is given reaches past this one.
             if root.data.tab == 4: VerticalLayout {
-                DialogSection {
+                // The AI apps first: connecting one is what most people
+                // come to this page for, and a press here does all of it,
+                // the switch below included.
+                if root.data.ai-apps.length > 0: DialogSection {
                     ruled: false;
                     first: true;
+                    title: I18n.t("settings.connectAi");
+                    hint: I18n.t("settings.connectAiHint");
+
+                    for app[index] in root.data.ai-apps: AiAppRow {
+                        app: app;
+                        pressed => { root.ai-app-pressed(index); }
+                    }
+                }
+
+                DialogSection {
+                    ruled: false;
+                    first: root.data.ai-apps.length == 0;
                     title: I18n.t("settings.scriptsAndApps");
                     hint: I18n.t("settings.servesConcatApiWhile");
                     switchable: true;
