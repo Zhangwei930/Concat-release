@@ -305,6 +305,44 @@ fn linear() -> KeyEase {
     LINEAR
 }
 
+/// A clip that speaks, for `duckClip`: where in its file it is speech,
+/// `[start, end]` in seconds.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpokenClip {
+    /// The clip.
+    pub clip_id: String,
+    /// Where its file is speech.
+    pub speech: Vec<[f64; 2]>,
+}
+
+/// The longest silence `removePauses` leaves as it is, in seconds.
+pub const PAUSE_LONGEST: f64 = 0.5;
+/// What `removePauses` keeps of a silence it shortens, either side of the
+/// words, in seconds.
+pub const PAUSE_KEEP: f64 = 0.15;
+/// A ducked sound's volume under speech, as a share of its own.
+pub const DUCK_LEVEL: f64 = 0.25;
+/// How long a ducked sound takes to go down and come up, in seconds.
+pub const DUCK_FADE: f64 = 0.25;
+
+fn pause_longest() -> f64 {
+    PAUSE_LONGEST
+}
+
+fn pause_keep() -> f64 {
+    PAUSE_KEEP
+}
+
+fn duck_level() -> f64 {
+    DUCK_LEVEL
+}
+
+fn duck_fade() -> f64 {
+    DUCK_FADE
+}
+
 fn one() -> f64 {
     1.0
 }
@@ -2149,6 +2187,39 @@ pub enum Command {
         #[serde(default)]
         ripple: bool,
     },
+    /// The silences of a clip's speech taken out: each longer than
+    /// `longest` seconds cut to `keep` either side of the words, and each
+    /// filler however short. `speech` and `fillers` are `[start, end]`
+    /// spans of seconds into the clip's file: `media.speech`'s spans (its
+    /// `loud` ones with them, which are never silence), and the words a
+    /// verbatim `captions.transcribe` marks as fillers. Each cut closes up
+    /// the clip's lane, the sound detached from it, and every lane when
+    /// the timeline's lanes follow its main lane; captions heard in it
+    /// stay on their words. One step to undo.
+    RemovePauses {
+        clip_id: String,
+        speech: Vec<[f64; 2]>,
+        #[serde(default)]
+        fillers: Vec<[f64; 2]>,
+        #[serde(default = "pause_longest")]
+        longest: f64,
+        #[serde(default = "pause_keep")]
+        keep: f64,
+    },
+    /// A clip's sound - a song, a video's own - keyed down to `level` of
+    /// its volume while any of `voices` speaks over it, over `fade`
+    /// seconds before the words, and back up over `fade` after; gaps too
+    /// short to come up in stay down. Each voice is a clip and the spans
+    /// of seconds into its file that `media.speech` heard as speech. Any
+    /// volume keys the clip had are replaced.
+    DuckClip {
+        clip_id: String,
+        voices: Vec<SpokenClip>,
+        #[serde(default = "duck_level")]
+        level: f64,
+        #[serde(default = "duck_fade")]
+        fade: f64,
+    },
     UpdateClip {
         clip_id: String,
         patch: ClipPatch,
@@ -2311,6 +2382,21 @@ fn floored_distance(seconds: impl std::borrow::Borrow<f64>, what: &str) -> Resul
 fn distance(seconds: f64, what: &str) -> Result<TickDur, String> {
     TickDur::from_display_seconds(finite(seconds, what)?)
         .ok_or_else(|| format!("{what} is out of range"))
+}
+
+/// `[start, end]` spans of seconds as spans of ticks; one that ends
+/// before it starts is refused.
+fn spans(given: &[[f64; 2]], what: &str) -> Result<Vec<(Tick, Tick)>, String> {
+    given
+        .iter()
+        .map(|[a, b]| {
+            let (a, b) = (floored(a, what)?, floored(b, what)?);
+            if b < a {
+                return Err(format!("a span of {what} ends before it starts"));
+            }
+            Ok((a, b))
+        })
+        .collect()
 }
 
 /// A length in seconds, which must be more than nothing.
@@ -3087,6 +3173,33 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
         W::RemoveClips { clip_ids, ripple } => D::RemoveClips {
             items: ids(clip_ids)?,
             ripple: *ripple,
+        },
+        W::RemovePauses {
+            clip_id,
+            speech,
+            fillers,
+            longest,
+            keep,
+        } => D::RemovePauses {
+            item: id(clip_id)?,
+            speech: spans(speech, "speech")?,
+            fillers: spans(fillers, "fillers")?,
+            longest: floored_distance(longest, "longest")?,
+            keep: floored_distance(keep, "keep")?,
+        },
+        W::DuckClip {
+            clip_id,
+            voices,
+            level,
+            fade,
+        } => D::DuckClip {
+            item: id(clip_id)?,
+            voices: voices
+                .iter()
+                .map(|voice| Ok((id(&voice.clip_id)?, spans(&voice.speech, "speech")?)))
+                .collect::<Result<_, String>>()?,
+            level: finite(*level, "level")?.clamp(0.0, 1.0),
+            fade: floored_distance(fade, "fade")?,
         },
         W::UpdateClip { clip_id, patch: p } => {
             let (item_id, it) = item(model, clip_id)?;

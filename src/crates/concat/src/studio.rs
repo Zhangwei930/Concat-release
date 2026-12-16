@@ -90,6 +90,7 @@ mod speech;
 #[cfg(test)]
 mod speed_curve_tests;
 mod stage;
+mod talk;
 mod text;
 mod toast;
 pub use toast::ToastState;
@@ -1079,6 +1080,8 @@ pub struct Studio {
     pub beats: HashMap<String, Arc<concat_speech::beats::Beats>>,
     pub beats_pending: HashSet<String>,
     pub beats_failed: HashSet<String>,
+    /// Audio › Pauses and Duck under speech; see `studio::talk`.
+    pub(crate) talk: talk::Talk,
     /// Filmstrips by media id: the picture, how many frames are in it, one
     /// frame's width and the strip's height, in the picture's own pixels.
     pub strips: HashMap<String, Strip>,
@@ -2021,6 +2024,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::ConsolidateClips { .. } => "Merge into one clip",
         Command::RemoveClips { ripple: true, .. } => "Ripple delete",
         Command::RemoveClips { .. } => "Delete",
+        Command::RemovePauses { .. } => "Remove pauses",
+        Command::DuckClip { .. } => "Duck under speech",
         Command::UpdateClip { .. } => "Change clip",
         Command::StyleTextRange { .. } => "Style text",
         Command::ClearTextStyles { .. } => "Clear text styles",
@@ -2986,6 +2991,7 @@ impl Studio {
             beats: HashMap::new(),
             beats_pending: HashSet::new(),
             beats_failed: HashSet::new(),
+            talk: talk::Talk::default(),
             strips: HashMap::new(),
             windows: HashMap::new(),
             art_pending: HashSet::new(),

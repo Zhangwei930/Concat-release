@@ -567,9 +567,150 @@ fn give_length(words: &mut [Word], speech: &[(f64, f64)]) {
     }
 }
 
+/// Which of `words` are fillers: the sounds a speaker makes while finding
+/// the next word - "um", "uh", "嗯", "呃" - not words of what is said, so
+/// that cutting them out leaves the sentence whole.
+///
+/// "嗯", "呃" and the English ones are fillers wherever they stand. "啊",
+/// "哦", "额" and their like are words as often as not ("好啊", "额头"),
+/// so they are fillers only as a word of their own at the start of a
+/// clause, set off by the punctuation after them: "啊，我们".
+/// "那个" and "就是" say something as often as they fill, and are left.
+pub fn fillers(words: &[Word]) -> Vec<bool> {
+    words
+        .iter()
+        .enumerate()
+        .map(|(index, word)| {
+            let bare: String = word
+                .text
+                .trim()
+                .trim_matches(|c: char| c.is_ascii_punctuation() || is_mark(c))
+                .to_lowercase();
+            if bare.is_empty() {
+                return false;
+            }
+            if always_filler(&bare) {
+                return true;
+            }
+            let starts_clause = index == 0
+                || words[index - 1]
+                    .text
+                    .trim_end()
+                    .ends_with(|c: char| c.is_ascii_punctuation() || is_mark(c));
+            let set_off = word
+                .text
+                .trim_end()
+                .ends_with(|c: char| c.is_ascii_punctuation() || is_mark(c))
+                || index + 1 == words.len();
+            starts_clause && set_off && bare.chars().all(|c| "啊哦噢额唔呣诶欸".contains(c))
+        })
+        .collect()
+}
+
+/// A filler wherever it stands: "嗯" and "呃", however many times over,
+/// and "um", "uh", "hmm", "er" and "ah" however long drawn out.
+fn always_filler(bare: &str) -> bool {
+    if bare.chars().all(|c| c == '嗯' || c == '呃') {
+        return true;
+    }
+    if !bare.chars().all(|c| c.is_ascii_lowercase()) || bare.len() < 2 {
+        return false;
+    }
+    // The letters in order, each held as long as the speaker likes.
+    let squeezed: String = {
+        let mut out = String::new();
+        for c in bare.chars() {
+            if !out.ends_with(c) {
+                out.push(c);
+            }
+        }
+        out
+    };
+    matches!(
+        squeezed.as_str(),
+        "um" | "uh" | "uhm" | "hm" | "m" | "mhm" | "er" | "erm" | "ah" | "eh"
+    )
+}
+
+/// Punctuation outside ASCII: the full-width marks Chinese and Japanese
+/// are written with, the ellipsis and the dashes.
+fn is_mark(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '、'
+            | '？'
+            | '！'
+            | '：'
+            | '；'
+            | '…'
+            | '—'
+            | '–'
+            | '「'
+            | '」'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '～'
+            | '·'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spoken_words(texts: &[&str]) -> Vec<Word> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| Word {
+                start: index as f64,
+                end: index as f64 + 0.5,
+                text: (*text).to_owned(),
+                confidence: 1.0,
+                keyword: false,
+            })
+            .collect()
+    }
+
+    /// "嗯" and "呃" and the English sounds are fillers wherever they
+    /// stand, with their punctuation and however drawn out; a word that
+    /// only starts like one is not.
+    #[test]
+    fn fillers_are_the_sounds_not_the_words() {
+        let words = spoken_words(&[
+            "Um,", "so", "uhh", "the", "plan,", "hmm...", "is", "umbrella", "Er,", "ah",
+        ]);
+        assert_eq!(
+            fillers(&words),
+            [
+                true, false, true, false, false, true, false, false, true, true
+            ]
+        );
+        let words = spoken_words(&["嗯，", "我", "们", "呃", "今", "天", "嗯嗯。"]);
+        assert_eq!(
+            fillers(&words),
+            [true, false, false, true, false, false, true]
+        );
+    }
+
+    /// "啊" and its like are fillers only at the start of a clause, set
+    /// off by their own punctuation: not the "啊" that ends "好啊", nor
+    /// the "额" of "额头".
+    #[test]
+    fn a_word_that_is_sometimes_a_filler_is_one_only_set_off_at_a_clause_start() {
+        let words = spoken_words(&["啊，", "我", "们", "好", "啊。", "额", "头。", "哦，", "对"]);
+        assert_eq!(
+            fillers(&words),
+            [true, false, false, false, false, false, false, true, false]
+        );
+    }
 
     /// A line whisper timed at one instant - "只有三个人。" at 13.6 s, after
     /// "我们" ended at 13.05 s and before "后来" at 14.63 s - is given the

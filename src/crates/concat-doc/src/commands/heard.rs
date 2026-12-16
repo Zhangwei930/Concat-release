@@ -67,7 +67,7 @@ pub(crate) fn heard_at(
 }
 
 /// The clip's time map, when it cuts a file.
-fn map_of(item: &Item) -> Option<&TimeMap> {
+pub(crate) fn map_of(item: &Item) -> Option<&TimeMap> {
     match &item.content {
         Content::Media(cut) => Some(&cut.time),
         _ => None,
@@ -81,7 +81,7 @@ fn content_at(clip: &Item, t: i64) -> f64 {
 }
 
 /// The timeline tick at which a clip shows content tick `c`.
-fn timeline_at(clip: &Item, c: f64) -> f64 {
+pub(crate) fn timeline_at(clip: &Item, c: f64) -> f64 {
     clip.start.get() as f64 + (c - clip.offset.get() as f64)
 }
 
@@ -126,7 +126,7 @@ fn source(map: &TimeMap, c: f64) -> Option<f64> {
 
 /// The content tick at which a map plays source tick `s`: the inverse of
 /// [`source`], past a keyed map's keys at the pace of its end stretch.
-fn content_of(map: &TimeMap, s: f64) -> Option<f64> {
+pub(crate) fn content_of(map: &TimeMap, s: f64) -> Option<f64> {
     match map {
         TimeMap::Linear { src_in, speed } => {
             Some((s - src_in.get() as f64) * f64::from(speed.den()) / f64::from(speed.num()))
@@ -270,7 +270,7 @@ fn reach(m: &Model, id: ItemId, clip: &Item) -> Option<(i64, i64)> {
 }
 
 /// The source a clip's window shows, low end first.
-fn shown(clip: &Item) -> Option<(f64, f64)> {
+pub(crate) fn shown(clip: &Item) -> Option<(f64, f64)> {
     let map = map_of(clip)?;
     let a = source(map, clip.offset.get() as f64)?;
     let b = source(map, clip.offset.get() as f64 + clip.len.get() as f64)?;

@@ -3579,3 +3579,103 @@ export component BeatsPanel inherits VerticalLayout {
         }
     }
 }
+
+/// What a talk to camera needs, under a sound clip's beats: its pauses
+/// taken out - the silences between what is said cut short, and "um" and
+/// "嗯" with them when asked - and the clip turned down wherever someone
+/// else speaks over it. Each is a button: the sound is heard in the
+/// background, and the edit is one step to undo.
+export component TalkPanel inherits VerticalLayout {
+    /// How much of a pause is kept: 0 tight, 1 natural, 2 loose.
+    in property <int> pace;
+    /// Fillers are cut too.
+    in property <bool> fillers;
+    /// A transcriber is on this machine, which hearing fillers takes.
+    in property <bool> fillers-ready;
+    /// How far down under speech: 0 a little, 1 half, 2 a lot.
+    in property <int> duck;
+    /// What is being heard: 0 nothing, 1 the pauses, 2 the voices.
+    in property <int> busy;
+
+    callback pace-changed(index: int);
+    callback fillers-changed(on: bool);
+    callback remove-pauses();
+    callback duck-changed(index: int);
+    callback duck-under-speech();
+
+    Section {
+        SectionHeader { title: I18n.t("talk.pausesTitle"); }
+        SectionBody {
+            Note { text: I18n.t("talk.pausesNote"); }
+            Subhead { title: I18n.t("talk.pace"); }
+            HorizontalLayout {
+                padding-left: Theme.pad;
+                padding-right: Theme.pad;
+                SegmentedControl {
+                    options: [
+                        I18n.t("talk.paceTight"),
+                        I18n.t("talk.paceNatural"),
+                        I18n.t("talk.paceLoose"),
+                    ];
+                    property <int> shown: root.pace;
+                    current: self.shown;
+                    changed shown => { self.current = self.shown; }
+                    changed(index) => { root.pace-changed(index); }
+                }
+            }
+            SwitchRow {
+                label: I18n.t("talk.fillers");
+                checked: root.fillers;
+                toggled(on) => { root.fillers-changed(on); }
+            }
+            if root.fillers && !root.fillers-ready: Note {
+                text: I18n.t("talk.fillersNeedModel");
+            }
+            HorizontalLayout {
+                padding-left: Theme.pad;
+                padding-right: Theme.pad;
+                padding-top: 6px;
+                Button {
+                    label: root.busy == 1 ? I18n.t("talk.listening") : I18n.t("talk.removePauses");
+                    block: true;
+                    enabled: root.busy == 0 && (!root.fillers || root.fillers-ready);
+                    clicked => { root.remove-pauses(); }
+                }
+            }
+        }
+    }
+
+    Section {
+        SectionHeader { title: I18n.t("talk.duckTitle"); }
+        SectionBody {
+            Note { text: I18n.t("talk.duckNote"); }
+            Subhead { title: I18n.t("talk.duckLevel"); }
+            HorizontalLayout {
+                padding-left: Theme.pad;
+                padding-right: Theme.pad;
+                SegmentedControl {
+                    options: [
+                        I18n.t("talk.duckLight"),
+                        I18n.t("talk.duckHalf"),
+                        I18n.t("talk.duckStrong"),
+                    ];
+                    property <int> shown: root.duck;
+                    current: self.shown;
+                    changed shown => { self.current = self.shown; }
+                    changed(index) => { root.duck-changed(index); }
+                }
+            }
+            HorizontalLayout {
+                padding-left: Theme.pad;
+                padding-right: Theme.pad;
+                padding-top: 6px;
+                Button {
+                    label: root.busy == 2 ? I18n.t("talk.listening") : I18n.t("talk.duck");
+                    block: true;
+                    enabled: root.busy == 0;
+                    clicked => { root.duck-under-speech(); }
+                }
+            }
+        }
+    }
+}

@@ -873,3 +873,143 @@ fn a_quick_cut_of_pictures_takes_transitions_and_reads_its_narration() {
     );
     agent.end();
 }
+
+/// `seconds` of a 220 Hz tone at a quarter of full scale, as a 16-bit
+/// mono WAV: a song with no one singing in it.
+fn tone_wav(path: &Path, seconds: f64) {
+    let rate = 44_100u32;
+    let samples: Vec<i16> = (0..(seconds * f64::from(rate)) as usize)
+        .map(|n| {
+            let t = n as f64 / f64::from(rate);
+            (0.25 * (std::f64::consts::TAU * 220.0 * t).sin() * f64::from(i16::MAX)) as i16
+        })
+        .collect();
+    let data = (samples.len() * 2) as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, out).expect("the tone");
+}
+
+/// A reading with its pauses taken out, and a song under it turned down
+/// where the words are: each in one call, one step to undo. A clip no
+/// one speaks in has no pauses to cut, and fillers want a transcriber.
+#[test]
+fn a_talk_loses_its_pauses_and_the_song_goes_down_under_the_words() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let home = scratch.path();
+    let talk_file = home.join("talk.flac");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../concat-speech/voices/mark-f-smith.flac"
+        ),
+        &talk_file,
+    )
+    .expect("the reading");
+    let song_file = home.join("song.wav");
+    tone_wav(&song_file, 12.0);
+    let mut agent = Agent::spawn(home, "headless", &[]);
+    agent.ask(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "1" },
+        }),
+    );
+    agent.tool(
+        "project_create",
+        json!({ "location": home.to_string_lossy(), "name": "Talk" }),
+    );
+    let path = home.join("Talk").to_string_lossy().into_owned();
+    let place = |agent: &mut Agent, file: &Path| -> String {
+        let imported = agent.tool(
+            "media_import",
+            json!({ "path": path, "file": file.to_string_lossy() }),
+        );
+        let media = imported["structuredContent"]["createdId"].clone();
+        let placed = agent.tool(
+            "edit_apply",
+            json!({ "path": path, "command": { "op": "addClipAtFirstFree", "mediaId": media, "start": 0.0 } }),
+        );
+        placed["structuredContent"]["createdId"]
+            .as_str()
+            .expect("placed")
+            .to_owned()
+    };
+    let talk = place(&mut agent, &talk_file);
+    let song = place(&mut agent, &song_file);
+
+    let read = |agent: &mut Agent| -> Vec<Value> {
+        agent.tool("timeline_read", json!({ "path": path }))["structuredContent"]["timeline"]
+            ["clips"]
+            .as_array()
+            .expect("clips")
+            .clone()
+    };
+    let lane_of_talk = read(&mut agent)
+        .iter()
+        .find(|clip| clip["id"] == talk.as_str())
+        .expect("the talk")["track"]
+        .clone();
+
+    let cut = agent.tool(
+        "pauses_remove",
+        json!({ "path": path, "clipId": talk, "longest": 0.2, "keep": 0.05 }),
+    );
+    let removed = &cut["structuredContent"]["removed"];
+    assert!(removed["pauses"].as_u64().unwrap_or(0) >= 1, "{cut}");
+    let seconds = removed["seconds"].as_f64().expect("seconds");
+    assert!(seconds > 0.0, "{cut}");
+    let pieces: Vec<Value> = read(&mut agent)
+        .into_iter()
+        .filter(|clip| clip["track"] == lane_of_talk)
+        .collect();
+    assert!(pieces.len() >= 2, "{pieces:?}");
+    let left: f64 = pieces
+        .iter()
+        .map(|clip| clip["end"].as_f64().unwrap() - clip["start"].as_f64().unwrap())
+        .sum();
+    assert!(
+        (10.0 - seconds - left).abs() < 0.05,
+        "10 s less {seconds} cut is {left}"
+    );
+
+    let ducked = agent.tool("music_duck", json!({ "path": path, "clipId": song }));
+    let said = &ducked["structuredContent"]["ducked"];
+    assert_eq!(
+        said["voices"].as_array().map(Vec::len),
+        Some(pieces.len()),
+        "each piece of the talk speaks: {said}"
+    );
+    assert!(said["keys"].as_u64().unwrap_or(0) >= 2, "{said}");
+
+    let why = refused(
+        &mut agent,
+        "pauses_remove",
+        json!({ "path": path, "clipId": song }),
+    );
+    assert!(why.contains("No one is heard speaking"), "{why}");
+    let why = refused(
+        &mut agent,
+        "pauses_remove",
+        json!({ "path": path, "clipId": pieces[0]["id"], "fillers": true }),
+    );
+    assert!(why.contains("none is downloaded"), "{why}");
+
+    agent.end();
+}

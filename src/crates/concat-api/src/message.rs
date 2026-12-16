@@ -241,6 +241,11 @@ pub enum Request {
         /// absent. An English-only model ignores it.
         #[serde(default)]
         language: Option<String>,
+        /// Hear the words as they were said, "um" and "嗯" among them,
+        /// rather than tidied as captions want them: for finding the
+        /// fillers to cut, which each word marks.
+        #[serde(default)]
+        verbatim: bool,
     },
     /// Puts heard words on the timeline as captions over their clip, each
     /// a title where it was said, its words timed: one undo step. Where
@@ -387,6 +392,25 @@ pub enum Request {
         /// Which of its sound streams, by index; the first when absent.
         #[serde(default)]
         stream: Option<u32>,
+    },
+    /// Where a file's sound is speech, as the voice detector the captions
+    /// are timed by hears it: from `from` seconds to `to` (the whole file
+    /// when absent). With it, the spans beside the speech that are nearly
+    /// as loud: never silence, so never a pause to cut. What a
+    /// `removePauses` edit is given, and a `duckClip` edit's voices.
+    #[serde(rename = "media.speech")]
+    MediaSpeech {
+        /// The file: a video or a sound.
+        file: String,
+        /// Which of its sound streams, by index; the first when absent.
+        #[serde(default)]
+        stream: Option<u32>,
+        /// Seconds into the file to start at; 0 when absent.
+        #[serde(default)]
+        from: Option<f64>,
+        /// Seconds into the file to stop at; its end when absent.
+        #[serde(default)]
+        to: Option<f64>,
     },
     /// Pictures of a file at chosen instants, laid out as one sheet, to
     /// look at what footage shows before cutting it: either at `times`,
@@ -631,6 +655,8 @@ impl Request {
             // `path` is only where the beats are kept, and the listening
             // takes seconds the window's thread would stand still for.
             | Request::MediaBeats { .. }
+            // The same: the listening takes seconds.
+            | Request::MediaSpeech { .. }
             | Request::MediaFrames { .. }
             | Request::ShapesList
             | Request::ModelsList
@@ -923,6 +949,8 @@ pub enum Reply {
     Peaks(PeaksInfo),
     /// [`Request::MediaBeats`].
     Beats(BeatsInfo),
+    /// [`Request::MediaSpeech`].
+    Speech(SpeechInfo),
     /// [`Request::MediaFrames`].
     Frames(FramesInfo),
     /// [`Request::CaptionsList`].
@@ -990,6 +1018,22 @@ pub struct BeatsInfo {
     pub beats: Vec<f64>,
     /// The beats that start a bar: the strongest places to cut.
     pub downbeats: Vec<f64>,
+}
+
+/// Where a file's sound is speech, in seconds into the file, to the
+/// millisecond.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechInfo {
+    /// Where the stretch heard ends: `from` and the length of the sound
+    /// read from there.
+    pub to: f64,
+    /// The spans heard as speech, `[start, end]`, in order.
+    pub speech: Vec<[f64; 2]>,
+    /// The spans beside them nearly as loud: a quiet first word, a
+    /// laugh. Not silence.
+    pub loud: Vec<[f64; 2]>,
 }
 
 /// Pictures of a file, as one sheet.
@@ -1168,6 +1212,11 @@ pub struct CaptionWord {
     /// keyword look.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyword: bool,
+    /// A filler, "um" or "嗯", not a word of what is said: what
+    /// `removePauses` is given to cut. Captions keep it as they keep any
+    /// word.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filler: bool,
 }
 
 /// How captions are laid on screen, over a style's own layout: each field

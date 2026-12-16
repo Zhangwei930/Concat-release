@@ -65,8 +65,8 @@ pub use message::{
     CaptionLayoutInfo, CaptionSegment, CaptionStyleInfo, CaptionWord, CaptionWordInfo,
     CaptionsEdited, ClipBounds, Dirs, Done, EditorView, ErrorCode, Event, ExportSpec, Fill,
     FramesInfo, JobState, JobStatus, ModelInfo, ModelsInfo, PackageInfo, ParamInfo, PeaksInfo,
-    Picture, Reply, Request, Response, SettingsView, ShapeCard, Started, VersionInfo, VoiceItem,
-    Written,
+    Picture, Reply, Request, Response, SettingsView, ShapeCard, SpeechInfo, Started, VersionInfo,
+    VoiceItem, Written,
 };
 
 /// The export sheet's middle quality, and what an export gets when the
@@ -644,8 +644,9 @@ impl Api {
                 clip_id,
                 model,
                 language,
+                verbatim,
             } => Ok(Reply::Started(
-                self.transcribe(&path, &clip_id, model, language)?,
+                self.transcribe(&path, &clip_id, model, language, verbatim)?,
             )),
             Request::CaptionsPlace {
                 path,
@@ -701,6 +702,12 @@ impl Api {
                 }
                 Ok(Reply::Beats(beats(&file, stream, path.as_deref())?))
             }
+            Request::MediaSpeech {
+                file,
+                stream,
+                from,
+                to,
+            } => Ok(Reply::Speech(speech(&self.dirs, &file, stream, from, to)?)),
             Request::MediaFrames {
                 file,
                 times,
@@ -1336,6 +1343,7 @@ impl Api {
         clip_id: &str,
         model: String,
         language: Option<String>,
+        verbatim: bool,
     ) -> Result<Started, ApiError> {
         let (request, project_path) = {
             let session = self.session(path)?;
@@ -1353,6 +1361,7 @@ impl Api {
                     .then_some(language)
                     .flatten(),
                 model_id: model,
+                verbatim,
             };
             (request, session.path().to_owned())
         };
@@ -1397,14 +1406,17 @@ impl Api {
                             end: segment.end,
                             text: segment.text,
                             words: (!segment.words.is_empty()).then(|| {
+                                let fillers = concat_speech::words::fillers(&segment.words);
                                 segment
                                     .words
                                     .into_iter()
-                                    .map(|word| CaptionWord {
+                                    .zip(fillers)
+                                    .map(|(word, filler)| CaptionWord {
                                         start: word.start,
                                         end: word.end,
                                         text: word.text,
                                         keyword: word.keyword,
+                                        filler,
                                     })
                                     .collect()
                             }),
@@ -2172,6 +2184,39 @@ fn beats(file: &str, stream: Option<u32>, project: Option<&str>) -> Result<Beats
         }
     };
     Ok(beats_info(&heard))
+}
+
+/// [`Request::MediaSpeech`]: where `file`'s sound is speech from `from`
+/// to `to`, in seconds into the file.
+fn speech(
+    dirs: &AppDirs,
+    file: &str,
+    stream: Option<u32>,
+    from: Option<f64>,
+    to: Option<f64>,
+) -> Result<SpeechInfo, ApiError> {
+    if !Path::new(file).is_file() {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            format!("{file} is not a file"),
+        ));
+    }
+    let from = from.unwrap_or(0.0);
+    if !from.is_finite() || from < 0.0 || to.is_some_and(|to| !to.is_finite() || to <= from) {
+        return Err(ApiError::invalid(
+            "from is a second of the file, and to a later one",
+        ));
+    }
+    let heard =
+        concat_speech::transcribe::speech_in(dirs, file, stream, from, to.map(|to| to - from))
+            .map_err(|halt| halt_error(halt, "the listening was stopped"))?;
+    let ms = |seconds: f64| ((from + seconds) * 1000.0).round() / 1000.0;
+    let spans = |spans: &[(f64, f64)]| spans.iter().map(|(a, b)| [ms(*a), ms(*b)]).collect();
+    Ok(SpeechInfo {
+        to: ms(heard.seconds),
+        speech: spans(&heard.speech),
+        loud: spans(&heard.loud),
+    })
 }
 
 /// What a caller is told of `beats`: times to the millisecond, the tempo
@@ -4634,6 +4679,169 @@ mod tests {
             stream: None,
         }));
         assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    /// A reading the speech crate carries: ten seconds of one voice.
+    fn reading() -> String {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../concat-speech/voices/mark-f-smith.flac"
+        )
+        .to_owned()
+    }
+
+    fn heard_speech(api: &mut Api, file: &str, from: Option<f64>, to: Option<f64>) -> SpeechInfo {
+        match ok(api.dispatch(Request::MediaSpeech {
+            file: file.to_owned(),
+            stream: None,
+            from,
+            to,
+        })) {
+            Reply::Speech(speech) => speech,
+            _ => panic!("not speech"),
+        }
+    }
+
+    /// Where a file is speech, in seconds into the file: inside the
+    /// stretch asked for, in order; a later stretch is timed from the
+    /// file's start too; a stretch that ends before it starts, or a file
+    /// that is not there, is refused.
+    #[test]
+    fn a_files_speech_is_heard_in_its_own_seconds() {
+        let (mut api, scratch, _) = api();
+        let file = reading();
+        let whole = heard_speech(&mut api, &file, None, None);
+        assert!((whole.to - 10.0).abs() < 0.05, "{}", whole.to);
+        assert!(!whole.speech.is_empty());
+        assert!(whole.speech.windows(2).all(|pair| pair[0][1] <= pair[1][0]));
+        assert!(
+            whole
+                .speech
+                .iter()
+                .all(|[a, b]| 0.0 <= *a && a < b && *b <= 10.0)
+        );
+        let part = heard_speech(&mut api, &file, Some(4.0), Some(7.0));
+        assert!((part.to - 7.0).abs() < 0.05, "{}", part.to);
+        assert!(
+            part.speech.iter().all(|[a, b]| 4.0 <= *a && *b <= 7.0),
+            "{:?}",
+            part.speech
+        );
+        let backwards = err(api.dispatch(Request::MediaSpeech {
+            file: file.clone(),
+            stream: None,
+            from: Some(5.0),
+            to: Some(2.0),
+        }));
+        assert_eq!(backwards.code, ErrorCode::Invalid);
+        let missing = err(api.dispatch(Request::MediaSpeech {
+            file: scratch
+                .path()
+                .join("none.wav")
+                .to_string_lossy()
+                .into_owned(),
+            stream: None,
+            from: None,
+            to: None,
+        }));
+        assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    /// The pauses heard in a reading come out through `edit.apply`, as
+    /// its JSON says the edit: the clip is shorter by what was cut and in
+    /// pieces; and a song under it is keyed down where the reading speaks.
+    #[test]
+    fn pauses_come_out_and_a_song_goes_down_under_the_words() {
+        let (mut api, scratch, _) = api();
+        let path = project(&mut api, &scratch, "Talk");
+        let file = reading();
+        let song_file = scratch.path().join("groove.wav");
+        groove_wav(&song_file);
+        let add = |api: &mut Api, file: &str| -> String {
+            let added = view(ok(api.dispatch(Request::MediaImport {
+                path: path.clone(),
+                file: file.to_owned(),
+            })));
+            let media = added.created_id.expect("minted");
+            let placed = view(ok(api.dispatch(Request::EditApply {
+                path: path.clone(),
+                command: Box::new(
+                    serde_json::from_value(json!({
+                        "op": "addClipAtFirstFree", "mediaId": media, "start": 0.0
+                    }))
+                    .unwrap(),
+                ),
+            })));
+            placed.created_id.expect("placed")
+        };
+        let talk = add(&mut api, &file);
+        let song = add(&mut api, &song_file.to_string_lossy());
+        let speech = heard_speech(&mut api, &file, None, None);
+        let edit = |api: &mut Api, command: serde_json::Value| -> Response {
+            api.dispatch(Request::EditApply {
+                path: path.clone(),
+                command: Box::new(serde_json::from_value(command).unwrap()),
+            })
+        };
+        let lengths = |api: &mut Api, id: &str| -> Vec<(String, f64)> {
+            let session = api.session(&path).unwrap();
+            let document = session.document();
+            let facts = facts(&document, id).unwrap();
+            let lane = document.items.get(facts.id).unwrap().lane;
+            document
+                .items
+                .index()
+                .on_lane(lane)
+                .map(|(id, start, end)| {
+                    (
+                        id.to_string(),
+                        (end - start).get() as f64 / concat_doc::TICKS_PER_SECOND as f64,
+                    )
+                })
+                .collect()
+        };
+        let before: f64 = lengths(&mut api, &talk).iter().map(|(_, s)| s).sum();
+        ok(edit(
+            &mut api,
+            json!({ "op": "removePauses", "clipId": talk, "speech": speech.speech,
+                    "fillers": [], "longest": 0.2, "keep": 0.05 }),
+        ));
+        let pieces = lengths(&mut api, &talk);
+        let after: f64 = pieces.iter().map(|(_, s)| s).sum();
+        assert!(pieces.len() >= 2, "{pieces:?}");
+        assert!(after < before - 0.1, "{before} -> {after}");
+        assert!(pieces[0].0 == talk || pieces.iter().any(|(id, _)| *id == talk) || after > 0.0);
+
+        let voices: Vec<serde_json::Value> = pieces
+            .iter()
+            .map(|(id, _)| json!({ "clipId": id, "speech": speech.speech }))
+            .collect();
+        ok(edit(
+            &mut api,
+            json!({ "op": "duckClip", "clipId": song, "voices": voices }),
+        ));
+        let session = api.session(&path).unwrap();
+        let document = session.document();
+        let song = document
+            .items
+            .get(facts(&document, &song).unwrap().id)
+            .unwrap();
+        let keys = &song.sound.volume.keys;
+        assert!(keys.len() >= 2, "{keys:?}");
+        assert!(
+            keys.iter().any(|key| (key.value - 0.25).abs() < 1e-9),
+            "down to a quarter"
+        );
+        assert!(
+            keys.iter()
+                .all(|key| key.value == 1.0 || (key.value - 0.25).abs() < 1e-9)
+        );
+
+        let refused = err(edit(
+            &mut api,
+            json!({ "op": "removePauses", "clipId": talk, "speech": [[3.0, 2.0]] }),
+        ));
+        assert_eq!(refused.code, ErrorCode::Invalid);
     }
 
     /// A file's pictures come back as one sheet with the instant of each;

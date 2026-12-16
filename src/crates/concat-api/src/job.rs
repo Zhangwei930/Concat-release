@@ -267,6 +267,7 @@ mod tests {
                 end: 1.6,
                 text: "你好".to_owned(),
                 keyword: false,
+                filler: false,
             }]),
         }];
         book.record(&Event::CaptionsDone {

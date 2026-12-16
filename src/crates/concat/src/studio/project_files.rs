@@ -450,6 +450,9 @@ impl Studio {
         self.captions.pace = Default::default();
         self.speech.running = false;
         self.speech.pace = Default::default();
+        // Audio › Pauses and Duck wait on a hearing whose answer is dropped
+        // with the project: their buttons press again.
+        self.talk.busy = super::talk::Busy::Idle;
         // No dialog about files the project that just closed could not
         // find stays up over the launch screen.
         self.relink = Default::default();

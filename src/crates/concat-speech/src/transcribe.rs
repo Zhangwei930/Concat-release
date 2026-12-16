@@ -503,6 +503,142 @@ fn speech_spans(dirs: &AppDirs, samples: &[f32], threads: usize) -> Option<Vec<(
         .ok()
 }
 
+/// Where a stretch of a file is speech, for cutting by: what the voice
+/// detector hears, and beside it what it does not that is nearly as loud.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HeardSpeech {
+    /// The spans Silero hears as speech, in seconds from where the
+    /// stretch starts.
+    pub speech: Vec<(f64, f64)>,
+    /// The spans it does not hear as speech that are within
+    /// [`NEAR_SPEECH`] of the speech's own level: the quiet start of a
+    /// sentence it misses (see [`LEAD_IN`]), a laugh, a word half
+    /// swallowed. Not silence, so never cut as a pause; nor speech, so a
+    /// song is not turned down under a room's noise.
+    pub loud: Vec<(f64, f64)>,
+    /// How long the stretch heard is, in seconds.
+    pub seconds: f64,
+}
+
+impl HeardSpeech {
+    /// What is not silence: the speech and the loud spans beside it, in
+    /// order, those that touch made one.
+    pub fn sounding(&self) -> Vec<(f64, f64)> {
+        let mut all: Vec<(f64, f64)> = self.speech.iter().chain(&self.loud).copied().collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity(all.len());
+        for (a, b) in all {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+}
+
+/// How far under the speech's middle level, in dB, a sound outside what
+/// Silero hears as speech may be and still not be silence. Speech's
+/// syllables spread about ten either side of its middle; a room's own
+/// tone and a breath lie twenty or more under it.
+const NEAR_SPEECH: f32 = 20.0;
+
+/// The frames the loudness is measured in: 20 ms at 16 kHz.
+const LEVEL_FRAME: usize = 320;
+
+/// Where `path`'s sound is speech: from `from` seconds, for `window`
+/// seconds or to its end, of its audio stream `stream` (the first when
+/// none). Silero's spans, and the loud ones beside them, each in seconds
+/// from `from`. A sound with no audio is heard as nothing.
+pub fn speech_in(
+    dirs: &AppDirs,
+    path: &str,
+    stream: Option<u32>,
+    from: f64,
+    window: Option<f64>,
+) -> Result<HeardSpeech, Halt> {
+    // ggml's devices before Silero's context, as for a transcription.
+    cpu_backend()?;
+    let samples = read_16k(path, from.max(0.0), window, stream)?;
+    let seconds = samples.len() as f64 / f64::from(SAMPLE_RATE);
+    if samples.is_empty() {
+        return Ok(HeardSpeech::default());
+    }
+    // One at a time, on two threads: ggml's workers wait for each other
+    // by spinning, and two detectors at once on every core took 44 s over
+    // what alone takes a twentieth of one. Silero is small enough that
+    // two threads hear a minute in a fraction of a second.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Silero pads its spans a little, past the sound's end too.
+    let speech: Vec<(f64, f64)> = speech_spans(dirs, &samples, 2)
+        .ok_or_else(|| "the voice detector could not run".to_owned())?
+        .into_iter()
+        .map(|(a, b)| (a.clamp(0.0, seconds), b.clamp(0.0, seconds)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    let loud = loud_beside(&samples, &speech);
+    Ok(HeardSpeech {
+        speech,
+        loud,
+        seconds,
+    })
+}
+
+/// The spans of `samples` outside `speech` that are within
+/// [`NEAR_SPEECH`] of the speech's middle level, and over [`QUIET`]:
+/// frames run together across a gap of two, and runs of under three
+/// left out, so a click is not a word.
+fn loud_beside(samples: &[f32], speech: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let rate = f64::from(SAMPLE_RATE);
+    let frame_seconds = LEVEL_FRAME as f64 / rate;
+    let levels: Vec<f32> = samples
+        .chunks(LEVEL_FRAME)
+        .map(|frame| {
+            let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
+            10.0 * (power + 1e-12).log10()
+        })
+        .collect();
+    let in_speech = |index: usize| {
+        let middle = (index as f64 + 0.5) * frame_seconds;
+        speech.iter().any(|(a, b)| middle >= *a && middle < *b)
+    };
+    let mut spoken: Vec<f32> = levels
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| in_speech(*index))
+        .map(|(_, level)| *level)
+        .collect();
+    if spoken.is_empty() {
+        return Vec::new();
+    }
+    spoken.sort_by(f32::total_cmp);
+    let middle = spoken[spoken.len() / 2];
+    let floor = (middle - NEAR_SPEECH).max(QUIET);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (index, level) in levels.iter().enumerate() {
+        if in_speech(index) || *level < floor {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if index <= run.1 + 2 => run.1 = index + 1,
+            _ => runs.push((index, index + 1)),
+        }
+    }
+    runs.into_iter()
+        .filter(|(a, b)| b - a >= 3)
+        .map(|(a, b)| {
+            (
+                a as f64 * frame_seconds,
+                (b as f64 * frame_seconds).min(samples.len() as f64 / rate),
+            )
+        })
+        .collect()
+}
+
 /// What whisper is given to hear: the speech of the sound, cut out and
 /// laid end to end, and where each piece of it came from - so a time in
 /// what whisper heard can be told as a time in the sound.
@@ -886,7 +1022,18 @@ pub struct TranscribeRequest {
     /// English-only model hears English whatever this says.
     #[serde(default)]
     pub language: Option<String>,
+    /// Hear the words as they were said, "um" and "嗯" among them, rather
+    /// than tidied as captions want them: for finding the fillers to cut.
+    /// Whisper leaves most of them out unless the text before the speech
+    /// has some.
+    #[serde(default)]
+    pub verbatim: bool,
 }
+
+/// What whisper is told before English speech heard verbatim: a line
+/// with fillers in it, which its writing follows.
+const VERBATIM_ENGLISH: &str =
+    "Umm, let me think, uh, like, hmm... Okay, er, here's what I'm thinking.";
 
 struct LoadedModel {
     id: String,
@@ -1279,11 +1426,14 @@ impl Transcriber {
         // in traditional ones: told so by a line of them before the speech
         // (see crate::hans).
         if language == "zh" {
-            params.set_initial_prompt(if traditional {
-                crate::hans::PROMPT_TRADITIONAL
-            } else {
-                crate::hans::PROMPT
+            params.set_initial_prompt(match (traditional, request.verbatim) {
+                (true, false) => crate::hans::PROMPT_TRADITIONAL,
+                (false, false) => crate::hans::PROMPT,
+                (true, true) => crate::hans::PROMPT_TRADITIONAL_VERBATIM,
+                (false, true) => crate::hans::PROMPT_VERBATIM,
             });
+        } else if language == "en" && request.verbatim {
+            params.set_initial_prompt(VERBATIM_ENGLISH);
         }
         params.set_print_special(false);
         params.set_print_progress(false);
@@ -2061,6 +2211,80 @@ fn drop_repeats(lines: Vec<Segment>) -> Vec<Segment> {
 mod tests {
     use super::*;
 
+    /// A tone at `db` dBFS for `seconds`.
+    fn tone(seconds: f64, db: f32) -> Vec<f32> {
+        let gain = 10f32.powf(db / 20.0) * std::f32::consts::SQRT_2;
+        (0..(seconds * f64::from(SAMPLE_RATE)) as usize)
+            .map(|n| gain * (n as f32 * 220.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin())
+            .collect()
+    }
+
+    /// A reading with silence before it, between two reads of it and
+    /// after: the speech is heard where it was read and nowhere in the
+    /// silence, nor is anything loud there; a stretch asked for from
+    /// later in the file is timed from where it starts.
+    #[test]
+    fn speech_is_heard_where_it_was_read_and_not_in_the_silence() {
+        let reading = concat!(env!("CARGO_MANIFEST_DIR"), "/voices/mark-f-smith.flac");
+        let voice = read_16k(reading, 0.0, Some(4.0), None).expect("the reading");
+        let rate = SAMPLE_RATE as usize;
+        let mut sound = vec![0.0; 2 * rate];
+        sound.extend(&voice);
+        sound.extend(vec![0.0; 3 * rate]);
+        sound.extend(&voice);
+        sound.extend(vec![0.0; rate]);
+        let scratch = std::env::temp_dir().join(format!("concat-speech-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("a temp dir");
+        let file = scratch.join("read.wav");
+        std::fs::write(&file, crate::tts::wav_bytes(&sound, SAMPLE_RATE)).expect("the file");
+        let dirs = AppDirs::under(&scratch);
+        let path = file.to_string_lossy().into_owned();
+
+        let heard = speech_in(&dirs, &path, None, 0.0, None).expect("heard");
+        assert!((heard.seconds - 14.0).abs() < 0.01, "{}", heard.seconds);
+        let (first, last) = (heard.speech[0], *heard.speech.last().unwrap());
+        assert!(first.0 >= 1.9 && first.0 < 3.0, "{:?}", heard.speech);
+        assert!(last.1 > 12.0 && last.1 <= 13.2, "{:?}", heard.speech);
+        let between = |(a, b): &(f64, f64)| *a < 8.8 && *b > 6.3;
+        assert!(!heard.sounding().iter().any(between), "{heard:?}");
+
+        let later = speech_in(&dirs, &path, None, 9.0, Some(5.0)).expect("heard");
+        assert!((later.seconds - 5.0).abs() < 0.01);
+        assert!(later.speech[0].0 < 1.0, "{:?}", later.speech);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Beside the speech, what is within twenty decibels of its level is
+    /// loud - never a pause to cut; a room's tone thirty under, and a
+    /// click, are not.
+    #[test]
+    fn what_is_nearly_as_loud_as_the_speech_is_not_silence() {
+        let mut sound = Vec::new();
+        sound.extend(tone(0.5, -70.0)); // 0-0.5: next to nothing
+        sound.extend(tone(0.5, -30.0)); // 0.5-1: a quiet start, 10 under
+        sound.extend(tone(1.0, -20.0)); // 1-2: the speech
+        sound.extend(tone(1.0, -50.0)); // 2-3: the room, 30 under
+        sound.extend(tone(0.02, -20.0)); // 3-3.02: a click
+        sound.extend(tone(0.5, -70.0));
+        let loud = loud_beside(&sound, &[(1.0, 2.0)]);
+        assert_eq!(loud.len(), 1, "{loud:?}");
+        let (a, b) = loud[0];
+        assert!((a - 0.5).abs() < 0.03 && (b - 1.0).abs() < 0.03, "{loud:?}");
+        let heard = HeardSpeech {
+            speech: vec![(1.0, 2.0)],
+            loud,
+            seconds: 3.5,
+        };
+        let sounding = heard.sounding();
+        assert_eq!(sounding.len(), 1);
+        assert!((sounding[0].0 - 0.5).abs() < 0.03 && sounding[0].1 == 2.0);
+        assert!(
+            loud_beside(&sound, &[]).is_empty(),
+            "no speech, nothing to measure by"
+        );
+    }
+
     fn token(text: &[u8], t0: i64, t1: i64) -> HeardToken {
         HeardToken {
             bytes: text.to_vec(),
@@ -2192,6 +2416,7 @@ mod tests {
                     window,
                     model_id,
                     language: std::env::var("CONCAT_CAPTION_LANGUAGE").ok(),
+                    verbatim: false,
                 },
                 |_| {},
             )
@@ -2299,6 +2524,7 @@ mod tests {
             window: 1.0,
             model_id: model.to_owned(),
             language: None,
+            verbatim: false,
         };
         (scratch, dirs, request)
     }
@@ -2765,6 +2991,7 @@ mod accuracy {
                         window: 3600.0,
                         model_id: model.to_owned(),
                         language,
+                        verbatim: false,
                     };
                     // The model's load is timed apart from the work: it is
                     // paid once per session, not per run.
@@ -2864,6 +3091,7 @@ mod real_audio {
             model_id: std::env::var("CONCAT_TRANSCRIBE_MODEL")
                 .unwrap_or_else(|_| "tiny.en".to_owned()),
             language: None,
+            verbatim: false,
         };
         let started = std::time::Instant::now();
         // CONCAT_TRANSCRIBE_CPU keeps whisper off the GPU, as it runs on

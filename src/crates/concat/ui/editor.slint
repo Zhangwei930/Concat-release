@@ -207,6 +207,22 @@ export global Editor {
     callback beats-on-changed(on: bool);
     callback beats-marks-changed(index: int);
     callback beats-cut();
+    /// Audio › Pauses and Duck under speech, for the selected clip with
+    /// sound (shown where Beats is): how much of a pause Remove pauses
+    /// keeps (0 tight, 1 natural, 2 loose); whether it cuts fillers too,
+    /// and whether a transcriber is there to hear them; how far Duck
+    /// turns the clip down (0 a little, 1 half, 2 a lot); and what is
+    /// being heard (0 nothing, 1 the pauses, 2 the voices).
+    in-out property <int> talk-pace: 1;
+    in-out property <bool> talk-fillers;
+    in-out property <bool> talk-fillers-ready;
+    in-out property <int> talk-duck: 1;
+    in-out property <int> talk-busy;
+    callback talk-pace-changed(index: int);
+    callback talk-fillers-changed(on: bool);
+    callback talk-remove-pauses();
+    callback talk-duck-changed(index: int);
+    callback talk-duck-under-speech();
     /// The Library's sound-effect shelf: `catalogue-audio` less the three
     /// treatments, which live as switches under Basic > Treatments.
     in-out property <[CatalogueEntryData]> catalogue-audio-library;

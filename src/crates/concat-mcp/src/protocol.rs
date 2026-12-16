@@ -113,7 +113,7 @@ mod code {
 }
 
 /// What the agent is told about this server, once, when it connects.
-const INSTRUCTIONS: &str = "Concat is a video editor; these tools edit its projects. A project is a folder: open one (project_open) or make one (project_create), then pass its folder as `path` to every other tool. project_open and timeline_read give the whole project: the ids of lanes (tracks), clips and media. After that, each edit returns only what it changed - `created` (every new clip, with its id), `updated` (clips as they now are), `removed` (ids), `media` and `tracks` when they changed, and the timeline's `duration` - so read the timeline again only to see all of it. Times and durations are seconds on the timeline; positions within a clip (keyframes) are fractions from 0 to 1; sizes and offsets of titles and pictures are fractions of the frame. Every edit is one undoable step (edit_undo); edit_apply with a batch command makes several into one. Edits live in memory until project_save. To render, export_start then export_wait. preview_frame shows the frame at a time. narration_add reads words aloud onto the timeline (Chinese too, in a Mac's own voice) and turns the music under it down; transitions_set puts one transition on every cut. A refused edit says why in the window's words and changes nothing. When this server goes through the Concat window, concat_version's `live` names the projects open on its screen: open one with project_open and every edit shows there as it is made. Captions for what someone says must meet the mouth, in every video: never time them by guess, by reading the picture, or from captions burned into the footage. Hear the clip with captions_transcribe (a transcriber from models_list; models_download it once if none is downloaded), correct the words it got wrong, and lay them with captions_place, so each caption's times are the speech's own. Footage that already carries burned-in captions out of step is covered where they sit before the heard ones go on.";
+const INSTRUCTIONS: &str = "Concat is a video editor; these tools edit its projects. A project is a folder: open one (project_open) or make one (project_create), then pass its folder as `path` to every other tool. project_open and timeline_read give the whole project: the ids of lanes (tracks), clips and media. After that, each edit returns only what it changed - `created` (every new clip, with its id), `updated` (clips as they now are), `removed` (ids), `media` and `tracks` when they changed, and the timeline's `duration` - so read the timeline again only to see all of it. Times and durations are seconds on the timeline; positions within a clip (keyframes) are fractions from 0 to 1; sizes and offsets of titles and pictures are fractions of the frame. Every edit is one undoable step (edit_undo); edit_apply with a batch command makes several into one. Edits live in memory until project_save. To render, export_start then export_wait. preview_frame shows the frame at a time. narration_add reads words aloud onto the timeline (Chinese too, in a Mac's own voice) and turns the music under it down; transitions_set puts one transition on every cut. pauses_remove cuts a talk's pauses and fillers; music_duck turns music down under speech. A refused edit says why in the window's words and changes nothing. When this server goes through the Concat window, concat_version's `live` names the projects open on its screen: open one with project_open and every edit shows there as it is made. Captions for what someone says must meet the mouth, in every video: never time them by guess, by reading the picture, or from captions burned into the footage. Hear the clip with captions_transcribe (a transcriber from models_list; models_download it once if none is downloaded), correct the words it got wrong, and lay them with captions_place, so each caption's times are the speech's own. Footage that already carries burned-in captions out of step is covered where they sit before the heard ones go on.";
 
 /// The server's name and version, as `serverInfo`.
 fn server_info() -> Value {
@@ -594,6 +594,16 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the agent is told at the handshake fits in what a client
+    /// keeps of it: Claude Code cuts a server's instructions after 2048
+    /// characters, and the last of them is the rule that captions meet
+    /// the mouth.
+    #[test]
+    fn the_instructions_fit_what_a_client_keeps() {
+        let length = INSTRUCTIONS.chars().count();
+        assert!(length <= 2048, "{length} characters");
+    }
     use concat_api::{ApiError, Request};
     use std::io::Cursor;
 
