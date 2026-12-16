@@ -105,6 +105,12 @@ pub enum Action {
     Narrate,
     /// One transition on every cut of a lane: a batch of `updateClip`s.
     Transitions,
+    /// `media.speech` over a clip's window, a verbatim transcription for
+    /// its fillers when asked, and one `removePauses`.
+    Pauses,
+    /// `media.speech` over each clip that speaks over a sound, and one
+    /// `duckClip`.
+    Duck,
 }
 
 /// How a reply is shown to the agent.
@@ -548,6 +554,32 @@ pub fn catalogue() -> Vec<Tool> {
             idempotent: true,
             action: Action::Transitions,
         },
+        Tool {
+            name: "pauses_remove",
+            title: "Remove pauses",
+            description: "Takes the pauses out of a clip where someone talks, in one undoable step, as a talking-head edit wants: the clip's sound is heard with the voice detector the captions are timed by, and each silence longer than `longest` seconds (0.5 when absent) is cut down to `keep` (0.15) either side of the words; the silence before the first words and after the last goes too. Sound as loud as speech nearly is is never cut. With `fillers: true` the clip is also heard word for word with a transcriber (`model`, a downloaded one from `models_list`, the first downloaded when absent; `language` as for `captions_transcribe`), and each \"um\", \"uh\", \"嗯\", \"呃\" - and \"啊\" or \"哦\" set off at the start of a clause - is cut however short, with the pause it fills. Each cut closes up the clip's lane and the sound detached from it, and every lane when the timeline's lanes follow its main lane; captions heard in the clip stay on their words. Do it before laying captions or music, so they are timed to the tight cut. Returns what changed and `removed`: how many pauses it cut, how many fillers it heard, and the seconds taken out.",
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            action: Action::Pauses,
+        },
+        Tool {
+            name: "music_duck",
+            title: "Turn music down under speech",
+            description: "Turns a sound clip - a song, a video's own sound - down while someone speaks over it, and back up between, in one undoable step: each clip that speaks (`voiceClipIds`; when absent, every other clip with sound that plays at the same time and is not muted) is heard with the voice detector, and the clip's volume is keyed to `level` (0.25 when absent: a quarter, about 12 dB down) of its own wherever the speech is, going down over `fade` seconds (0.25) before the words and coming up over `fade` after; gaps too short to come up in stay down. Any volume keys the clip had are replaced. Do it after the cut is settled; after moving or trimming the talk, call it again. Returns what changed and `ducked`: the voices heard and how many keys were set.",
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            action: Action::Duck,
+        },
+        method(
+            "media_speech",
+            "Hear where a file is speech",
+            "Where a file's sound is speech, as the voice detector the captions are timed by hears it: `speech`, spans `[start, end]` in seconds into the file, from `from` to `to` (the whole file when absent); and `loud`, the spans beside them nearly as loud - a quiet first word, a laugh - which are not silence. For cutting by what is said: `pauses_remove` and `music_duck` do the common cuts with it in one call.",
+            "media.speech",
+            Raw,
+        )
+        .reading(),
         method(
             "project_cover",
             "Write the project's cover",
@@ -964,6 +996,78 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
             },
             "required": ["path"],
         })),
+        Action::Pauses => {
+            let transcribe = schemas.method("captions.transcribe")?;
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "path": transcribe.pointer("/properties/path")?.clone(),
+                    "clipId": {
+                        "type": "string",
+                        "description": "The clip where someone talks: a video or a sound.",
+                    },
+                    "longest": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": concat_api::wire::PAUSE_LONGEST,
+                        "description": "The longest silence left as it is, in seconds.",
+                    },
+                    "keep": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": concat_api::wire::PAUSE_KEEP,
+                        "description": "What is kept of a silence that is cut, either side of the words, in seconds.",
+                    },
+                    "fillers": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Cut \"um\", \"uh\", \"嗯\", \"呃\" and the like too: the clip is heard word for word, which takes a transcriber and some seconds.",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "The transcriber for `fillers`, from `models_list`; the first downloaded when absent.",
+                    },
+                    "language": transcribe.pointer("/properties/language")?.clone(),
+                    "timeoutSeconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": WAIT_LONGEST,
+                        "default": TRANSCRIBE_DEFAULT,
+                        "description": "How long to wait for the hearing word for word, in seconds.",
+                    },
+                },
+                "required": ["path", "clipId"],
+            }))
+        }
+        Action::Duck => Some(json!({
+            "type": "object",
+            "properties": {
+                "path": schemas.method("project.get")?.pointer("/properties/path")?.clone(),
+                "clipId": {
+                    "type": "string",
+                    "description": "The clip turned down: a song, or a video's own sound.",
+                },
+                "voiceClipIds": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "The clips that speak; every other clip with sound playing over it and not muted when absent.",
+                },
+                "level": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": concat_api::wire::DUCK_LEVEL,
+                    "description": "Its volume under speech, as a share of its own: 0.25 is about 12 dB down.",
+                },
+                "fade": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": concat_api::wire::DUCK_FADE,
+                    "description": "How long it takes to go down before the words and to come up after them, in seconds.",
+                },
+            },
+            "required": ["path", "clipId"],
+        })),
         Action::Mask => {
             let update = schemas.command("updateClip")?;
             let mut masks = update
@@ -1122,6 +1226,26 @@ fn run(
                 Unfinished::Running(note) => Ok(Outcome::json(note)),
                 Unfinished::Refused(error) => Err(error),
             }),
+        Action::Pauses => pauses(arguments, backend, context.cancelled, context.progress)
+            .map(|(view, removed)| {
+                let mut out = seen.changed(path, summary::view(&view));
+                if let Some(fields) = out.as_object_mut() {
+                    fields.insert("removed".to_owned(), removed);
+                }
+                Outcome::json(out)
+            })
+            .or_else(|still| match still {
+                Unfinished::Running(note) => Ok(Outcome::json(note)),
+                Unfinished::Refused(error) => Err(error),
+            }),
+        Action::Duck => {
+            let (view, ducked) = duck(arguments, backend)?;
+            let mut out = seen.changed(path, summary::view(&view));
+            if let Some(fields) = out.as_object_mut() {
+                fields.insert("ducked".to_owned(), ducked);
+            }
+            Ok(Outcome::json(out))
+        }
         Action::Transitions => {
             let (view, cuts) = transitions(arguments, backend)?;
             let mut out = seen.changed(path, summary::view(&view));
@@ -1742,6 +1866,302 @@ pub(crate) fn cut_commands(
         .collect()
 }
 
+/// The document an editor view carries, read as its file is read.
+fn document_of(view: &Value) -> Result<concat_doc::Document<concat_doc::model::Model>, ApiError> {
+    concat_doc::file::read(view["project"].to_string().as_bytes())
+        .map(|opened| opened.document)
+        .map_err(|error| ApiError::failed(format!("the project could not be read: {error}")))
+}
+
+/// A clip's id, as the document has it.
+fn clip_id(clip: &str) -> Result<concat_doc::model::ItemId, ApiError> {
+    clip.parse()
+        .map_err(|_| ApiError::invalid(format!("{clip:?} is no clip's id")))
+}
+
+/// `[start, end]` spans of seconds from a reply's array of them.
+fn spans_of(given: &Value) -> Vec<[f64; 2]> {
+    given
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|span| Some([span.get(0)?.as_f64()?, span.get(1)?.as_f64()?]))
+        .collect()
+}
+
+/// Spans of seconds as spans of ticks, as the API reads them from JSON.
+fn ticked(spans: &[[f64; 2]]) -> concat_doc::commands::Speech {
+    use concat_doc::Tick;
+    spans
+        .iter()
+        .filter_map(|[a, b]| {
+            Some((
+                Tick::from_display_seconds(a.max(0.0))?,
+                Tick::from_display_seconds(b.max(0.0))?,
+            ))
+        })
+        .collect()
+}
+
+fn ticks_long(seconds: f64) -> concat_doc::TickDur {
+    concat_doc::TickDur::from_display_seconds(seconds.max(0.0)).unwrap_or(concat_doc::TickDur::ZERO)
+}
+
+/// The first transcriber on this machine: one that hears every language
+/// before one that hears English alone.
+fn default_transcriber(backend: &mut dyn Backend) -> Result<String, ApiError> {
+    let models = backend.call(request("models.list", json!({}))?)?;
+    let downloaded: Vec<&Value> = models["transcribers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["downloaded"] == true)
+        .collect();
+    downloaded
+        .iter()
+        .find(|model| model["englishOnly"] != true)
+        .or(downloaded.first())
+        .and_then(|model| model["id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::invalid(
+                "fillers are heard with a transcriber, and none is downloaded: models_download one from models_list",
+            )
+        })
+}
+
+/// `pauses_remove`: the clip's speech heard, its fillers too when asked,
+/// and its pauses cut in one `removePauses`. With the editor view after
+/// it (as it was, when there was nothing to cut) and what was cut.
+fn pauses(
+    mut arguments: Value,
+    backend: &mut dyn Backend,
+    cancelled: &AtomicBool,
+    progress: Option<&dyn Fn(f64, f64, String)>,
+) -> Result<(Value, Value), Unfinished> {
+    let timeout = take_timeout(&mut arguments, TRANSCRIBE_DEFAULT)?;
+    let missing =
+        |field: &str| ApiError::invalid(format!("invalid arguments: missing field `{field}`"));
+    let path = text(&arguments, "path")?
+        .ok_or_else(|| missing("path"))?
+        .to_owned();
+    let clip = text(&arguments, "clipId")?
+        .ok_or_else(|| missing("clipId"))?
+        .to_owned();
+    let longest = number(&arguments, "longest")?
+        .unwrap_or(concat_api::wire::PAUSE_LONGEST)
+        .max(0.0);
+    let keep = number(&arguments, "keep")?
+        .unwrap_or(concat_api::wire::PAUSE_KEEP)
+        .max(0.0);
+    let fillers = match arguments.get("fillers") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => {
+            return Err(ApiError::invalid("invalid arguments: `fillers` is true or false").into());
+        }
+    };
+    let view = backend.call(request("project.get", json!({ "path": path }))?)?;
+    let document = document_of(&view)?;
+    let model = document.tables();
+    let id = clip_id(&clip)?;
+    let sound = concat_doc::commands::sounded(model, id)
+        .ok_or_else(|| ApiError::invalid(format!("clip {clip} plays no sound to hear")))?;
+    let heard = backend.call(request(
+        "media.speech",
+        json!({ "file": sound.path, "stream": sound.stream, "from": sound.from, "to": sound.to }),
+    )?)?;
+    let mut sounding = spans_of(&heard["speech"]);
+    sounding.extend(spans_of(&heard["loud"]));
+    sounding.sort_by(|a, b| a[0].total_cmp(&b[0]));
+
+    let mut filled: Vec<[f64; 2]> = Vec::new();
+    if fillers {
+        let transcriber = match text(&arguments, "model")? {
+            Some(model) => model.to_owned(),
+            None => default_transcriber(backend)?,
+        };
+        let mut ask =
+            json!({ "path": path, "clipId": clip, "model": transcriber, "verbatim": true });
+        if let Some(language) = text(&arguments, "language")? {
+            ask["language"] = json!(language);
+        }
+        let started = backend.call(request("captions.transcribe", ask)?)?;
+        let job = started["job"]
+            .as_str()
+            .ok_or_else(|| ApiError::failed("the transcription began without naming its job"))?
+            .to_owned();
+        let status = wait_job(json!({ "job": job }), timeout, backend, cancelled, progress)?;
+        match status["state"].as_str().unwrap_or_default() {
+            "done" => {}
+            "running" => {
+                return Err(Unfinished::Running(json!({
+                    "job": job,
+                    "state": "running",
+                    "note": "still hearing the clip word for word: wait for `job` with export_wait, then call pauses_remove again with a longer timeoutSeconds",
+                })));
+            }
+            _ => return Err(job_failure(&status, "the transcription did not finish").into()),
+        }
+        let from = status["sourceStart"].as_f64().unwrap_or(sound.from);
+        for segment in status["segments"].as_array().into_iter().flatten() {
+            for word in segment["words"].as_array().into_iter().flatten() {
+                if word["filler"] == true
+                    && let (Some(start), Some(end)) = (word["start"].as_f64(), word["end"].as_f64())
+                {
+                    filled.push([from + start, from + end]);
+                }
+            }
+        }
+    }
+
+    let cuts = concat_doc::commands::pause_cuts(
+        model,
+        id,
+        &ticked(&sounding),
+        &ticked(&filled),
+        ticks_long(longest),
+        ticks_long(keep),
+    )
+    .map_err(|error| ApiError::invalid(error.to_string()))?;
+    let seconds: f64 = cuts
+        .iter()
+        .map(|(a, b)| (*b - *a).get() as f64 / concat_doc::TICKS_PER_SECOND as f64)
+        .sum();
+    let removed = json!({
+        "clipId": clip,
+        "pauses": cuts.len(),
+        "fillers": filled.len(),
+        "seconds": round3(seconds),
+    });
+    if cuts.is_empty() {
+        return Ok((view, removed));
+    }
+    let view = backend.call(request(
+        "edit.apply",
+        json!({ "path": path, "command": {
+            "op": "removePauses", "clipId": clip, "speech": sounding, "fillers": filled,
+            "longest": longest, "keep": keep,
+        } }),
+    )?)?;
+    Ok((view, removed))
+}
+
+/// `music_duck`: each voice's speech heard, and the clip keyed down under
+/// it in one `duckClip`. With the editor view after it and what was heard.
+fn duck(arguments: Value, backend: &mut dyn Backend) -> Result<(Value, Value), ApiError> {
+    let missing =
+        |field: &str| ApiError::invalid(format!("invalid arguments: missing field `{field}`"));
+    let path = text(&arguments, "path")?.ok_or_else(|| missing("path"))?;
+    let clip = text(&arguments, "clipId")?.ok_or_else(|| missing("clipId"))?;
+    let level = number(&arguments, "level")?
+        .unwrap_or(concat_api::wire::DUCK_LEVEL)
+        .clamp(0.0, 1.0);
+    let fade = number(&arguments, "fade")?
+        .unwrap_or(concat_api::wire::DUCK_FADE)
+        .max(0.0);
+    let view = backend.call(request("project.get", json!({ "path": path }))?)?;
+    let document = document_of(&view)?;
+    let model = document.tables();
+    let id = clip_id(clip)?;
+    let named: Option<Vec<concat_doc::model::ItemId>> = match arguments.get("voiceClipIds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(ids)) => Some(
+            ids.iter()
+                .map(|id| clip_id(id.as_str().unwrap_or_default()))
+                .collect::<Result<_, _>>()?,
+        ),
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "invalid arguments: `voiceClipIds` is a list of clip ids",
+            ));
+        }
+    };
+    let voices = match named {
+        Some(named) => named,
+        None => voices_over(model, id)
+            .ok_or_else(|| ApiError::invalid(format!("no clip {clip} on the timeline")))?,
+    };
+    // One hearing a stretch of a file, however many clips play it.
+    let mut heard: HashMap<String, Vec<[f64; 2]>> = HashMap::new();
+    let mut spoken: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
+    for voice in voices {
+        let Some(sound) = concat_doc::commands::sounded(model, voice) else {
+            continue;
+        };
+        let key = format!(
+            "{}|{:?}|{}|{}",
+            sound.path, sound.stream, sound.from, sound.to
+        );
+        if !heard.contains_key(&key) {
+            let reply = backend.call(request(
+                "media.speech",
+                json!({ "file": sound.path, "stream": sound.stream, "from": sound.from, "to": sound.to }),
+            )?)?;
+            heard.insert(key.clone(), spans_of(&reply["speech"]));
+        }
+        spoken.push((voice.to_string(), heard[&key].clone()));
+    }
+    let keys = concat_doc::commands::duck_keys(
+        model,
+        id,
+        &spoken
+            .iter()
+            .filter_map(|(voice, speech)| Some((clip_id(voice).ok()?, ticked(speech))))
+            .collect::<Vec<_>>(),
+        level,
+        ticks_long(fade),
+    )
+    .map_err(|error| ApiError::invalid(error.to_string()))?;
+    let voices: Vec<Value> = spoken
+        .iter()
+        .map(|(voice, speech)| json!({ "clipId": voice, "speech": speech }))
+        .collect();
+    let view = backend.call(request(
+        "edit.apply",
+        json!({ "path": path, "command": {
+            "op": "duckClip", "clipId": clip, "voices": voices, "level": level, "fade": fade,
+        } }),
+    )?)?;
+    let ducked = json!({
+        "clipId": clip,
+        "voices": spoken.iter().map(|(voice, _)| voice).collect::<Vec<_>>(),
+        "keys": keys.len(),
+        "level": level,
+    });
+    Ok((view, ducked))
+}
+
+/// The clips that may speak over `clip`: every other clip of its timeline
+/// with sound that plays while it does, on a lane that is heard, not
+/// muted itself. `None` when there is no such clip as `clip`.
+pub(crate) fn voices_over(
+    model: &concat_doc::model::Model,
+    clip: concat_doc::model::ItemId,
+) -> Option<Vec<concat_doc::model::ItemId>> {
+    let item = model.items.get(clip)?;
+    let sequence = model.lanes.get(item.lane)?.sequence;
+    let end = item.end()?;
+    Some(
+        model
+            .items
+            .iter()
+            .filter(|(id, other)| {
+                *id != clip
+                    && !other.sound.muted
+                    && other.start < end
+                    && other.end().is_some_and(|other_end| other_end > item.start)
+                    && model
+                        .lanes
+                        .get(other.lane)
+                        .is_some_and(|lane| lane.sequence == sequence && !lane.muted)
+                    && concat_doc::commands::sounded(model, *id).is_some()
+            })
+            .map(|(id, _)| id)
+            .collect(),
+    )
+}
+
 /// `transitions_set`: one transition on every cut of a lane, as one
 /// batch. With the editor view after it and how many cuts it set.
 fn transitions(arguments: Value, backend: &mut dyn Backend) -> Result<(Value, usize), ApiError> {
@@ -2134,6 +2554,18 @@ mod tests {
                 "narration_add",
                 json!({ "path": "/tmp/Cut", "text": "秋天的京都。", "start": 0.5, "speed": 1.1, "musicVolume": 0.3, "timeoutSeconds": 60 }),
             ),
+            (
+                "pauses_remove",
+                json!({ "path": "/tmp/Cut", "clipId": "c1", "longest": 0.4, "keep": 0.1, "fillers": true, "model": "small", "language": "zh", "timeoutSeconds": 120 }),
+            ),
+            (
+                "music_duck",
+                json!({ "path": "/tmp/Cut", "clipId": "c2", "voiceClipIds": ["c1"], "level": 0.3, "fade": 0.2 }),
+            ),
+            (
+                "media_speech",
+                json!({ "file": "/tmp/talk.mp4", "stream": 0, "from": 2.0, "to": 12.0 }),
+            ),
             ("template_list", json!({})),
             ("shapes_list", json!({})),
             ("clips_bounds", json!({ "path": "/tmp/Cut" })),
@@ -2221,7 +2653,11 @@ mod tests {
                 Action::Mask => mask(sample.clone()),
                 // No one request: its sample fits its schema, and that is
                 // all there is to check here.
-                Action::QuickCut | Action::Narrate | Action::Transitions => continue,
+                Action::QuickCut
+                | Action::Narrate
+                | Action::Transitions
+                | Action::Pauses
+                | Action::Duck => continue,
             };
             let built = built.unwrap_or_else(|error| panic!("{name}: {error}"));
             // Back again: the request as the API writes it fits the API's

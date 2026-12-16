@@ -35,6 +35,14 @@ pub(crate) const PROMPT: &str = "以下是普通话的句子。";
 /// The same in traditional characters, for Chinese asked for in them.
 pub(crate) const PROMPT_TRADITIONAL: &str = "以下是普通話的句子。";
 
+/// [`PROMPT`] with the fillers a speaker says in it, for Chinese heard
+/// verbatim: whisper writes "嗯" and "呃" only where the text before the
+/// speech has them.
+pub(crate) const PROMPT_VERBATIM: &str = "嗯，以下是，呃，普通话的句子。";
+
+/// The same in traditional characters.
+pub(crate) const PROMPT_TRADITIONAL_VERBATIM: &str = "嗯，以下是，呃，普通話的句子。";
+
 /// The characters simplified Chinese writes too that are, in every other
 /// word, the traditional form of another, which the table leaves out:
 /// 乾 of 干, 著 of 着, 藉 of 借, 夥 of 伙.

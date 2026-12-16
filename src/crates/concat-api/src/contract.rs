@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::message::{
     API_VERSION, ApiError, BeatsInfo, CaptionInfo, CaptionStyleInfo, CaptionsEdited, ClipBounds,
     Done, ErrorCode, Event, FramesInfo, JobStatus, ModelsInfo, PackageInfo, PeaksInfo, Picture,
-    Request, ShapeCard, Started, VersionInfo, Written,
+    Request, ShapeCard, SpeechInfo, Started, VersionInfo, Written,
 };
 
 /// Where the published document lives: the website (ConcatApp/website)
@@ -106,6 +106,7 @@ fn reply_schema(method: &str, generator: &mut SchemaGenerator) -> Option<Value> 
         "media.filmstrip" => of::<Picture>(generator),
         "media.peaks" => of::<PeaksInfo>(generator),
         "media.beats" => of::<BeatsInfo>(generator),
+        "media.speech" => of::<SpeechInfo>(generator),
         "media.frames" => of::<FramesInfo>(generator),
         "export.status" => of::<JobStatus>(generator),
         "preview.frame" => json!({
