@@ -48,6 +48,7 @@ mod heard;
 mod look;
 mod place;
 mod project;
+mod speech;
 mod speed;
 
 use std::collections::BTreeMap;
@@ -66,6 +67,7 @@ use crate::time::{Tick, TickDur, TickLen};
 
 pub use captions::{CaptionEdit, caption_matches};
 pub use heard::played_at;
+pub use speech::{Sounded, Speech, duck_keys, pause_cuts, sounded};
 pub use speed::{speed_from_decimal, speed_graph};
 
 /// The shortest a trim, a split or a speed change leaves a clip: a
@@ -776,6 +778,40 @@ pub enum Command {
         /// Close up.
         ripple: bool,
     },
+    /// `removePauses`: the silences of a clip's speech taken out, as
+    /// [`pause_cuts`] finds them, and out of the sound detached from it
+    /// (or the picture it was detached from); each cut closes up its
+    /// lane behind it, and every lane where the timeline's lanes follow
+    /// its main lane. Captions heard in it go with their words. Answers
+    /// with how many pauses it cut.
+    RemovePauses {
+        /// The clip.
+        item: ItemId,
+        /// Where its file is speech.
+        speech: Speech,
+        /// Where in its file the speaker fills a pause, "um" or "嗯":
+        /// cut however short.
+        fillers: Speech,
+        /// A silence longer than this is shortened.
+        longest: TickDur,
+        /// How much of a shortened silence is kept either side of the
+        /// words.
+        keep: TickDur,
+    },
+    /// `duckClip`: a clip's volume keyed down to `level` of its own while
+    /// others speak over it, and back up after, as [`duck_keys`] finds;
+    /// any volume keys it had are replaced.
+    DuckClip {
+        /// The clip turned down: a song, a video's sound.
+        item: ItemId,
+        /// The clips that speak, each with where its file is speech.
+        voices: Vec<(ItemId, Speech)>,
+        /// Its gain under speech, as a share of its own: 0 to 1.
+        level: f64,
+        /// How long it takes to go down before the words and to come up
+        /// after them.
+        fade: TickDur,
+    },
     /// `updateClip`: some of a clip's settings.
     UpdateClip {
         /// The clip.
@@ -1021,6 +1057,8 @@ impl Command {
             Command::MergeClips { .. } => "Merge clips",
             Command::ConsolidateClips { .. } => "Consolidate clips",
             Command::RemoveClips { .. } => "Delete",
+            Command::RemovePauses { .. } => "Remove pauses",
+            Command::DuckClip { .. } => "Duck under speech",
             Command::UpdateClip { .. } => "Edit clip",
             Command::StyleTextRange { .. } | Command::ClearTextStyles { .. } => "Style words",
             Command::SetClipSpeed { .. } => "Change speed",
@@ -1407,6 +1445,19 @@ impl Ed<'_> {
             C::MergeClips { items } => self.merge(items),
             C::ConsolidateClips { items, file } => self.consolidate(items, file),
             C::RemoveClips { items, ripple } => self.remove_clips(items, *ripple),
+            C::RemovePauses {
+                item,
+                speech,
+                fillers,
+                longest,
+                keep,
+            } => self.remove_pauses(*item, speech, fillers, *longest, *keep),
+            C::DuckClip {
+                item,
+                voices,
+                level,
+                fade,
+            } => self.duck_clip(*item, voices, *level, *fade),
             C::UpdateClip { item, patch } => self.update_clip(*item, patch),
             C::StyleTextRange {
                 item,
