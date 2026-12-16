@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 
-//! A transcription, or a read aloud, in a process of its own: the
-//! [`concat_worker::Job`]s the window hands its captions and its many-voices
-//! speech to on a desktop.
+//! A transcription, a read aloud, or a hearing for speech, in a process
+//! of its own: the [`concat_worker::Job`]s the window hands its captions,
+//! its many-voices speech and its pause and duck edits to on a desktop.
 //!
 //! whisper.cpp is native code, and when it fails it does not return an
 //! error: a transcription that overran its stack closed the editor with
@@ -28,7 +28,7 @@ use concat_worker::{Context, Event, Policy};
 use serde::{Deserialize, Serialize};
 
 use crate::JobStage;
-use crate::transcribe::{Segment, TranscribeRequest, Transcriber};
+use crate::transcribe::{HeardSpeech, Segment, TranscribeRequest, Transcriber, speech_in};
 use crate::tts::{SpeakRequest, SpeakResult, Speech};
 
 /// The transcription job, as the worker table names it.
@@ -225,4 +225,103 @@ pub fn speak(
 /// Stops the read running in a worker, if one is.
 pub fn cancel_speech() {
     CANCEL_SPEECH.store(true, Ordering::Relaxed);
+}
+
+/// Where stretches of files are speech, as the worker table names it:
+/// Silero runs in whisper.cpp's native code, which may fail the way a
+/// transcription does, so the window hears speech in a worker too.
+pub struct HearSpeech;
+
+/// One stretch of a file to hear for speech.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Stretch {
+    /// The file.
+    pub path: String,
+    /// Which of its sound streams, by index; the first when none.
+    pub stream: Option<u32>,
+    /// Seconds into it where the stretch starts.
+    pub from: f64,
+    /// How long the stretch is, in seconds; to the file's end when none.
+    pub window: Option<f64>,
+}
+
+/// What a worker needs to hear speech: where the models are, and the
+/// stretches, heard in turn.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HearOrder {
+    /// [`AppDirs::config`].
+    pub config: PathBuf,
+    /// [`AppDirs::data`], where the voice detector is written.
+    pub data: PathBuf,
+    /// What to hear.
+    pub stretches: Vec<Stretch>,
+}
+
+impl concat_worker::Job for HearSpeech {
+    const NAME: &'static str = "hear-speech";
+    type Request = HearOrder;
+    /// How many of the stretches are heard.
+    type Progress = usize;
+    type Output = Vec<HeardSpeech>;
+
+    fn run(order: HearOrder, context: &Context<usize>) -> Result<Vec<HeardSpeech>, Halt> {
+        let report = context.reporter();
+        hear_in_turn(
+            &AppDirs {
+                config: order.config,
+                data: order.data,
+            },
+            &order.stretches,
+            &context.cancel_handle(),
+            |done| report(&done),
+        )
+    }
+
+    /// A minute of sound is heard in a fraction of a second; reading a
+    /// long file off a slow disk is the most of it.
+    fn quiet(_last: Option<&usize>) -> Duration {
+        Duration::from_secs(5 * 60)
+    }
+}
+
+/// Each of `stretches` heard in this process, in turn, `progress` told
+/// how many are done after each.
+pub fn hear_in_turn(
+    dirs: &AppDirs,
+    stretches: &[Stretch],
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize),
+) -> Result<Vec<HeardSpeech>, Halt> {
+    let mut heard = Vec::with_capacity(stretches.len());
+    for stretch in stretches {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Halt::Cancelled);
+        }
+        heard.push(speech_in(
+            dirs,
+            &stretch.path,
+            stretch.stream,
+            stretch.from,
+            stretch.window,
+        )?);
+        progress(heard.len());
+    }
+    Ok(heard)
+}
+
+/// The window's side: hears `stretches` in a worker of `program`, or, when
+/// no worker could be started, here.
+pub fn hear(
+    program: &Path,
+    dirs: &AppDirs,
+    stretches: Vec<Stretch>,
+) -> Result<Vec<HeardSpeech>, Halt> {
+    let order = HearOrder {
+        config: dirs.config.clone(),
+        data: dirs.data.clone(),
+        stretches,
+    };
+    let never = AtomicBool::new(false);
+    concat_worker::run::<HearSpeech>(program, &order, &Policy::once(), &never, |_| {})
+        .unwrap_or_else(|| hear_in_turn(dirs, &order.stretches, &never, |_| {}))
 }
