@@ -1637,6 +1637,22 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_beats_cut(on_window!(|state| {
         state.cut_on_beats();
     }));
+    // ── Audio › Pauses and Duck under speech ──
+    editor.on_talk_pace_changed(on_window!(|state, index: i32| {
+        state.talk.pace = index.clamp(0, 2);
+    }));
+    editor.on_talk_fillers_changed(on_window!(|state, on: bool| {
+        state.talk.fillers = on;
+    }));
+    editor.on_talk_remove_pauses(on_window!(|state| {
+        state.remove_pauses();
+    }));
+    editor.on_talk_duck_changed(on_window!(|state, index: i32| {
+        state.talk.duck = index.clamp(0, 2);
+    }));
+    editor.on_talk_duck_under_speech(on_window!(|state| {
+        state.duck_under_speech();
+    }));
     editor.on_chain_toggle(on_window!(|state, audio: bool, index: i32| {
         state.chain_toggle(audio, index);
     }));

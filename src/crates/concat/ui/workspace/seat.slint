@@ -285,6 +285,16 @@ export component Seat inherits Rectangle {
             beats-on-changed(on) => { Editor.beats-on-changed(on); }
             beats-marks-changed(index) => { Editor.beats-marks-changed(index); }
             beats-cut => { Editor.beats-cut(); }
+            talk-pace: Editor.talk-pace;
+            talk-fillers: Editor.talk-fillers;
+            talk-fillers-ready: Editor.talk-fillers-ready;
+            talk-duck: Editor.talk-duck;
+            talk-busy: Editor.talk-busy;
+            talk-pace-changed(index) => { Editor.talk-pace-changed(index); }
+            talk-fillers-changed(on) => { Editor.talk-fillers-changed(on); }
+            talk-remove-pauses => { Editor.talk-remove-pauses(); }
+            talk-duck-changed(index) => { Editor.talk-duck-changed(index); }
+            talk-duck-under-speech => { Editor.talk-duck-under-speech(); }
 
             catalogue-effects: Editor.catalogue-effects;
             catalogue-audio: Editor.catalogue-audio;

@@ -235,6 +235,11 @@ impl Studio {
         editor.set_beats_note(beats.note.into());
         editor.set_beats_on(beats.on);
         editor.set_beats_marks(beats.marks);
+        editor.set_talk_pace(self.talk.pace);
+        editor.set_talk_fillers(self.talk.fillers);
+        editor.set_talk_fillers_ready(self.fillers_ready());
+        editor.set_talk_duck(self.talk.duck);
+        editor.set_talk_busy(self.talk.busy.index());
         let doc = self.doc();
         sync(
             &models.tabs,

@@ -10,7 +10,7 @@ import { Pane, PaneBody, PaneScroll } from "pane.slint";
 import { PaneKind, PaneSwitcher } from "pane-switcher.slint";
 import { EffectData } from "../demo/effects-panel.slint";
 import {
-    AdjustPanel, AppliedEntryData, AppliedParamData, AudioPanel, BackgroundRows, BeatsPanel, ProcessorRows,
+    AdjustPanel, AppliedEntryData, AppliedParamData, AudioPanel, BackgroundRows, BeatsPanel, ProcessorRows, TalkPanel,
     TransitionChoiceData,
     AnimatePanel, CatalogueEntryData, ChainChoiceData, ColourKnobData, EnhancePanel, FilterPanel, PresetStack,
     TransitionPanel, VideoPanel,
@@ -253,6 +253,17 @@ export component ConfigPane inherits Rectangle {
     callback beats-on-changed(on: bool);
     callback beats-marks-changed(index: int);
     callback beats-cut();
+    /// Audio › Pauses and Duck under speech; see Editor.talk-pace.
+    in property <int> talk-pace;
+    in property <bool> talk-fillers;
+    in property <bool> talk-fillers-ready;
+    in property <int> talk-duck;
+    in property <int> talk-busy;
+    callback talk-pace-changed(index: int);
+    callback talk-fillers-changed(on: bool);
+    callback talk-remove-pauses();
+    callback talk-duck-changed(index: int);
+    callback talk-duck-under-speech();
     callback chain-toggle(audio: bool, index: int);
     callback chain-move-by(audio: bool, index: int, delta: int);
     callback chain-remove(audio: bool, index: int);
@@ -1014,6 +1025,20 @@ export component ConfigPane inherits Rectangle {
                         on-changed(on) => { root.beats-on-changed(on); }
                         marks-changed(index) => { root.beats-marks-changed(index); }
                         cut => { root.beats-cut(); }
+                    }
+                    // A talk's pauses, and the clip turned down under
+                    // someone speaking: for any clip with sound.
+                    if root.beats-shown && !root.selected.batch-volume: TalkPanel {
+                        pace: root.talk-pace;
+                        fillers: root.talk-fillers;
+                        fillers-ready: root.talk-fillers-ready;
+                        duck: root.talk-duck;
+                        busy: root.talk-busy;
+                        pace-changed(index) => { root.talk-pace-changed(index); }
+                        fillers-changed(on) => { root.talk-fillers-changed(on); }
+                        remove-pauses => { root.talk-remove-pauses(); }
+                        duck-changed(index) => { root.talk-duck-changed(index); }
+                        duck-under-speech => { root.talk-duck-under-speech(); }
                     }
                 }
 

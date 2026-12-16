@@ -58,6 +58,7 @@ fn main() -> Result<(), slint::PlatformError> {
             concat_worker::entry::<concat_host::export_apart::Export>(),
             concat_worker::entry::<concat_speech::apart::Transcribe>(),
             concat_worker::entry::<concat_speech::apart::Speak>(),
+            concat_worker::entry::<concat_speech::apart::HearSpeech>(),
         ];
         let status = concat_worker::serve(&table, job);
         // Its last lines, out to the window before the process goes:
