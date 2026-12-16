@@ -67,7 +67,7 @@ use crate::time::{Tick, TickDur, TickLen};
 
 pub use captions::{CaptionEdit, caption_matches};
 pub use heard::played_at;
-pub use speech::{Sounded, Speech, duck_keys, pause_cuts, sounded};
+pub use speech::{Sounded, Speech, duck_keys, pause_cuts, sounded, speakers_over};
 pub use speed::{speed_from_decimal, speed_graph};
 
 /// The shortest a trim, a split or a speed change leaves a clip: a

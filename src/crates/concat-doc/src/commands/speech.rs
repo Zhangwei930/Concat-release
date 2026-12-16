@@ -111,6 +111,31 @@ pub fn sounded(m: &Model, clip: ItemId) -> Option<Sounded> {
     })
 }
 
+/// The clips that may speak over `clip`: every other clip of its
+/// timeline with sound that plays while it does, on a lane that is heard
+/// and not muted itself. `None` when there is no such clip as `clip`.
+pub fn speakers_over(m: &Model, clip: ItemId) -> Option<Vec<ItemId>> {
+    let item = m.items.get(clip)?;
+    let sequence = m.lanes.get(item.lane)?.sequence;
+    let end = item.end()?;
+    Some(
+        m.items
+            .iter()
+            .filter(|(id, other)| {
+                *id != clip
+                    && !other.sound.muted
+                    && other.start < end
+                    && other.end().is_some_and(|other_end| other_end > item.start)
+                    && m.lanes
+                        .get(other.lane)
+                        .is_some_and(|lane| lane.sequence == sequence && !lane.muted)
+                    && sounded(m, *id).is_some()
+            })
+            .map(|(id, _)| id)
+            .collect(),
+    )
+}
+
 /// The timeline tick at which `clip` plays source tick `s`.
 fn on_timeline(clip: &Item, s: f64) -> Option<f64> {
     let at = timeline_at(clip, content_of(map_of(clip)?, s)?);

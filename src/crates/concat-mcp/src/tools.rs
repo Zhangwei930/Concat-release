@@ -2079,7 +2079,7 @@ fn duck(arguments: Value, backend: &mut dyn Backend) -> Result<(Value, Value), A
     };
     let voices = match named {
         Some(named) => named,
-        None => voices_over(model, id)
+        None => concat_doc::commands::speakers_over(model, id)
             .ok_or_else(|| ApiError::invalid(format!("no clip {clip} on the timeline")))?,
     };
     // One hearing a stretch of a file, however many clips play it.
@@ -2130,36 +2130,6 @@ fn duck(arguments: Value, backend: &mut dyn Backend) -> Result<(Value, Value), A
         "level": level,
     });
     Ok((view, ducked))
-}
-
-/// The clips that may speak over `clip`: every other clip of its timeline
-/// with sound that plays while it does, on a lane that is heard, not
-/// muted itself. `None` when there is no such clip as `clip`.
-pub(crate) fn voices_over(
-    model: &concat_doc::model::Model,
-    clip: concat_doc::model::ItemId,
-) -> Option<Vec<concat_doc::model::ItemId>> {
-    let item = model.items.get(clip)?;
-    let sequence = model.lanes.get(item.lane)?.sequence;
-    let end = item.end()?;
-    Some(
-        model
-            .items
-            .iter()
-            .filter(|(id, other)| {
-                *id != clip
-                    && !other.sound.muted
-                    && other.start < end
-                    && other.end().is_some_and(|other_end| other_end > item.start)
-                    && model
-                        .lanes
-                        .get(other.lane)
-                        .is_some_and(|lane| lane.sequence == sequence && !lane.muted)
-                    && concat_doc::commands::sounded(model, *id).is_some()
-            })
-            .map(|(id, _)| id)
-            .collect(),
-    )
 }
 
 /// `transitions_set`: one transition on every cut of a lane, as one
