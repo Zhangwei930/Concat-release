@@ -290,6 +290,38 @@ fn a_filler_is_cut_however_short_with_the_pause_it_fills() {
     assert_eq!(cuts, [(2.0, 2.9), (5.1, 6.8), (9.0, 9.3), (10.1, 12.0)]);
 }
 
+/// A filler heard a little short of its sound - "嗯" timed from 4.51 to
+/// 4.71 s where the voice detector hears it to 4.85 - takes the whole of
+/// that sound with it, not leaving its tail as a word; a filler that is
+/// the lesser part of a stretch of speech takes only itself.
+#[test]
+fn the_sound_a_filler_is_most_of_goes_with_it() {
+    let (h, _, clip) = talk();
+    let speech = vec![
+        (secs(1.0), secs(3.0)),
+        (secs(4.5), secs(4.85)),
+        (secs(5.04), secs(8.0)),
+    ];
+    let cuts = |fillers: &[(Tick, Tick)]| -> Vec<(f64, f64)> {
+        pause_cuts(m(&h), clip, &speech, fillers, dur(0.5), dur(0.1))
+            .unwrap()
+            .iter()
+            .map(|(a, b)| (seconds(*a), seconds(*b)))
+            .collect()
+    };
+    // The silence 3-4.5 and the hum to 4.85 go, a tenth kept beside the
+    // words either side: 3.1 to 4.94 of the file, on the frame grid.
+    assert_eq!(
+        cuts(&[(secs(4.51), secs(4.71))]),
+        [(2.0, 2.9), (5.1, 6.933), (10.1, 12.0)]
+    );
+    // Heard inside the long stretch, it is cut alone.
+    assert_eq!(
+        cuts(&[(secs(6.0), secs(6.3))]),
+        [(2.0, 2.9), (5.1, 6.4), (8.0, 8.3), (10.1, 12.0)]
+    );
+}
+
 /// A clip with no speech in it is refused, and changes nothing.
 #[test]
 fn a_clip_no_one_speaks_in_is_refused() {

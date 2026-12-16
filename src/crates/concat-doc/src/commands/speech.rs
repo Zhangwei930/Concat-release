@@ -158,7 +158,8 @@ fn snapped(m: &Model, lane: LaneId, t: f64) -> Tick {
 /// before the first word and the one after the last to `keep` beside
 /// them. A filler is cut however short, with the silence either side of
 /// it down to `keep`: it is not speech, and the pause it fills goes with
-/// it. Each cut lies on the frame grid; one that would leave a piece of
+/// it. A stretch of speech a filler is the most of is all filler, since a
+/// recogniser times one a little short of its sound. Each cut lies on the frame grid; one that would leave a piece of
 /// the clip shorter than [`MIN_LEN`] is widened over it.
 ///
 /// `speech` and `fillers` are spans of the clip's file. Refused for a
@@ -178,8 +179,23 @@ pub fn pause_cuts(
     let (Some((low, high)), Some(end)) = (shown(item), item.end()) else {
         return refuse("Only a video or a sound has pauses to take out.");
     };
-    let fillers = inside(fillers, low, high);
-    let spans = without(&inside(speech, low, high), &fillers);
+    let spans = inside(speech, low, high);
+    // A stretch of speech the fillers take the most of is all filler: a
+    // recogniser times "嗯" a little short of the sound it is, and what it
+    // leaves of it is a sliver of hum, not a word.
+    let mut filled = inside(fillers, low, high);
+    for (a, b) in &spans {
+        let covered: f64 = filled
+            .iter()
+            .map(|(x, y)| (y.min(*b) - x.max(*a)).max(0.0))
+            .sum();
+        if covered * 2.0 > b - a {
+            filled.push((*a, *b));
+        }
+    }
+    filled.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let fillers = joined(filled, 0.0);
+    let spans = without(&spans, &fillers);
     if spans.is_empty() {
         return refuse("No one is heard speaking in this clip.");
     }
