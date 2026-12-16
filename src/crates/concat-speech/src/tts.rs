@@ -14,6 +14,9 @@
 //! **The phone's voice**, on Android, is the phone's own text-to-speech
 //! engine - Google's, or whichever the phone has - with nothing to
 //! download: the platform crate hands it over through [`set_system_voice`].
+//! On a Mac the same family is **the Mac's voice**, its own voices read
+//! through `say` ([`crate::mac_voice`]), a voice of the text's language
+//! chosen for it: what reads Chinese, Japanese and Korean there.
 //!
 //! Three pieces:
 //!
@@ -83,9 +86,17 @@ pub fn set_system_voice(voice: Box<SystemVoice>) {
     let _ = SYSTEM_VOICE.set(voice);
 }
 
-/// Whether this build has a phone's voice to offer.
+/// Whether this build has a system voice to offer: the one a phone
+/// handed over, or a Mac's own.
 fn system_voice() -> Option<&'static SystemVoice> {
-    SYSTEM_VOICE.get().map(Box::as_ref)
+    if let Some(voice) = SYSTEM_VOICE.get() {
+        return Some(voice.as_ref());
+    }
+    #[cfg(target_os = "macos")]
+    if crate::mac_voice::available() {
+        return Some(&crate::mac_voice::say);
+    }
+    None
 }
 
 /// The most the phone's engine reads in one go: Android's
@@ -119,10 +130,18 @@ const KNOWN_MODELS: &[KnownModel] = &[
         blurb: "54 voices in eight languages: English, Spanish, French, Hindi, Italian, Japanese, Chinese and Portuguese. Quick, and light on the machine.",
         approx_bytes: crate::kokoro::BYTES,
     },
+    #[cfg(not(target_os = "macos"))]
     KnownModel {
         id: SYSTEM_ID,
         label: "Phone voice",
         blurb: "Your phone's own voice: instant, in its language, with nothing to download.",
+        approx_bytes: 0,
+    },
+    #[cfg(target_os = "macos")]
+    KnownModel {
+        id: SYSTEM_ID,
+        label: "Mac voice",
+        blurb: "This Mac's own voices: instant, with nothing to download, in a voice of the text's language - the one that reads Chinese, Japanese and Korean.",
         approx_bytes: 0,
     },
 ];
@@ -979,13 +998,13 @@ fn speak_on_the_phone(
             };
             concat_media::AudioDecoder::open(&part, &options)
                 .and_then(|mut decoder| decoder.collect_f32())
-                .map_err(|error| format!("could not read the phone's voice back: {error}"))
+                .map_err(|error| format!("could not read the system voice back: {error}"))
         });
         let _ = std::fs::remove_file(&part);
         samples.extend(read?);
     }
     if samples.is_empty() {
-        return Err("the phone's voice produced no audio for this text".into());
+        return Err("the system voice produced no audio for this text".into());
     }
     std::fs::write(file, wav_bytes(&samples, rate))
         .map_err(|error| format!("could not write {}: {error}", file.display()))?;
@@ -1166,13 +1185,20 @@ mod tests {
         }
     }
 
-    /// The phone's voice is offered only where a phone handed one over,
-    /// and is never Concat's to download or remove.
+    /// The system voice is offered only where a phone handed one over or
+    /// a Mac has its own, and is never Concat's to download or remove.
     #[test]
     fn the_phones_voice_is_offered_only_with_a_phone() {
+        #[cfg(not(target_os = "macos"))]
         assert!(
             !offered(SYSTEM_ID),
             "no phone has handed a voice over in a test"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            offered(SYSTEM_ID),
+            crate::mac_voice::available(),
+            "a Mac offers its own voices"
         );
         assert!(offered("chatterbox-turbo-q8"));
         let speech = Speech::new();

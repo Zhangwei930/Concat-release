@@ -72,10 +72,16 @@ Tools are named for what they do, and their argument schemas are generated from 
 | Picture | `clip_masks`, `mask_key_set`, `clip_stabilize`, `timeline_background` |
 | Titles and captions | `title_add`, `shapes_list` (the Stickers cards and the style each places), `title_style_words` (some words in another colour, weight, size...), `title_clear_word_styles`, `captions_add` (on a caption lane of their own; restyle them all with `edit_apply` and `setCaptionLook`) |
 | Keyframes and effects | `keyframe_set`, `keyframe_clear`, `effects_list`, `effect_layer_add`, `effect_key_set` |
+| Transitions | `transitions_set` (one transition on every cut of a lane in one step - a cross-fade unless another is named - shortened where a clip is short; `id: "none"` takes them off) |
+| Voice | `narration_add` (words read aloud and laid on the timeline in one call, the music under it turned down when asked; on a Mac, Chinese, Japanese and Korean are read in the Mac's own voice, with nothing to download), `models_list`, `models_download` |
 | Anything else | `edit_apply` (any edit command, or a batch of them as one undo step), `edit_undo`, `edit_redo` |
 | Templates | `template_list`, `template_instantiate` |
 | Export | `export_start`, `export_status`, `export_wait` (with progress), `export_cancel` |
 | Looking | `preview_frame` (the composited frame as an image), `project_cover` (the project's cover as a PNG), `clips_bounds` (where each title and shape is drawn) |
+
+### Pictures to a video
+
+An agent that makes pictures - Codex, Antigravity, any that can write image files - can turn them into a video in a few calls: `project_create`, `media_import` for each picture (and a song, if there is one), then `quick_cut` with the brief in the person's words, such as `20 s vertical, dissolve transitions, title: Kyoto, narration: Autumn in Kyoto, when the maples turn red.`, then `export_start` and `export_wait`. The narration is read aloud, the cut made as long as it needs and the song turned down under it; on a Mac a Chinese narration is read in the Mac's own voice. Captions of it go on as for any speech, with `captions_transcribe` and `captions_place`.
 
 Edits stay in memory until `project_save`, as in the window. Times are seconds; a keyframe's position is a fraction of its clip (0 to 1); sizes and offsets are fractions of the frame.
 

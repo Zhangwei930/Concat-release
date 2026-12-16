@@ -30,6 +30,8 @@ mod hans_table;
 pub mod isolate;
 #[cfg(feature = "kokoro")]
 pub mod kokoro;
+#[cfg(target_os = "macos")]
+pub mod mac_voice;
 #[cfg(feature = "parakeet")]
 pub mod parakeet;
 pub mod transcribe;
