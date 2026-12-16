@@ -67,12 +67,13 @@ Tools are named for what they do, and their argument schemas are generated from 
 | --- | --- |
 | Projects | `project_list`, `project_create`, `project_open`, `project_save`, `project_close`, `project_set_video` |
 | Reading | `timeline_read` (compact: lanes, clips in time order, media, ids), `project_get` (everything), `concat_version` |
-| Media | `media_probe`, `media_import`, `media_look` (pictures of a file at chosen instants, as one sheet to look at before cutting), `media_beats` (a song's tempo, beats and downbeats, to cut on the music) |
+| Media | `media_probe`, `media_import`, `media_look` (pictures of a file at chosen instants, as one sheet to look at before cutting), `media_beats` (a song's tempo, beats and downbeats, to cut on the music), `media_speech` (where a file is speech, by the voice detector the captions are timed by) |
 | Editing | `clip_add`, `clips_add_sequence`, `clips_add_ranges`, `clip_trim`, `clips_split`, `clips_move`, `clips_move_to_new_lane`, `clips_remove`, `clip_update`, `clip_transform`, `clip_speed`, `clip_frame`, `track_add`, `timeline_linkage` |
 | Picture | `clip_masks`, `mask_key_set`, `clip_stabilize`, `timeline_background` |
 | Titles and captions | `title_add`, `shapes_list` (the Stickers cards and the style each places), `title_style_words` (some words in another colour, weight, size...), `title_clear_word_styles`, `captions_add` (on a caption lane of their own; restyle them all with `edit_apply` and `setCaptionLook`) |
 | Keyframes and effects | `keyframe_set`, `keyframe_clear`, `effects_list`, `effect_layer_add`, `effect_key_set` |
 | Transitions | `transitions_set` (one transition on every cut of a lane in one step - a cross-fade unless another is named - shortened where a clip is short; `id: "none"` takes them off) |
+| Talk | `pauses_remove` (a talking clip's pauses cut in one step, the "um"s and "嗯"s too with `fillers: true`; what follows closes up and captions stay on their words), `music_duck` (a song turned down wherever someone speaks over it, and back up between) |
 | Voice | `narration_add` (words read aloud and laid on the timeline in one call, the music under it turned down when asked; on a Mac, Chinese, Japanese and Korean are read in the Mac's own voice, with nothing to download), `models_list`, `models_download` |
 | Anything else | `edit_apply` (any edit command, or a batch of them as one undo step), `edit_undo`, `edit_redo` |
 | Templates | `template_list`, `template_instantiate` |
