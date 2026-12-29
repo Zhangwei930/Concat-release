@@ -119,6 +119,8 @@ export enum Glyph {
     /// `full-screen-exit` is the four coming back in
     full-screen,
     full-screen-exit,
+    /// two corners crossing: a picture trimmed to a frame
+    crop,
     rows,
     film,
     music,
@@ -153,6 +155,10 @@ export enum Glyph {
     snap-playhead,
     fold,
     link,
+    /// a head and shoulders: who is signed in, or nobody yet
+    user,
+    /// out through a door: signing out
+    log-out,
     /// the preview axis: a hairline with the pointer beside it
     axis,
     /// trim follow: the playhead between two arrows pulling an edge
@@ -183,6 +189,7 @@ export enum Glyph {
     info,
     help,
     folder,
+    folder-plus,
     /// the launch screen's learn-and-community cards: the guides, the
     /// first edit, a problem to report, and the way out to a web page
     book,
@@ -293,6 +300,13 @@ export component Icon inherits Rectangle {
     if root.glyph == Glyph.folder: Stroked {
         size: root.size; tint: root.tint; weight: root.weight;
         commands: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9"
+            + "A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z";
+    }
+
+    // lucide/folder-plus
+    if root.glyph == Glyph.folder-plus: Stroked {
+        size: root.size; tint: root.tint; weight: root.weight;
+        commands: "M12 10v6 M9 13h6 M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9"
             + "A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z";
     }
 
@@ -588,6 +602,18 @@ export component Icon inherits Rectangle {
             + " 0 0 1 2 -2Z M7 11V7a5 5 0 0 1 9.9-1";
     }
 
+    // lucide/user
+    if root.glyph == Glyph.user: Stroked {
+        size: root.size; tint: root.tint; weight: root.weight;
+        commands: "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2 M8 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z";
+    }
+
+    // lucide/log-out
+    if root.glyph == Glyph.log-out: Stroked {
+        size: root.size; tint: root.tint; weight: root.weight;
+        commands: "M9 21H5a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2h4 M16 17l5 -5l-5 -5 M21 12H9";
+    }
+
     // lucide/copy
     if root.glyph == Glyph.copy: Stroked {
         size: root.size; tint: root.tint; weight: root.weight;
@@ -792,6 +818,12 @@ export component Icon inherits Rectangle {
         size: root.size; tint: root.tint; weight: root.weight;
         commands: "M15 15l6 6 M15 9l6-6 M21 16v5h-5 M21 8V3h-5 M3 16v5h5 M3 21l6-6"
             + " M3 8V3h5 M9 9L3 3";
+    }
+
+    // lucide/crop
+    if root.glyph == Glyph.crop: Stroked {
+        size: root.size; tint: root.tint; weight: root.weight;
+        commands: "M6 2v14a2 2 0 0 0 2 2h14 M18 22V8a2 2 0 0 0-2-2H2";
     }
 
     // The four coming back in — the picture gives the screen back.

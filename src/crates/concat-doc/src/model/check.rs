@@ -18,10 +18,10 @@ use crate::time::{Tick, TickDur, TickLen};
 
 use super::animated::{Animated, Ease, Key};
 use super::effect::{Effect, Mask, MaskSource, Param};
-use super::ids::{ItemId, LaneId, MaskId, MediaId, SequenceId, known};
+use super::ids::{FolderId, ItemId, LaneId, MaskId, MediaId, SequenceId, known};
 use super::index::lowest;
 use super::item::{Content, Heard, Item, LinkKind, MediaCut, Take};
-use super::look::{ShapeStyle, Title};
+use super::look::{Finish, ShapeStyle, Title};
 use super::media::{Media, MediaKind};
 use super::sequence::{Background, Cover, Marker};
 use super::timing::{GraphFault, TimeCurve, TimeMap, dur_in_range, len_in_range, tick_in_range};
@@ -92,6 +92,8 @@ pub enum Rule {
     },
     /// A sequence's name is empty or only spaces.
     BlankName,
+    /// A folder of the bin is inside itself, however far down.
+    FolderInItself,
     /// An effect names no package.
     EmptyPackage,
     /// An effect's knob has no name, or has neither a value nor keys.
@@ -538,8 +540,82 @@ pub(crate) fn media(cx: &mut Check<'_>) {
     }
 }
 
+/// Every folder is in one that is there, or in none, and in no folder that
+/// is inside itself; and no file is in one that is gone.
+pub(crate) fn folders(cx: &mut Check<'_>) {
+    let changes = &cx.changes.folders;
+    let written = changes.added.iter().map(|(id, f)| (*id, f));
+    let rewritten = changes.replaced.iter().map(|r| (r.id, &r.new));
+    let after = cx.after;
+    for (id, folder) in written.chain(rewritten) {
+        if folder.name.trim().is_empty() {
+            cx.fault(id.any(), Rule::BlankName);
+        }
+        let Some(parent) = folder.parent else {
+            continue;
+        };
+        if !after.folders.contains(parent) {
+            cx.fault(
+                id.any(),
+                Rule::Dangling {
+                    what: "parent",
+                    to: parent.any(),
+                },
+            );
+        } else if after.way_to(parent).contains(&id) || leads_round(after, parent) {
+            cx.fault(id.any(), Rule::FolderInItself);
+        }
+    }
+    if changes.removed.is_empty() {
+        return;
+    }
+    let gone: BTreeSet<FolderId> = changes.removed.iter().map(|(id, _)| *id).collect();
+    for (id, folder) in after.folders.iter() {
+        if let Some(parent) = folder.parent.filter(|parent| gone.contains(parent)) {
+            cx.fault(
+                id.any(),
+                Rule::Dangling {
+                    what: "parent",
+                    to: parent.any(),
+                },
+            );
+        }
+    }
+    for (id, file) in after.media.iter() {
+        if let Some(folder) = file.folder.filter(|folder| gone.contains(folder)) {
+            cx.fault(
+                id.any(),
+                Rule::Dangling {
+                    what: "folder",
+                    to: folder.any(),
+                },
+            );
+        }
+    }
+}
+
+/// Whether going up from `folder` never comes to the bin's floor.
+fn leads_round(model: &Model, folder: FolderId) -> bool {
+    model
+        .way_to(folder)
+        .first()
+        .and_then(|top| model.folders.get(*top))
+        .is_some_and(|top| top.parent.is_some())
+}
+
 fn one_media(cx: &mut Check<'_>, id: MediaId, file: &Media) {
     let any = id.any();
+    if let Some(folder) = file.folder
+        && !cx.after.folders.contains(folder)
+    {
+        cx.fault(
+            any,
+            Rule::Dangling {
+                what: "folder",
+                to: folder.any(),
+            },
+        );
+    }
     if let Some(length) = file.length {
         cx.len(any, "length", length);
     }
@@ -1250,6 +1326,9 @@ fn title(cx: &mut Check<'_>, id: AnyId, title: &Title) {
     if let Some(index) = super::look::bad_word(title) {
         cx.fault(id, Rule::BadWord { index });
     }
+    if let Some(worn) = &title.finish {
+        finish(cx, id, worn);
+    }
     if let Some(looks) = &title.word_looks {
         for look in [
             &looks.upcoming,
@@ -1279,6 +1358,58 @@ fn title(cx: &mut Check<'_>, id: AnyId, title: &Title) {
                 domain,
             );
         }
+    }
+}
+
+fn finish(cx: &mut Check<'_>, id: AnyId, finish: &Finish) {
+    let mut number = |name, value, domain| cx.number(id, name, value, domain);
+    if let Some(blend) = &finish.blend {
+        number("title.finish.blend.angle", blend.angle, Domain::Any);
+        for stop in &blend.stops {
+            number("title.finish.blend.at", stop.at, Domain::Unit);
+        }
+    }
+    for line in &finish.outlines {
+        number(
+            "title.finish.outlines.width",
+            line.width,
+            Domain::NonNegative,
+        );
+    }
+    for shadow in &finish.shadows {
+        number("title.finish.shadows.angle", shadow.angle, Domain::Any);
+        for (name, value) in [
+            ("title.finish.shadows.distance", shadow.distance),
+            ("title.finish.shadows.blur", shadow.blur),
+            ("title.finish.shadows.spread", shadow.spread),
+        ] {
+            number(name, value, Domain::NonNegative);
+        }
+    }
+    if let Some(depth) = &finish.depth {
+        number("title.finish.depth.angle", depth.angle, Domain::Any);
+        number(
+            "title.finish.depth.distance",
+            depth.distance,
+            Domain::NonNegative,
+        );
+    }
+    if let Some(plate) = &finish.plate {
+        number(
+            "title.finish.plate.slant",
+            plate.slant,
+            Domain::Between(-2.0, 2.0),
+        );
+        number(
+            "title.finish.plate.top",
+            plate.top,
+            Domain::Between(0.0, 0.95),
+        );
+        number(
+            "title.finish.plate.edge_width",
+            plate.edge_width,
+            Domain::NonNegative,
+        );
     }
 }
 

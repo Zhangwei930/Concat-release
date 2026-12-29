@@ -17,15 +17,26 @@ import "../../concat-text/fonts/HankenGrotesk-Bold.ttf";
 import "../../concat-text/fonts/HankenGrotesk-Italic.ttf";
 
 import { Theme } from "theme/theme.slint";
-import { Bezier, Curves, Fmt, Focus, Payload } from "util.slint";
+import { Bezier, Curves, Fmt, Focus, Gesture, Payload } from "util.slint";
 import { EffectData } from "demo/effects-panel.slint";
 import {
     MediaFilter,
+    MediaCrumb,
     MediaItemData,
     MediaKind,
     SourcePreview,
-    TextPresetData,
+    TextShelf,
 } from "workspace/media-pane.slint";
+import {
+    Look,
+    LookColour,
+    LookField,
+    LookFill,
+    LookLayer,
+    LookOutlineData,
+    LookShadowData,
+    TextCardData,
+} from "inspector/look-panel.slint";
 import {
     SoundCardData,
     Sounds,
@@ -52,6 +63,7 @@ import {
     MissingMediaItem,
 } from "dialogs/relink.slint";
 import { ConfirmData, ConfirmDialog } from "dialogs/confirm.slint";
+import { AccountDialog, AccountPhase, AccountSheetData } from "dialogs/account.slint";
 import { CaptionsDialog, CaptionsSheetData } from "dialogs/captions.slint";
 import { Speech, SpeechDialog, SpeechSheetData } from "dialogs/speech.slint";
 import { NewVoiceData, NewVoiceDialog } from "dialogs/new-voice.slint";
@@ -72,15 +84,18 @@ import {
     AppliedEntryData,
     AppliedParamData,
     CatalogueEntryData,
+    Grade,
     Library,
     LibraryViewData,
     ChainChoiceData,
     TransitionChoiceData,
 } from "inspector/clip-inspector.slint";
 import { ParamFormat } from "inspector/controls.slint";
+import { SpeedRamp } from "inspector/speed-ramp.slint";
 import { ToastData, ToastLayer } from "primitives/toast.slint";
 import { TooltipLayer } from "primitives/tooltip.slint";
 import { FontSearch } from "inspector/font-picker.slint";
+import { Transcript, TranscriptKind, TranscriptLineData, TranscriptShortData, TranscriptStage, TranscriptWordData } from "workspace/transcript-page.slint";
 import { CaptionCardFrame, CaptionList, CaptionRowData, CaptionStyleCard, CaptionStyles } from "dialogs/captions.slint";
 import { Meters } from "timeline/vu-meter.slint";
 import { MotionPose, MotionTile, MotionTiles } from "inspector/motion-picker.slint";
@@ -112,13 +127,19 @@ import {
     KeyMarkData,
     KeyRowData,
 } from "workspace/keyframes-pane.slint";
-import { SpeedRamp } from "inspector/speed-ramp.slint";
 import { AgentCursorData } from "timeline/model.slint";
 
+import { CardState } from "primitives/fetch-mark.slint";
+import { LibraryAsk, ShelfAwayData } from "inspector/library.slint";
+
 export {
+    CardState,
+    LibraryAsk,
+    ShelfAwayData,
     Curves,
     Fmt,
     Focus,
+    Gesture,
     Payload,
     Theme,
     Bezier,
@@ -127,6 +148,7 @@ export {
     AppliedEntryData,
     AppliedParamData,
     CatalogueEntryData,
+    Grade,
     Library,
     LibraryViewData,
     ParamFormat,
@@ -139,6 +161,12 @@ export {
     EffectData,
     FontSearch,
     CaptionList,
+    Transcript,
+    TranscriptKind,
+    TranscriptLineData,
+    TranscriptShortData,
+    TranscriptStage,
+    TranscriptWordData,
     CaptionRowData,
     CaptionCardFrame,
     CaptionStyleCard,
@@ -148,11 +176,20 @@ export {
     MotionTile,
     MotionTiles,
     MediaFilter,
+    MediaCrumb,
     MediaItemData,
     MediaKind,
     SourcePreview,
-    TextPresetData,
     AgentCursorData,
+    TextCardData,
+    TextShelf,
+    Look,
+    LookColour,
+    LookField,
+    LookFill,
+    LookLayer,
+    LookOutlineData,
+    LookShadowData,
     Backdrop,
     BackdropData,
     ClipData,
@@ -245,7 +282,7 @@ export component App inherits Window {
     }
     property <bool> sheet-open: root.export.open || root.settings.open
         || root.project-sheet.open || root.captions.open || Speech.data.open
-        || root.start.composing || root.new-voice.open;
+        || root.start.composing || root.new-voice.open || root.account.open;
     changed sheet-open => {
         if (!root.sheet-open) {
             keys.focus();
@@ -308,8 +345,6 @@ export component App inherits Window {
     in property <int> recents-total;
     /// "0.2.7", for the launch screen's version line.
     in property <string> app-version;
-    /// CapCut keeps drafts on this machine; see `concat_host::capcut`.
-    in property <bool> capcut;
 
     // Title bar. The drag/maximize pair must be handled in main.rs — a window
     // cannot drag itself from inside the scene graph; the rest are seams like
@@ -331,7 +366,7 @@ export component App inherits Window {
     /// then, and nothing that acts on what the sheet covers.
     property <bool> sheet-up: root.start.composing || root.export.open || root.settings.open
         || root.project-sheet.open || root.new-voice.open || root.relink.open
-        || root.confirm.open;
+        || root.confirm.open || root.account.open;
     /// Which floating tool card is in front: "captions" or "speech". The
     /// one opened or grabbed last; Escape closes it first.
     property <string> front-tool: "captions";
@@ -406,11 +441,11 @@ export component App inherits Window {
     callback settings-accent-custom-changed(colour: color);
     callback settings-playhead-changed(colour: color);
     callback settings-playhead-chosen(index: int);
-    callback settings-scale-changed(index: int);
+    callback settings-size-picked(index: int);
     callback settings-playhead-stops-changed(on: bool);
     callback settings-click-moves-playhead-changed(on: bool);
     callback settings-playhead-step-changed(index: int);
-    callback settings-proxies-changed(on: bool);
+    callback settings-library-changed(on: bool);
     callback settings-remember-layout-changed(on: bool);
     callback settings-gpu-changed(on: bool);
     callback settings-magnetic-changed(on: bool);
@@ -478,8 +513,8 @@ export component App inherits Window {
     callback captions-split-changed(index: int);
     callback captions-begin();
     callback captions-cancel();
-    callback captions-import-srt();
-    callback captions-export-srt();
+    callback captions-subtitles-in();
+    callback captions-subtitles-out();
 
     // Text to speech is the Speech global's (dialogs/speech.slint), which
     // the sheet below and the dock's pane both read.
@@ -647,14 +682,25 @@ export component App inherits Window {
         // same callback. False lets the key go on up, so Escape still
         // closes a popup and Tab still moves focus.
         key-pressed(event) => {
+            if (event.text == Key.Control || event.text == Key.ControlR
+                || event.text == Key.Meta || event.text == Key.MetaR) {
+                Editor.command-held = true;
+            }
             // Escape closes the sheet on top, as its × does. A sheet busy
             // with a job keeps itself - its × is gone then too - and the
             // key is spent on it, not passed to the editor underneath.
             // Android's Back is the same key on a phone: unhandled, Slint
             // finishes the activity, so Back with Export or a sheet open
             // quit the app, a running export with it.
+            // Enter finishes a crop on the monitor, as Escape does: the
+            // crop is already made, so either key only puts the frame away.
+            if (event.text == Key.Return && Editor.stage-cropping) {
+                Editor.shortcut("crop");
+                return accept;
+            }
             if (event.text == Key.Escape || event.text == Key.Back) {
                 if (root.confirm.open) { root.confirm-dismissed(); return accept; }
+                if (root.account.open) { root.account-dismissed(); return accept; }
                 if (root.relink.open) { root.relink-dismiss(); return accept; }
                 if (root.new-voice.open) {
                     if (!root.new-voice.saving) { root.new-voice-closed(); }
@@ -680,6 +726,12 @@ export component App inherits Window {
                 }
                 if (root.captions.open) {
                     if (!root.sheets-fill || !root.captions.running) { root.captions-closed(); }
+                    return accept;
+                }
+                // A picture being cropped on the monitor: Escape lets it go,
+                // with what was trimmed kept, as a click elsewhere does.
+                if (event.text == Key.Escape && Editor.stage-cropping) {
+                    Editor.shortcut("crop");
                     return accept;
                 }
                 // A look being shown over the picture, and nothing above it.
@@ -708,6 +760,15 @@ export component App inherits Window {
             if (Editor.key-chord(event.text, event.modifiers.shift, event.modifiers.alt,
                     event.modifiers.control, event.modifiers.meta, root.on-start)) {
                 return accept;
+            }
+            return reject;
+        }
+        // The command key let go: the monitor's grips are the selection's
+        // again. Passed on, as the press was.
+        key-released(event) => {
+            if (event.text == Key.Control || event.text == Key.ControlR
+                || event.text == Key.Meta || event.text == Key.MetaR) {
+                Editor.command-held = false;
             }
             return reject;
         }
@@ -744,6 +805,7 @@ export component App inherits Window {
                     // from the window's corner, past the system's bars.
                     appmenu.request-x = at-x + root.safe-area-insets.left;
                     appmenu.request-y = 32px + root.safe-area-insets.top;
+                    appmenu.from-end = false;
                     root.menu-by-keyboard = keyboard;
                     root.menu-opened(index);
                 }
@@ -764,6 +826,22 @@ export component App inherits Window {
                 ask-open: root.ask.open;
                 ask-running: root.ask.running;
                 ask-clicked => { root.ask-toggle(); }
+                signed-in: root.signed-in;
+                account-avatar: root.account-avatar;
+                account-clicked(end-x) => {
+                    if (root.signed-in) {
+                        // The account's menu hangs from its button as File
+                        // hangs from its label, by its far edge, and is the
+                        // strip's fourth.
+                        appmenu.request-x = end-x + root.safe-area-insets.left;
+                        appmenu.from-end = true;
+                        appmenu.request-y = 32px + root.safe-area-insets.top;
+                        root.menu-by-keyboard = false;
+                        root.menu-opened(3);
+                    } else {
+                        root.account-sign-in();
+                    }
+                }
                 add-pane(kind) => { Editor.dock-add(kind); }
                 export-clicked => { root.export-clicked(); }
             }
@@ -777,7 +855,6 @@ export component App inherits Window {
                 sort: root.start.sort;
                 busy: root.start.busy;
                 version: root.app-version;
-                capcut: root.capcut;
 
                 compose => { root.start-compose(); }
                 open => { root.start-open(); }
@@ -871,8 +948,8 @@ export component App inherits Window {
             split-changed(index) => { root.captions-split-changed(index); }
             begin => { root.captions-begin(); }
             cancel => { root.captions-cancel(); }
-            import-srt => { root.captions-import-srt(); }
-            export-srt => { root.captions-export-srt(); }
+            subtitles-in => { root.captions-subtitles-in(); }
+            subtitles-out => { root.captions-subtitles-out(); }
         }
 
         SpeechDialog {
@@ -998,11 +1075,11 @@ export component App inherits Window {
         accent-custom-changed(colour) => { root.settings-accent-custom-changed(colour); }
         playhead-changed(colour) => { root.settings-playhead-changed(colour); }
         playhead-chosen(index) => { root.settings-playhead-chosen(index); }
-        scale-changed(index) => { root.settings-scale-changed(index); }
+        size-picked(index) => { root.settings-size-picked(index); }
         playhead-stops-changed(on) => { root.settings-playhead-stops-changed(on); }
         click-moves-playhead-changed(on) => { root.settings-click-moves-playhead-changed(on); }
         playhead-step-changed(index) => { root.settings-playhead-step-changed(index); }
-        proxies-changed(on) => { root.settings-proxies-changed(on); }
+        library-changed(on) => { root.settings-library-changed(on); }
         remember-layout-changed(on) => { root.settings-remember-layout-changed(on); }
         gpu-changed(on) => { root.settings-gpu-changed(on); }
         magnetic-changed(on) => { root.settings-magnetic-changed(on); }
@@ -1131,6 +1208,31 @@ export component App inherits Window {
         new-chat => { root.ask-new-chat(); }
     }
 
+    // Signing in to the Hub, from the strip's account button, on the
+    // launch screen as in the editor.
+    in property <AccountSheetData> account;
+    in property <bool> signed-in;
+    in property <AvatarData> account-avatar;
+    callback account-sign-in();
+    callback account-dismissed();
+    callback account-open-browser();
+    callback account-retry();
+
+    AccountDialog {
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: root.safe-area-insets.bottom;
+        inset-left: root.safe-area-insets.left;
+        inset-right: root.safe-area-insets.right;
+        x: 0;
+        y: root.sheets-top;
+        width: root.width;
+        height: root.height - root.sheets-top;
+        data: root.account;
+        dismissed => { root.account-dismissed(); }
+        open-browser => { root.account-open-browser(); }
+        retry => { root.account-retry(); }
+    }
+
     // Over everything but the tooltips and the menus, the sheets included:
     // an export that failed behind a dialog is exactly the case a notice is
     // for. Only its card takes events, so covering the window costs the
@@ -1176,8 +1278,13 @@ export component App inherits Window {
         token: root.app-menu-token;
         keyboard: root.menu-by-keyboard;
         selected(id) => { root.app-menu-selected(id); }
-        // The arrows walk the strip: File, Edit, View and round again.
-        neighbour(by) => { root.open-menu-from-keys(Math.mod(root.open-menu + by, 3)); }
+        // The arrows walk the strip: File, Edit, View and round again. Not
+        // from the account's menu, which is not one of the labels.
+        neighbour(by) => {
+            if (root.open-menu < 3) {
+                root.open-menu-from-keys(Math.mod(root.open-menu + by, 3));
+            }
+        }
     }
 
 }

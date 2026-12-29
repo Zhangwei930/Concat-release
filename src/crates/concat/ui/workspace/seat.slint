@@ -133,8 +133,8 @@ export component Seat inherits Rectangle {
             captions-split-changed(index) => { Editor.captions-split-changed(index); }
             captions-begin => { Editor.captions-begin(); }
             captions-cancel => { Editor.captions-cancel(); }
-            captions-import-srt => { Editor.captions-import-srt(); }
-            captions-export-srt => { Editor.captions-export-srt(); }
+            captions-subtitles-in => { Editor.captions-subtitles-in(); }
+            captions-subtitles-out => { Editor.captions-subtitles-out(); }
 
             import-media => { Editor.import-media(); }
             filter-changed(filter) => { Editor.media-filter-changed(filter); }
@@ -151,6 +151,14 @@ export component Seat inherits Rectangle {
                 Editor.media-band-selected(columns, from-col, to-col,
                     from-row, to-row, additive);
             }
+            way: Editor.media-way;
+            open-folder(id) => { Editor.media-open(id); }
+            folder-new => {
+                Editor.blur();
+                Editor.media-folder-new();
+            }
+            renamed(id, name) => { Editor.media-renamed(id, name); }
+            move-into(id, into) => { Editor.media-moved(id, into); }
             remove(id) => { Editor.media-remove(id); }
             remove-selected => { Editor.media-remove-selected(); }
             activate(id) => { Editor.media-activate(id); }
@@ -160,8 +168,6 @@ export component Seat inherits Rectangle {
             menu-token: Editor.menu-token;
             menu-selected(id) => { Editor.menu-selected(id); }
 
-            presets: Editor.style-presets;
-            language-presets: Editor.language-presets;
             catalogue-effects: Editor.catalogue-effects;
             catalogue-audio: Editor.catalogue-audio-library;
             catalogue-filters: Editor.catalogue-filters;
@@ -200,6 +206,13 @@ export component Seat inherits Rectangle {
             pane-removed => { root.removed(); }
             full: Editor.preview-full;
             full-toggled => { Editor.shortcut("preview-full"); }
+            cropping: Editor.stage-cropping;
+        trim-held <=> Editor.command-held;
+            croppable: Editor.stage-croppable;
+            crop-toggled => { Editor.shortcut("crop"); }
+            crop-shape <=> Editor.stage-crop-shape;
+            crop-shape-changed(index) => { Editor.crop-shape-changed(index); }
+            crop-reset => { Editor.crop-reset(); }
 
             previewing: Editor.library-audition != "";
             preview-ended => { Editor.library-audition-filter(Editor.library-audition); }
@@ -250,6 +263,7 @@ export component Seat inherits Rectangle {
                 Editor.stage-pressed(x, y, additive);
             }
             stage-double-pressed(x, y) => { Editor.stage-double-pressed(x, y); }
+            stage-hit(x, y) => { return Editor.stage-hit(x, y); }
             stage-grip-pressed(id, grip, x, y) => {
                 Editor.blur();
                 Editor.stage-grip-pressed(id, grip, x, y);
@@ -285,6 +299,17 @@ export component Seat inherits Rectangle {
             beats-on-changed(on) => { Editor.beats-on-changed(on); }
             beats-marks-changed(index) => { Editor.beats-marks-changed(index); }
             beats-cut => { Editor.beats-cut(); }
+            talk-pace: Editor.talk-pace;
+            talk-fillers: Editor.talk-fillers;
+            talk-fillers-ready: Editor.talk-fillers-ready;
+            talk-duck: Editor.talk-duck;
+            talk-busy: Editor.talk-busy;
+            talk-pace-changed(index) => { Editor.talk-pace-changed(index); }
+            talk-fillers-changed(on) => { Editor.talk-fillers-changed(on); }
+            talk-remove-pauses => { Editor.talk-remove-pauses(); }
+            talk-duck-changed(index) => { Editor.talk-duck-changed(index); }
+            talk-duck-under-speech => { Editor.talk-duck-under-speech(); }
+            beats-arrange => { Editor.beats-arrange(); }
 
             catalogue-effects: Editor.catalogue-effects;
             catalogue-audio: Editor.catalogue-audio;
@@ -315,6 +340,7 @@ export component Seat inherits Rectangle {
             chain-toggle(audio, index) => { Editor.chain-toggle(audio, index); }
             chain-move-by(audio, index, delta) => { Editor.chain-move-by(audio, index, delta); }
             chain-remove(audio, index) => { Editor.chain-remove(audio, index); }
+            treatment-batch(id, on) => { Editor.treatment-batch(id, on); }
             chain-set-param(audio, index, key, value) => {
                 Editor.chain-set-param(audio, index, key, value);
             }
@@ -365,41 +391,6 @@ export component Seat inherits Rectangle {
             import-font => { Editor.import-font(); }
             text-style-default => { Editor.text-style-default(); }
         }
-
-    // Declared before the views, so anything inside one of them that takes
-    // drops — the lanes — is hit first and this only ever sees what that
-    // refused. A DropArea that answers `none` passes the event on rather than
-    // swallowing it, which is what lets the two live over each other: a clip
-    // dragged from the bin onto the timeline seat lands on the lanes, and a
-    // panel dragged onto the same pixel lands here.
-    landing := DropArea {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-
-        /// Where the pointer is now, as a side. Kept so the outline below can
-        /// draw the shape the drop would leave without asking again.
-        property <DockSide> side;
-
-        can-drop(event) => {
-            self.side = root.side-at(event.position.x, event.position.y);
-            // Never its own seat, on any part of it. The middle would be a
-            // trade with itself, and an edge would split a seat and then take
-            // the panel out of the very seat being split — both of which are
-            // "nothing happens", and a target that lights up and then does
-            // nothing is worse than one that never lit up.
-            return Payload.pane-seat(Payload.text(event.data)) >= 0
-                && Payload.pane-seat(Payload.text(event.data)) != root.index
-                ? DragAction.move : DragAction.none;
-        }
-
-        dropped(event) => {
-            root.dropped-on(Payload.pane-seat(Payload.text(event.data)),
-                root.side-at(event.position.x, event.position.y));
-            return DragAction.move;
-        }
-    }
 
     if root.kind == PaneKind.keyframes: KeyframesPane {
             x: 0;
@@ -542,6 +533,39 @@ export component Seat inherits Rectangle {
             track-removed(index) => { Editor.track-removed(index); }
         }
 
+    // Over the views, and only while a panel is being carried: what the views
+    // take drops of themselves - the lanes, the bin's folders - they get, and
+    // a panel dropped anywhere on the seat is the seat's.
+    landing := DropArea {
+        enabled: Payload.panel;
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        /// Where the pointer is now, as a side. Kept so the outline below can
+        /// draw the shape the drop would leave without asking again.
+        property <DockSide> side;
+
+        can-drop(event) => {
+            self.side = root.side-at(event.position.x, event.position.y);
+            // Never its own seat, on any part of it. The middle would be a
+            // trade with itself, and an edge would split a seat and then take
+            // the panel out of the very seat being split — both of which are
+            // "nothing happens", and a target that lights up and then does
+            // nothing is worse than one that never lit up.
+            return Payload.pane-seat(Payload.text(event.data)) >= 0
+                && Payload.pane-seat(Payload.text(event.data)) != root.index
+                ? DragAction.move : DragAction.none;
+        }
+
+        dropped(event) => {
+            root.dropped-on(Payload.pane-seat(Payload.text(event.data)),
+                root.side-at(event.position.x, event.position.y));
+            return DragAction.move;
+        }
+    }
+
     // What says where the drop will land — and, on an edge, how much of the
     // seat the panel is about to take. Half the box, on the side the pointer
     // is in, is the shape the split will actually make: a preview of the
@@ -551,7 +575,7 @@ export component Seat inherits Rectangle {
     // other target in this window is drawn in — a selected clip, a band, the
     // timeline's own ghost. Nothing in it is hit-testable, so it takes nothing
     // from the DropArea underneath.
-    if landing.has-drag: Rectangle {
+    if landing.has-drag && Payload.panel: Rectangle {
         x: landing.side == DockSide.right ? root.width / 2 : 0;
         y: landing.side == DockSide.bottom ? root.height / 2 : 0;
         width: (landing.side == DockSide.left || landing.side == DockSide.right)

@@ -13,7 +13,7 @@
 //! macOS, Windows and X11, and not on Wayland, where the window listens for
 //! the drop itself; see [`crate::wayland_drop`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use slint::PlatformError;
 use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
@@ -27,10 +27,40 @@ use crate::gpu::Gpu;
 /// own; 0 follows the display. See [`apply_ui_scale`].
 static UI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// What [`apply_ui_scale`] last drew the window at, when the guard brought
+/// the chosen size down to it: a percent, 0 for the display's own, or
+/// [`FITS`] when the chosen size is what the window has.
+static UI_SCALE_DRAWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(FITS);
+
+/// [`UI_SCALE_DRAWN`] for a chosen size that fitted.
+const FITS: u32 = u32::MAX;
+
+/// The least of the screen, in the window's units, a size leaves the
+/// window: its own smallest, 900 by 560, and a taskbar's or a menu bar's
+/// height on top. A size that leaves less is too big for the screen.
+const LEAST_ROOM: (f64, f64) = (900.0, 600.0);
+
 /// Remembers the interface scale [`apply_ui_scale`] applies: a percent of
 /// the display's own scale, or `None` for the display's.
 pub fn set_ui_scale(percent: Option<u32>) {
     UI_SCALE.store(percent.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The size the window was last drawn at in place of the chosen one, which
+/// did not fit its screen: `Some(None)` for the display's own. None when
+/// the chosen size is what the window has.
+pub fn ui_scale_brought_down() -> Option<Option<u32>> {
+    match UI_SCALE_DRAWN.load(std::sync::atomic::Ordering::Relaxed) {
+        FITS => None,
+        0 => Some(None),
+        percent => Some(Some(percent)),
+    }
+}
+
+/// Whether a `SLINT_SCALE_FACTOR` set by hand in the environment decides
+/// the window's scale, which no choice in Settings then changes.
+pub fn ui_scale_by_environment() -> bool {
+    std::env::var_os("SLINT_SCALE_FACTOR").is_some()
 }
 
 /// Scales `window` to the display's own scale times the chosen percent.
@@ -43,13 +73,24 @@ pub fn set_ui_scale(percent: Option<u32>) {
 /// dispatch here changes; this runs when the window first shows, when the
 /// choice changes, and after every move to a monitor of another scale. A
 /// SLINT_SCALE_FACTOR set by hand still wins, and then nothing is done.
+///
+/// A size that would leave the window less of its screen than it needs
+/// (see [`LEAST_ROOM`]) is drawn at the largest on the list that does not,
+/// and the Scale row shows that one; the choice itself stays remembered,
+/// for a larger screen. See [`ui_scale_brought_down`].
 /// https://github.com/jub0t/Concat/issues/320
 pub fn apply_ui_scale(window: &slint::Window) {
     use slint::winit_030::WinitWindowAccessor;
-    if std::env::var_os("SLINT_SCALE_FACTOR").is_some() {
+    if ui_scale_by_environment() {
         return;
     }
-    let Some(native) = window.with_winit_window(|winit| winit.scale_factor()) else {
+    let Some((native, screen)) = window.with_winit_window(|winit| {
+        let screen = winit.current_monitor().map(|monitor| {
+            let size = monitor.size();
+            (f64::from(size.width), f64::from(size.height))
+        });
+        (winit.scale_factor(), screen)
+    }) else {
         // Not up yet, as at startup: try again shortly, a few times over,
         // or the chosen scale waits for the next pick in Settings (#462).
         static TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -62,11 +103,42 @@ pub fn apply_ui_scale(window: &slint::Window) {
         }
         return;
     };
-    let percent = UI_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    let wanted = UI_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    // The screen at the display's own scale, in the window's units; not
+    // known on every system (a Wayland compositor may not say), and then
+    // the choice is taken as it is.
+    let room = screen.map(|(width, height)| (width / native, height / native));
+    let (percent, drawn) = match room {
+        Some(room) if wanted != 0 => {
+            let fits = crate::prefs::Preferences::scale_that_fits(wanted, room, LEAST_ROOM);
+            let drawn = fits.unwrap_or(0);
+            (drawn, if drawn == wanted { FITS } else { drawn })
+        }
+        _ => (wanted, FITS),
+    };
+    let before = UI_SCALE_DRAWN.swap(drawn, std::sync::atomic::Ordering::Relaxed);
+    if drawn != FITS && drawn != before {
+        log::info!(
+            "display: {wanted}% leaves the window {:.0}x{:.0} of this screen, less than it needs; drawn at {}",
+            room.map_or(0.0, |room| room.0 * 100.0 / f64::from(wanted)),
+            room.map_or(0.0, |room| room.1 * 100.0 / f64::from(wanted)),
+            if drawn == 0 {
+                "the display's own".to_owned()
+            } else {
+                format!("{drawn}%")
+            }
+        );
+    }
+    // The Scale row shows the size the window is drawn at.
+    let row = crate::prefs::Preferences::scale_row((percent != 0).then_some(percent));
+    crate::host::Shell::with(|_, app| {
+        use slint::ComponentHandle as _;
+        app.global::<crate::ui::Theme>().set_size_row(row as i32);
+    });
     let chosen = if percent == 0 {
         1.0
     } else {
-        crate::prefs::Preferences::scale_factor(percent)
+        crate::prefs::Preferences::size_multiplier(percent)
     };
     let factor = (native * chosen) as f32;
     if (window.scale_factor() - factor).abs() < 1e-3 {
@@ -121,6 +193,10 @@ fn reapply_ui_scale(delay: std::time::Duration) {
 /// frame is handed to the window manager as a resize (winit's
 /// `drag_resize_window`) before Slint sees it, and the pointer wears the
 /// matching arrow while it is there.
+///
+/// And the window gaining the keyboard focus, which is handed on as it
+/// comes: the person is back, and what the project uses is looked for
+/// again (see `focus_event`).
 struct DropHandler {
     pending: Vec<PathBuf>,
     on_dropped: Box<dyn Fn(Vec<PathBuf>)>,
@@ -138,10 +214,10 @@ struct DropHandler {
     /// says where it moved, and a press says only that it happened.
     cursor: Option<(f32, f32)>,
     on_pressed_away: Box<dyn Fn()>,
-    /// The window came back to the front: the moment a person returns from
-    /// moving a file, and the one where a file that went missing can be
-    /// noticed. See `Studio::check_missing_media`.
-    on_focused: Box<dyn Fn()>,
+    /// The window has the keyboard focus again: the person is back from
+    /// another program, or from one of the app's own file dialogs, and may
+    /// have moved a file the project uses while away.
+    on_focus_gained: Box<dyn Fn()>,
     /// The event loop is ending, by any road: see `start` in lib.rs.
     on_exiting: Box<dyn Fn()>,
     /// Whether this window draws its own resize edges: Linux and Windows,
@@ -194,7 +270,7 @@ impl DropHandler {
     fn new(
         on_dropped: impl Fn(Vec<PathBuf>) + 'static,
         on_pressed_away: impl Fn() + 'static,
-        on_focused: impl Fn() + 'static,
+        on_focus_gained: impl Fn() + 'static,
         on_exiting: impl Fn() + 'static,
     ) -> Self {
         Self {
@@ -206,10 +282,20 @@ impl DropHandler {
             fitted: false,
             cursor: None,
             on_pressed_away: Box::new(on_pressed_away),
-            on_focused: Box::new(on_focused),
+            on_focus_gained: Box::new(on_focus_gained),
             on_exiting: Box::new(on_exiting),
             edges: cfg!(not(target_os = "macos")),
             edge: None,
+        }
+    }
+
+    /// Hands a focus change on: the window gaining the focus calls the
+    /// callback, once per event; losing it asks for nothing. Kept apart
+    /// from `window_event`, which needs a live event loop, so it can be
+    /// tried without one.
+    fn focus_event(&self, event: &WindowEvent) {
+        if matches!(event, WindowEvent::Focused(true)) {
+            (self.on_focus_gained)();
         }
     }
 }
@@ -221,7 +307,7 @@ impl DropHandler {
 /// give or take a few pixels of its padding, which is where a caret is
 /// placed rather than where a field is left.
 fn press_misses_focused_input(window: &slint::Window, x: f32, y: f32) -> bool {
-    use slint::private_unstable_api::re_exports::{LogicalPoint, TextInput, WindowInner};
+    use slint::private_unstable_api::re_exports::{TextInput, WindowInner};
 
     let focused = WindowInner::from_pub(window).focus_item.borrow().upgrade();
     let Some(item) = focused else {
@@ -230,14 +316,78 @@ fn press_misses_focused_input(window: &slint::Window, x: f32, y: f32) -> bool {
     if item.downcast::<TextInput>().is_none() {
         return false;
     }
-    const SLACK: f32 = 8.0;
-    let origin = item.map_to_window(LogicalPoint::default());
-    let size = item.geometry().size;
+    // The widest padding round typed words: `ResizeBox`'s at its sides.
+    const SLACK: f32 = 10.0;
+    // From the input's own place in its parent: mapping a point leaves the
+    // item's x and y out, and in a text box the words start a padding down,
+    // so a press under their last line missed the box it was in, and what
+    // was typed next ran as shortcuts (#1141).
+    let geometry = item.geometry();
+    let origin = item.map_to_window(geometry.origin);
+    let size = geometry.size;
     let inside = x >= origin.x - SLACK
         && x <= origin.x + size.width + SLACK
         && y >= origin.y - SLACK
         && y <= origin.y + size.height + SLACK;
     !inside
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::press_misses_focused_input;
+    use slint::ComponentHandle;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, WindowAdapter};
+    use std::rc::Rc;
+
+    // A text box as the panels have them: words 10 px in and 8 px down.
+    slint::slint! {
+        #[edition = "1.19"]
+        export component Box inherits Window {
+            width: 200px;
+            height: 200px;
+            forward-focus: words;
+            Rectangle {
+                x: 50px;
+                y: 50px;
+                width: 100px;
+                height: 56px;
+                words := TextInput {
+                    x: 10px;
+                    y: 8px;
+                    width: 80px;
+                    height: 40px;
+                }
+            }
+        }
+    }
+
+    struct InMemory(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for InMemory {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A press anywhere in the box keeps the typing in it, its padding on
+    /// every side included; one outside leaves it (#1141).
+    #[test]
+    fn a_press_in_a_text_boxs_padding_is_on_its_words() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(std::boxed::Box::new(InMemory(window.clone())))
+            .expect("a platform");
+        let shown = self::Box::new().expect("a window");
+        shown.show().expect("shown");
+        window.dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+        let misses = |x, y| press_misses_focused_input(shown.window(), x, y);
+        for (x, y) in [(100.0, 51.0), (100.0, 105.0), (51.0, 78.0), (149.0, 78.0)] {
+            assert!(!misses(x, y), "{x}, {y} is in the box");
+        }
+        for (x, y) in [(100.0, 40.0), (100.0, 120.0), (20.0, 78.0), (180.0, 78.0)] {
+            assert!(misses(x, y), "{x}, {y} is outside it");
+        }
+    }
 }
 
 impl CustomApplicationHandler for DropHandler {
@@ -278,13 +428,13 @@ impl CustomApplicationHandler for DropHandler {
             } => crate::window_touched(),
             _ => {}
         }
+        // Coming back to the window is when a file moved or deleted in
+        // another program is noticed. The event goes on to Slint after,
+        // whichever way the focus went.
+        self.focus_event(event);
         match event {
             WindowEvent::ScaleFactorChanged { .. } => reapply_ui_scale(std::time::Duration::ZERO),
             WindowEvent::DroppedFile(path) => self.pending.push(path.clone()),
-            // Back at the front, after Explorer or the file manager: what a
-            // dropped file is to an import, a return is to a look for one
-            // that went away while the window was open.
-            WindowEvent::Focused(true) => (self.on_focused)(),
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = slint_window
                     .map(|window| f64::from(window.scale_factor()))
@@ -417,12 +567,16 @@ pub fn no_graphics_driver() -> bool {
 /// a file manager - batched into one call per drag. It is taken here,
 /// before the window exists, because the backend - and the hook into its
 /// event loop that OS drops arrive through - has to be selected before
-/// anything is built on top of it; see [`DropHandler`]. `on_focused` fires
-/// the same way each time the window is brought back to the front.
+/// any window is built on top of it; see the handler.
+///
+/// `on_focus_gained` fires on the event-loop thread each time the window
+/// gains the keyboard focus - the person back from another program, or
+/// from a file dialog of the app's own - and never as it loses it: the
+/// moment to look again for media moved or deleted while they were away.
 pub fn select_backend(
     on_files_dropped: impl Fn(Vec<PathBuf>) + 'static,
     on_pressed_away: impl Fn() + 'static,
-    on_focused: impl Fn() + 'static,
+    on_focus_gained: impl Fn() + 'static,
     on_exiting: impl Fn() + 'static,
 ) -> Result<Option<Gpu>, PlatformError> {
     // Software asked for before anything was found - a safe start, or the
@@ -444,14 +598,15 @@ pub fn select_backend(
     // A Mac asked to draw in software has no software adapter to find
     // (`Gpu::acquire` comes back empty), and Slint's own choice would be
     // Skia on Metal again - the device that would not open (#600). Skia's
-    // own rasteriser draws the window instead, as on WARP.
+    // own rasteriser draws the window instead, as on WARP, and the
+    // compositor opens no device either: the CPU draws (#994).
     let asked = cfg!(target_vendor = "apple")
         && std::env::var("CONCAT_GPU")
             .is_ok_and(|value| value.trim().eq_ignore_ascii_case("software"));
     let software = asked || gpu.as_ref().is_some_and(Gpu::is_software);
     if asked {
         log::warn!(
-            "gpu: the window draws on the CPU, as asked at start, and the monitor on a Metal device of its own"
+            "gpu: the window and the monitor draw on the CPU, as asked at start, with no Metal device"
         );
     } else if software {
         log::warn!(
@@ -465,7 +620,7 @@ pub fn select_backend(
         // SAFETY: the process is single-threaded at this point - the
         // backend, the engine's threads and the window all come after
         // this function - so nothing reads the environment concurrently.
-        unsafe { std::env::set_var("CONCAT_GPU", "software") };
+        unsafe { concat_host::updates::draw_in_software() };
         gpu = None;
     } else if gpu.is_none() {
         log::warn!("gpu: wanted a GPU and found no adapter; the monitor composites on the CPU");
@@ -476,7 +631,7 @@ pub fn select_backend(
         .with_winit_custom_application_handler(DropHandler::new(
             on_files_dropped,
             on_pressed_away,
-            on_focused,
+            on_focus_gained,
             on_exiting,
         ));
     selector = match &gpu {
@@ -556,6 +711,134 @@ pub fn select_backend(
     // ignores it off Linux and the BSDs.
     let _ = slint::set_xdg_app_id("concat");
     Ok(gpu)
+}
+
+/// Has macOS ask `decide` before the app is terminated: ⌘Q and the app
+/// menu's Quit, the Dock's Quit, a log-out, a restart or a shut-down. True
+/// lets it go ahead; false keeps Concat running, and a log-out or a
+/// shut-down is called off with it, which macOS says.
+///
+/// Those all reach `-[NSApplication terminate:]`, and the window's close
+/// roads are not on its way. It asks the app's delegate
+/// `applicationShouldTerminate:` and, with no answer, ends the process:
+/// the delegate is the event loop's (winit), which answers nothing, so the
+/// project was saved at the last moment or not at all, and a save that
+/// failed quit anyway. The answer is put on that delegate's class here, once
+/// the backend - and with it the delegate - exists. Nothing off a Mac.
+pub fn ask_before_quitting(decide: impl Fn() -> bool + 'static) {
+    #[cfg(target_os = "macos")]
+    terminate::install(Box::new(decide));
+    #[cfg(not(target_os = "macos"))]
+    drop(decide);
+}
+
+/// The Objective-C side of [`ask_before_quitting`]: four functions of the
+/// runtime every Mac app links, rather than a binding crate for them.
+#[cfg(target_os = "macos")]
+mod terminate {
+    use std::cell::RefCell;
+    use std::ffi::{c_char, c_void};
+
+    type Object = *mut c_void;
+    type Selector = *const c_void;
+
+    /// `NSApplicationTerminateReply`'s two answers used here.
+    const CANCEL: usize = 0;
+    const NOW: usize = 1;
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Object;
+        fn sel_registerName(name: *const c_char) -> Selector;
+        fn object_getClass(object: Object) -> Object;
+        fn class_addMethod(
+            class: Object,
+            name: Selector,
+            implementation: *const c_void,
+            types: *const c_char,
+        ) -> i8;
+        fn objc_msgSend();
+    }
+
+    thread_local! {
+        /// The question, asked on the main thread, where AppKit asks.
+        static DECIDE: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
+    }
+
+    /// `[receiver selector]` for a message with no arguments that returns
+    /// an object.
+    unsafe fn send(receiver: Object, selector: &std::ffi::CStr) -> Object {
+        // SAFETY: `objc_msgSend` is called with the signature of the
+        // method it dispatches to; every caller names such a method.
+        unsafe {
+            let send: unsafe extern "C" fn(Object, Selector) -> Object =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            send(receiver, sel_registerName(selector.as_ptr()))
+        }
+    }
+
+    /// `[receiver selector:argument]` for a message that returns nothing.
+    unsafe fn send_with(receiver: Object, selector: &std::ffi::CStr, argument: Object) {
+        // SAFETY: as in `send`.
+        unsafe {
+            let send: unsafe extern "C" fn(Object, Selector, Object) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            send(receiver, sel_registerName(selector.as_ptr()), argument)
+        }
+    }
+
+    pub(super) fn install(decide: Box<dyn Fn() -> bool>) {
+        DECIDE.with(|slot| *slot.borrow_mut() = Some(decide));
+        // SAFETY: on the main thread, after the event loop set its
+        // delegate; every pointer is checked before it is used.
+        let added = unsafe {
+            let application = objc_getClass(c"NSApplication".as_ptr());
+            let shared = if application.is_null() {
+                std::ptr::null_mut()
+            } else {
+                send(application, c"sharedApplication")
+            };
+            let delegate = if shared.is_null() {
+                std::ptr::null_mut()
+            } else {
+                send(shared, c"delegate")
+            };
+            let added = !delegate.is_null()
+                && class_addMethod(
+                    object_getClass(delegate),
+                    sel_registerName(c"applicationShouldTerminate:".as_ptr()),
+                    should_terminate as *const c_void,
+                    // NSApplicationTerminateReply (an NSUInteger), self,
+                    // _cmd, the sender.
+                    c"Q@:@".as_ptr(),
+                ) != 0;
+            // Handed over again, so an application that notes what its
+            // delegate answers when it is set sees the new answer. The
+            // event loop keeps its own hold on the delegate meanwhile.
+            if added {
+                send_with(shared, c"setDelegate:", std::ptr::null_mut());
+                send_with(shared, c"setDelegate:", delegate);
+            }
+            added
+        };
+        if added {
+            log::debug!("close: macOS asks before quitting");
+        } else {
+            log::warn!(
+                "close: could not have macOS ask before quitting; Quit saves on the way out instead"
+            );
+        }
+    }
+
+    extern "C" fn should_terminate(_this: Object, _cmd: Selector, _sender: Object) -> usize {
+        // Nothing may unwind out of here into AppKit: with the slot
+        // somehow taken, the answer is the safe one.
+        let quit = DECIDE.with(|slot| match slot.try_borrow() {
+            Ok(decide) => decide.as_ref().is_none_or(|decide| decide()),
+            Err(_) => false,
+        });
+        if quit { NOW } else { CANCEL }
+    }
 }
 
 /// Tells the user the window could not start, in a dialog of the platform's
@@ -672,34 +955,46 @@ pub fn toggle_maximize(window: &slint::Window) {
 /// Asks for a folder, starting at `start` when there is one.
 pub fn pick_folder(title: &str, start: &str) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
-    if let Some(folder) = existing_folder(start) {
+    if let Some(folder) = dialog_start(Path::new(start.trim())) {
         dialog = dialog.set_directory(folder);
     }
     dialog.pick_folder()
 }
 
-/// Where a folder dialog asked to start at `start` can open: `start`
-/// itself, or the nearest folder above it that exists. A new project's
-/// default, `<Desktop>/Concat`, is not made until the first project is, and
-/// GNOME's chooser (Nautilus, behind the portal) fails on a folder that is
-/// not there, where GTK's quietly opens elsewhere.
+/// Where a dialog asked to open at `wanted` opens: there when it is a
+/// folder, else the nearest folder above it, else nowhere in particular,
+/// and the system chooses. A folder that is not there yet is common: the
+/// first run's Concat folder on the desktop, made with the first project,
+/// or a project's frames folder before its first saved frame. GNOME's
+/// portal answers one with an "Unable to find" error and the window waited
+/// on it until GNOME called it unresponsive; other systems open somewhere
+/// unrelated. A path walked up to nothing - empty, relative to a folder
+/// that is not there, on a drive not plugged in - gives none.
 /// https://github.com/jub0t/Concat/issues/331
-fn existing_folder(start: &str) -> Option<&std::path::Path> {
-    std::path::Path::new(start)
+fn dialog_start(wanted: &Path) -> Option<&Path> {
+    wanted
         .ancestors()
+        .filter(|folder| !folder.as_os_str().is_empty())
         .find(|folder| folder.is_dir())
 }
 
 /// Opens a web address in the system's browser: the launch screen's
 /// guides, the repository, the release notes, through the platform's
-/// opener. An address that goes nowhere says why.
+/// opener. An address that goes nowhere says why. Web addresses only: the
+/// system's opener runs a program as readily as it opens a page, and some
+/// of these come from outside.
 pub fn open_link(url: &str) -> Result<(), String> {
+    let plain = ["http://127.0.0.1:", "http://localhost:"];
+    if !url.starts_with("https://") && !plain.iter().any(|local| url.starts_with(local)) {
+        return Err("not a web address".to_owned());
+    }
     opener::open(url).map_err(|error| error.to_string())
 }
 
-/// Asks where to write a file, starting in `directory` with `name` filled
-/// in, limited to the family `filter` names. None when the dialog was
-/// dismissed.
+/// Asks where to write a file, starting in `directory` - or the nearest
+/// folder above it, when it is not made yet; see [`dialog_start`] - with
+/// `name` filled in, limited to the family `filter` names. None when the
+/// dialog was dismissed.
 pub fn save_file(
     title: &str,
     directory: &std::path::Path,
@@ -707,12 +1002,14 @@ pub fn save_file(
     filter: (&str, &[&str]),
 ) -> Option<PathBuf> {
     let (family, extensions) = filter;
-    rfd::FileDialog::new()
+    let mut dialog = rfd::FileDialog::new()
         .set_title(title)
-        .set_directory(directory)
         .set_file_name(name)
-        .add_filter(family, extensions)
-        .save_file()
+        .add_filter(family, extensions);
+    if let Some(folder) = dialog_start(directory) {
+        dialog = dialog.set_directory(folder);
+    }
+    dialog.save_file()
 }
 
 /// Asks for files. `filter` names a family and its extensions, and limits
@@ -764,23 +1061,61 @@ mod tests {
         assert_eq!(at(6.0, 400.0), None);
     }
 
-    /// A folder dialog opens on a folder that exists: a default location
-    /// not made yet opens on the folder it would be made in, one that
-    /// exists opens as given, and no location asks for none.
+    /// The handler's focus callback runs once for each time the window
+    /// gains the focus, never as it loses it, and not for other events.
     #[test]
-    fn a_folder_dialog_starts_at_a_folder_that_exists() {
-        let root = std::env::temp_dir().join(format!("concat-pick-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let missing = root.join("Concat");
+    fn coming_back_to_the_window_is_reported_and_leaving_it_is_not() {
+        let gained = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&gained);
+        let handler =
+            DropHandler::new(|_| {}, || {}, move || counter.set(counter.get() + 1), || {});
+        handler.focus_event(&WindowEvent::Focused(false));
+        handler.focus_event(&WindowEvent::RedrawRequested);
+        assert_eq!(gained.get(), 0);
+        handler.focus_event(&WindowEvent::Focused(true));
+        assert_eq!(gained.get(), 1);
+        handler.focus_event(&WindowEvent::Focused(false));
+        handler.focus_event(&WindowEvent::CloseRequested);
+        handler.focus_event(&WindowEvent::Focused(true));
+        assert_eq!(gained.get(), 2);
+    }
+
+    /// A dialog opens in the folder it was asked for, or the nearest one
+    /// above it that is there, or, with nothing there, where the system
+    /// likes.
+    #[test]
+    fn a_dialog_starts_in_the_nearest_folder_that_exists() {
+        let root = std::env::temp_dir().join(format!("concat-dialog-start-{}", std::process::id()));
+        let made = root.join("made");
+        std::fs::create_dir_all(&made).unwrap();
+        let file = made.join("clip.mov");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert_eq!(dialog_start(&made), Some(made.as_path()));
+        assert_eq!(dialog_start(&made.join("Concat")), Some(made.as_path()));
         assert_eq!(
-            existing_folder(&missing.to_string_lossy()),
-            Some(root.as_path())
+            dialog_start(&made.join("not").join("yet").join("made")),
+            Some(made.as_path())
         );
-        assert_eq!(
-            existing_folder(&root.to_string_lossy()),
-            Some(root.as_path())
-        );
-        assert_eq!(existing_folder(""), None);
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(dialog_start(&file), Some(made.as_path()));
+        assert_eq!(dialog_start(Path::new("")), None);
+        let nowhere = format!("concat-nowhere-{}", std::process::id());
+        assert_eq!(dialog_start(&Path::new(&nowhere).join("inner")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save dialog for a folder a project makes only at its first save
+    /// - Save Frame's frames folder - opens in the project's folder.
+    #[test]
+    fn a_save_dialog_for_a_folder_not_made_yet_opens_in_the_project() {
+        let project =
+            std::env::temp_dir().join(format!("concat-save-start-{}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        let frames = project.join("frames");
+        assert!(!frames.exists());
+        assert_eq!(dialog_start(&frames), Some(project.as_path()));
+        std::fs::create_dir_all(&frames).unwrap();
+        assert_eq!(dialog_start(&frames), Some(frames.as_path()));
+        let _ = std::fs::remove_dir_all(&project);
     }
 }

@@ -209,9 +209,8 @@ export enum ClipField {
     volume, speed, preserve-pitch, fade-in, fade-out,
     flip-h, flip-v, blend, crop-left, crop-top, crop-right, crop-bottom,
     font-size, font-weight, italic, underline, strikethrough, text-case, text-opacity, align,
-    stroke-width, shadow, line-height, tracking, text-width, text-height,
-    stroke-opacity,
-    /// the background's opacity is its colour's alpha, as the stroke's is;
+    line-height, tracking, text-width, text-height,
+    /// the background's opacity is its colour's alpha;
     /// its corner radius is a fraction of frame height
     background-opacity, background-radius,
     /// the air between the words and the background's edges, fractions of
@@ -389,7 +388,7 @@ export global Backdrop {
 
 /// The same again for the properties that are text rather than numbers.
 export enum ClipTextField {
-    content, font-family, color, stroke-color, background,
+    content, font-family, color, background,
 }
 
 /// The selected clip, flattened for the inspector.
@@ -428,8 +427,13 @@ export struct SelectedClipData {
     /// how many clips the panel writes to: one, or every selected title
     /// when several are selected together, shown by the first's values
     batch: int,
-    /// Only the volume control is available for this selection.
-    batch-volume: bool,
+    /// clips of different kinds that all carry sound, selected together:
+    /// only their level applies, so the panel is the level and the
+    /// treatments alone
+    level-only: bool,
+    /// For several sound clips selected together, each treatment across
+    /// them: 0 none has it, 1 all do, 2 some do. Empty for anything else.
+    treatments: [int],
     /// The clip makes sound: a sound clip, or a video whose file carries
     /// an audio stream. A silent video has no Audio tab.
     has-sound: bool,
@@ -564,15 +568,15 @@ export struct SelectedClipData {
     /// Enhance has made a copy for this clip, which it shows when
     /// `enhance-on`; the switch flips between it and the original
     enhance-linked: bool,
-    /// The Enhance tick: the section on - and, with a copy, the copy shown
+    /// The clip shows that copy, rather than its original
     enhance-on: bool,
     /// Enhance at work on some clip, a run or a preview: the model is one
     /// model, so the section's buttons wait for it
     enhance-busy: bool,
-    /// The Scale row: the scale a run makes, once to four times, as this
-    /// file takes it; whether it follows Auto, and what Auto comes to; the
-    /// most it may be enlarged, 2K's limit; the file's size and the copy's,
-    /// "1280 × 720" and "2560 × 1440"; and why it cannot move, or empty
+    /// How many times larger a run makes the picture, once to four times,
+    /// as this file takes it; the most it may be, 2K's limit; the file's
+    /// size and the copy's, "1280 × 720" and "2560 × 1440"; and why there
+    /// is no size to choose, or empty
     enhance-scale: float,
     /// A shape clip's figure and paint, as the Shape section shows them;
     /// see ClipField's shape fields for what each number means. The box's
@@ -604,8 +608,6 @@ export struct SelectedClipData {
     shape-shadow-blur: float,
     shape-shadow-distance: float,
     shape-shadow-angle: float,
-    enhance-auto: bool,
-    enhance-auto-scale: float,
     enhance-max-scale: float,
     enhance-source-size: string,
     enhance-output-size: string,
@@ -619,14 +621,17 @@ export struct SelectedClipData {
     enhance-preview-fetch: float,
     /// The preview made for this clip at these settings: the middle of
     /// the frame enlarged plainly and enhanced, and what a run would take
-    /// at the speed it measured - in all, in frames and per frame, the
-    /// last two empty for a still
+    /// at the speed it measured
     enhance-preview: bool,
     enhance-before: image,
     enhance-after: image,
-    enhance-estimate-total: string,
-    enhance-estimate-frames: string,
-    enhance-estimate-per-frame: string,
+    enhance-estimate: string,
+    /// A preview may make itself: the model is here and free, nothing is
+    /// playing, and this clip at this size has not been tried yet
+    enhance-ready: bool,
+    /// What the model's download is, in whole megabytes; zero once it is
+    /// on this computer
+    enhance-model-mb: int,
     /// Reverse writing this clip's backwards copy: -1 when it is not,
     /// else how far along
     reverse-progress: float,
@@ -653,21 +658,15 @@ export struct SelectedClipData {
     styling-words: bool,
     /// Those words wear a look of their own somewhere, which Reset clears.
     words-styled: bool,
+    /// How the whole title is cased: 0 as typed, 1 upper, 2 lower, 3
+    /// sentence.
     text-case: int,
     fill: color,
-    fill-hex: string,
     align: TextAlignment,
     text-opacity: float,
-    stroke-width: float,
-    stroke: color,
-    stroke-hex: string,
-    /// the stroke colour's alpha, 0..1, as its own dial
-    stroke-opacity: float,
-    shadow: bool,
     /// the background behind the words - the plate, to the painter; fully
     /// transparent means none
     plate: color,
-    plate-hex: string,
     plated: bool,
     /// the background colour's alpha, 0..1, as its own dial
     plate-opacity: float,
@@ -729,6 +728,20 @@ export struct StageItemData {
     mask-ry: float,
     mask-fx: float,
     mask-fy: float,
+    /// The picture can be cropped on the monitor - a video or a still,
+    /// selected on its own - and is being cropped now: its grips trim, and
+    /// the whole of its source is outlined around it.
+    croppable: bool,
+    cropping: bool,
+    /// The whole source's box, as `cx`, `cy`, `w` and `h` are the
+    /// picture's: what there is beyond each edge of the crop.
+    whole-cx: float,
+    whole-cy: float,
+    whole-w: float,
+    whole-h: float,
+    /// How many of the source's pixels the crop keeps, across and down.
+    kept-w: int,
+    kept-h: int,
 }
 
 /// One snap guide across the stage while a picture is dragged: the line the

@@ -48,6 +48,8 @@ pub enum StartMsg {
     OpenChosen(PathBuf),
     /// Make a project of a CapCut draft, picked from CapCut's drafts.
     ImportCapcut,
+    /// The folder Import was answered with.
+    CapcutChosen(PathBuf),
     OpenRecent(String),
     ForgetRecent(String),
     /// Show a project's folder in the file manager.
@@ -130,6 +132,12 @@ pub struct StartPane {
     /// on screen.
     pub composing: bool,
     pub name: String,
+    /// Whether `name` is the person's: typed into the field, and not
+    /// blank or a name of the sheet's own. A name the sheet made up moves
+    /// on whenever the sheet comes up - past the folders already there,
+    /// and into the language chosen since - whatever language it was made
+    /// in; the person's is kept as typed.
+    typed: bool,
     pub location: String,
     /// Index into [`ASPECTS`].
     pub aspect: usize,
@@ -161,7 +169,8 @@ impl Default for StartPane {
     fn default() -> Self {
         Self {
             composing: false,
-            name: untitled(),
+            name: untitled_word(),
+            typed: false,
             location: default_location(),
             aspect: 0,
             // 1080p, not the first of the three. The size everything else
@@ -180,6 +189,41 @@ impl Default for StartPane {
     }
 }
 
+/// Puts the folder the last project went in into the sheet's Location in
+/// place of `default`, once a thread of its own has found it is still a
+/// folder. Looking can take the system's network time-out - tens of
+/// seconds for a mapped drive whose share is offline - so the launch never
+/// waits on it: until the answer, and when the folder is gone or the look
+/// never comes back, the sheet offers the default. A Location typed or
+/// chosen meanwhile is left as it is.
+pub fn offer_remembered_folder(prefs: &crate::prefs::Preferences, default: &str) {
+    if prefs.last_project_location.is_none() {
+        return;
+    }
+    let prefs = prefs.clone();
+    let default = default.to_owned();
+    let looked = std::thread::Builder::new()
+        .name("project folder".to_owned())
+        .spawn(move || {
+            let Some(folder) = prefs.project_folder().map(str::to_owned) else {
+                log::info!(
+                    "start: the folder the last project went in is not there now; new projects go in the default"
+                );
+                return;
+            };
+            crate::host::on_ui(move |studio, _, _| {
+                if studio.start.location == default && !studio.start.busy {
+                    studio.start.location = folder;
+                }
+            });
+        });
+    if let Err(error) = looked {
+        log::warn!(
+            "start: wanted to look for the folder the last project went in and could not start a thread to ({error}); new projects go in the default"
+        );
+    }
+}
+
 /// Where a new project goes unless told otherwise; see [`location_on`].
 fn default_location() -> String {
     location_on(dirs::desktop_dir(), home_folder)
@@ -194,22 +238,22 @@ fn location_on(desktop: Option<PathBuf>, home: impl Fn(&str) -> String) -> Strin
         .unwrap_or_else(|| home("Desktop/Concat"))
 }
 
-/// What an unnamed project is called, in the interface's language: the name
-/// this sheet suggests, the folder it makes, and what the title bar shows
-/// until the project is named.
-fn untitled() -> String {
+/// What a project is called before anyone names it, in the interface's
+/// language: the sheet's suggestion, numbered when taken, and the
+/// window's name for the project before one opens.
+pub fn untitled_word() -> String {
     t("common.untitledProject")
 }
 
 /// Whether `name` is one this sheet made up rather than one somebody
 /// typed: "Untitled project", or that with a number after it.
 fn is_untitled(name: &str) -> bool {
-    let untitled = untitled();
     let name = name.trim();
+    let word = untitled_word();
     name.is_empty()
-        || name == untitled.as_str()
+        || name == word
         || name
-            .strip_prefix(untitled.as_str())
+            .strip_prefix(word.as_str())
             .and_then(|rest| rest.strip_prefix(' '))
             .is_some_and(|number| number.parse::<u32>().is_ok_and(|n| n >= 2))
 }
@@ -219,9 +263,9 @@ fn is_untitled(name: &str) -> bool {
 /// refused as "already exists" until it was renamed by hand.
 /// https://github.com/jub0t/Concat/issues/151
 fn first_free_untitled(taken: impl Fn(&str) -> bool) -> String {
-    let untitled = untitled();
-    std::iter::once(untitled.clone())
-        .chain((2..).map(|n| format!("{untitled} {n}")))
+    let word = untitled_word();
+    std::iter::once(word.clone())
+        .chain((2u32..).map(|count| format!("{word} {count}")))
         .find(|name| !taken(&projects::folder_name(name)))
         .expect("the numbers do not run out")
 }
@@ -231,14 +275,7 @@ impl StartPane {
     /// this runs the studio's copy of the pane is a blank it must not read.
     pub fn update(&mut self, msg: StartMsg, studio: &mut Studio) {
         match msg {
-            StartMsg::Compose => {
-                self.composing = true;
-                // A name somebody typed is kept for next time; one this
-                // sheet made up moves on past the folders already there.
-                if is_untitled(&self.name) {
-                    self.name = self.free_untitled();
-                }
-            }
+            StartMsg::Compose => self.compose(),
             StartMsg::Dismiss => {
                 self.composing = false;
                 // The notice belongs to the attempt it reported on, not to
@@ -247,7 +284,7 @@ impl StartPane {
                 self.error.clear();
                 self.dropped.clear();
             }
-            StartMsg::NameEdited(name) => self.name = name,
+            StartMsg::NameEdited(name) => self.name_edited(name),
             StartMsg::LocationEdited(path) => self.location = path,
             StartMsg::AspectChanged(index) => {
                 self.aspect = (index.max(0) as usize).min(ASPECTS.len() - 1);
@@ -293,6 +330,11 @@ impl StartPane {
             StartMsg::Create => self.create(studio),
             StartMsg::Open => self.open(),
             StartMsg::OpenChosen(folder) => Self::open_chosen(&folder, &self.location, studio),
+            // Anything but a draft says it is not one, rather than that it is
+            // no Concat project.
+            StartMsg::CapcutChosen(folder) => {
+                Self::import_capcut(&folder, &self.location, studio);
+            }
             StartMsg::ImportCapcut => {
                 let title = t("start.importCapcut");
                 let drafts = concat_host::capcut::drafts_folder()
@@ -301,7 +343,7 @@ impl StartPane {
                 crate::host::after_dialog(
                     move || platform::pick_folder(&title, &drafts),
                     |studio, _, _, folder| {
-                        studio.handle(crate::panes::Msg::Start(StartMsg::OpenChosen(folder)));
+                        studio.handle(crate::panes::Msg::Start(StartMsg::CapcutChosen(folder)));
                     },
                 );
             }
@@ -362,6 +404,25 @@ impl StartPane {
         }
     }
 
+    /// The name field as the person left it: only they edit it. Emptied,
+    /// or left as one of the sheet's own names, it is the sheet's to
+    /// suggest again.
+    fn name_edited(&mut self, name: String) {
+        self.typed = !is_untitled(&name);
+        self.name = name;
+    }
+
+    /// Puts the sheet up. A name somebody typed is kept for next time; one
+    /// the sheet made up is made again, in the language the interface is
+    /// in now, past the folders already in the location: the one made at
+    /// start-up, or before the language last changed, is no longer right.
+    fn compose(&mut self) {
+        self.composing = true;
+        if !self.typed {
+            self.name = self.free_untitled();
+        }
+    }
+
     /// Files or folders dropped on the launch screen. A project folder
     /// among them opens, the first if there are several, as Open would;
     /// anything else is media, and puts up the new-project sheet with the
@@ -379,7 +440,7 @@ impl StartPane {
             Self::open_chosen(folder, &self.location, studio);
             return;
         }
-        let media: Vec<PathBuf> = paths.into_iter().filter(|path| path.is_file()).collect();
+        let media: Vec<PathBuf> = paths.into_iter().filter(|path| path.exists()).collect();
         if media.is_empty() {
             studio.notify(&t("start.dropNothingToOpen"), true);
             return;
@@ -407,24 +468,37 @@ impl StartPane {
         };
         let (width, height) = self.frame();
         let (num, den) = self.rate();
-        if self.location.trim().is_empty() {
+        // A space typed or pasted around the folder is never part of it: it
+        // would make a folder of that name beside the one meant.
+        let location = self.location.trim().to_owned();
+        if location.is_empty() {
             self.error = t("start.chooseWhereProjectFolder");
             return;
         }
-        let opened = projects::create(&self.location, &name, width, height, num, den, self.canvas)
+        let made = projects::create(&location, &name, width, height, num, den, self.canvas)
             .inspect_err(|error| {
                 log::error!(
                     "project: making {name} failed: {error}; the new-project sheet stays up"
                 );
-            })
-            .and_then(|info| studio.open_project(info));
+            });
+        let project = made.as_ref().ok().map(|info| PathBuf::from(&info.path));
+        let opened = made.and_then(|info| studio.open_project(info));
         self.busy = false;
         match opened {
             Ok(()) => {
-                studio.prefs.last_project_location = Some(self.location.clone());
-                studio.prefs.save(&studio.host.dirs);
                 self.composing = false;
                 self.error.clear();
+                // A typed name is spent once its project is made: kept, the
+                // next new project would be refused as already there.
+                self.typed = false;
+                // The next new project starts where this one went, as an
+                // absolute folder, at the next launch too.
+                if let Some(project) = project
+                    && studio.prefs.remember_project_folder(&project)
+                {
+                    studio.prefs.save(&studio.host.dirs);
+                }
+                self.location = location;
                 // What was dropped to start it goes in, the way an import
                 // does: probed on a worker, with its own notice.
                 let dropped = std::mem::take(&mut self.dropped);
@@ -517,7 +591,7 @@ impl StartPane {
     fn free_untitled(&self) -> String {
         let location = self.location.trim();
         if location.is_empty() {
-            return untitled();
+            return untitled_word();
         }
         first_free_untitled(|folder| Path::new(location).join(folder).exists())
     }
@@ -611,8 +685,8 @@ mod tests {
     /// over at the plain name once that is free again.
     #[test]
     fn a_second_untitled_project_gets_a_name_of_its_own() {
-        // The name is the interface's, so the test holds English while it
-        // reads it: another test may choose a language at any moment.
+        // The names are the interface's words: English, held so, while
+        // another test may be choosing a language.
         let _english = crate::i18n::language_lock();
         assert_eq!(first_free_untitled(|_| false), "Untitled project");
         let taken = ["Untitled project", "Untitled project 2"];
@@ -730,5 +804,108 @@ mod tests {
         };
         assert_eq!(pane.free_untitled(), "Untitled project 2");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The language chosen for the interface, for as long as the value
+    /// lives, in a scratch config folder; English again after, whatever
+    /// happens in between.
+    struct Chosen {
+        dirs: concat_host::AppDirs,
+        root: PathBuf,
+        _held: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Chosen {
+        fn language(code: &str, tag: &str) -> Chosen {
+            let held = crate::i18n::language_lock();
+            let root =
+                std::env::temp_dir().join(format!("concat-start-{tag}-{}", std::process::id()));
+            let dirs = concat_host::AppDirs::under(&root);
+            crate::i18n::select(code, &dirs);
+            Chosen {
+                dirs,
+                root,
+                _held: held,
+            }
+        }
+    }
+
+    impl Drop for Chosen {
+        fn drop(&mut self) {
+            crate::i18n::select(crate::i18n::ENGLISH, &self.dirs);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// In another language the sheet suggests that language's word, then
+    /// it numbered, past a folder of the word already in the location.
+    #[test]
+    fn the_suggested_name_is_in_the_chosen_language() {
+        let chosen = Chosen::language("de", "de");
+        let word = untitled_word();
+        assert_eq!(word, "Unbenanntes Projekt");
+        assert_eq!(first_free_untitled(|_| false), word);
+        assert_eq!(
+            first_free_untitled(|folder| folder == word),
+            format!("{word} 2")
+        );
+        let location = chosen.root.join("projects");
+        std::fs::create_dir_all(location.join(&word)).unwrap();
+        let pane = StartPane {
+            location: location.to_string_lossy().into_owned(),
+            ..StartPane::default()
+        };
+        assert_eq!(pane.name, word);
+        assert_eq!(pane.free_untitled(), format!("{word} 2"));
+        let nowhere = StartPane {
+            location: String::new(),
+            ..StartPane::default()
+        };
+        assert_eq!(nowhere.free_untitled(), word);
+    }
+
+    /// A name the sheet made up in one language is still the sheet's in
+    /// another: the sheet coming up again makes it afresh, in the language
+    /// chosen since and past the folders there. A sheet made before the
+    /// language was chosen - at start-up - does the same, so its first
+    /// suggestion is never left in English.
+    #[test]
+    fn a_made_up_name_follows_the_language() {
+        let chosen = Chosen::language(crate::i18n::ENGLISH, "follow");
+        let location = chosen.root.join("projects");
+        std::fs::create_dir_all(location.join("Untitled project")).unwrap();
+        let mut pane = StartPane {
+            location: location.to_string_lossy().into_owned(),
+            ..StartPane::default()
+        };
+        pane.compose();
+        assert_eq!(pane.name, "Untitled project 2");
+
+        crate::i18n::select("pt-BR", &chosen.dirs);
+        let word = untitled_word();
+        assert_eq!(word, "Projeto sem título");
+        std::fs::create_dir_all(location.join(&word)).unwrap();
+        pane.compose();
+        assert_eq!(pane.name, format!("{word} 2"));
+    }
+
+    /// What the person types is kept, whatever the language; blank, or
+    /// left as one of the sheet's own names, it is the sheet's again.
+    #[test]
+    fn a_typed_name_is_kept_and_a_cleared_one_is_suggested_again() {
+        let chosen = Chosen::language("fr", "typed");
+        let mut pane = StartPane {
+            location: chosen.root.join("projects").to_string_lossy().into_owned(),
+            ..StartPane::default()
+        };
+        pane.name_edited("Untitled project".to_owned());
+        pane.compose();
+        assert_eq!(pane.name, "Untitled project", "typed, in another language");
+        pane.name_edited("  ".to_owned());
+        pane.compose();
+        assert_eq!(pane.name, untitled_word());
+        pane.name_edited(format!("{} 3", untitled_word()));
+        pane.compose();
+        assert_eq!(pane.name, untitled_word());
     }
 }

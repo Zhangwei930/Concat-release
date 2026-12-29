@@ -2,9 +2,27 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 //! Placing things on the timeline.
 
-use concat_doc::model::{CutIn, MediaKind};
+use concat_doc::model::{CutIn, FolderId, MediaKind};
 
 use super::*;
+
+/// The library package or style a plan lays down, where it lays one: a
+/// file's id, a shape's and a sound's are none of the library's.
+fn package_in(plan: &DropPlan) -> &str {
+    plan.media
+        .strip_prefix("transition:")
+        .unwrap_or(&plan.media)
+}
+
+/// The kind of a plan made before its package was here to say.
+fn kind_now(plan: &DropPlan) -> ClipKind {
+    match plan.kind {
+        ClipKind::Filter | ClipKind::Effect | ClipKind::Adjustment => {
+            super::layer_kind(Some(&plan.media))
+        }
+        kind => kind,
+    }
+}
 
 impl Studio {
     // ── placing things ──
@@ -17,7 +35,11 @@ impl Studio {
         let label = fields.next().unwrap_or(id);
         match sort {
             "media" => {
-                let card = self.media.by_row(self.doc(), id.parse().ok()?)?;
+                let row = id.parse().ok()?;
+                if let Some(folder) = self.media.folder_at(self.doc(), row) {
+                    return self.incoming_folder(folder);
+                }
+                let card = self.media.by_row(self.doc(), row)?;
                 let (media_id, item) = (card.media, card.item);
                 Some(DropPlan {
                     kind: match item.kind {
@@ -140,23 +162,62 @@ impl Studio {
         Some(plan)
     }
 
+    /// A folder of the bin over the lanes: what is in it, end to end, drawn
+    /// as its first file is. None when there is nothing in it.
+    fn incoming_folder(&self, folder: FolderId) -> Option<DropPlan> {
+        let doc = self.doc();
+        let files = self.media.files_of(doc, &[folder.to_string()]);
+        let files: Vec<_> = files.iter().filter_map(|id| doc.media.get(*id)).collect();
+        let kind = match files.first()?.kind {
+            MediaKind::Audio => ClipKind::Audio,
+            MediaKind::Image => ClipKind::Image,
+            MediaKind::Video => ClipKind::Video,
+            MediaKind::Unknown(_) => return None,
+        };
+        let long: f32 = files
+            .iter()
+            .map(|file| match file.kind {
+                MediaKind::Image => LAYER_DURATION,
+                _ => doc_view::len_secs(file.length.unwrap_or(concat_doc::commands::STILL_LEN))
+                    as f32,
+            })
+            .sum();
+        Some(DropPlan {
+            kind,
+            label: doc.folders.get(folder)?.name.clone(),
+            media: folder.to_string(),
+            start: 0.0,
+            duration: long.max(MIN_DURATION),
+            row: 0,
+        })
+    }
+
     /// The bin's selection, in the bin's order, when `media_id` is one card
-    /// of a selection of several: what a drag of that card carries.
+    /// of a selection of several: what a drag of that card carries. A folder
+    /// carries what is in it.
     fn dragged_selection(&self, media_id: &str) -> Option<Vec<MediaId>> {
         let held = &self.media.selected;
-        if held.len() < 2 || !held.contains(media_id) {
+        if doc_view::parse::<FolderId>(media_id).is_some() && !held.contains(media_id) {
+            return Some(self.media.files_of(self.doc(), &[media_id.to_owned()]));
+        }
+        if held.len() < 2 && doc_view::parse::<FolderId>(media_id).is_none()
+            || !held.contains(media_id)
+        {
             return None;
         }
-        Some(
-            doc_view::bin(self.doc())
-                .filter(|(id, _)| held.contains(&id.to_string()))
-                .map(|(id, _)| id)
-                .collect(),
-        )
+        Some(self.media.files_of(self.doc(), held))
     }
 
     /// Commits a plan that has a lane, and selects what it made.
     pub fn place(&mut self, plan: &DropPlan) {
+        let id = package_in(plan);
+        let mut later = plan.clone();
+        if self.fetch_first(id, move |studio| {
+            later.kind = kind_now(&later);
+            studio.place(&later);
+        }) {
+            return;
+        }
         let Some(lane) = self.row_track(plan.row) else {
             return;
         };
@@ -179,6 +240,9 @@ impl Studio {
         }
         let start = doc_view::tick(f64::from(plan.start));
         let len = doc_view::len(f64::from(plan.duration));
+        // Only a magnetic timeline makes room by moving what is there.
+        // Off, a drop onto a clip lands on a lane of its own above it.
+        let ripple = self.prefs.magnetic();
         let created = if plan.kind == ClipKind::Text {
             self.add_title(Some(lane), start, len, &plan.media)
         } else if plan.kind == ClipKind::Shape {
@@ -203,14 +267,14 @@ impl Studio {
                 media,
                 start,
                 lane: Some(lane),
-                ripple: true,
+                ripple,
             })
         } else if let Some(media) = doc_view::parse::<MediaId>(&plan.media) {
             self.apply_making(Command::AddClip {
                 media,
                 lane,
                 start,
-                ripple: true,
+                ripple,
             })
         } else {
             None
@@ -226,6 +290,12 @@ impl Studio {
         let Some(plan) = self.incoming(payload) else {
             return;
         };
+        let again = payload.to_owned();
+        if self.fetch_first(package_in(&plan), move |studio| {
+            studio.place_at_playhead(&again);
+        }) {
+            return;
+        }
         let seconds = f64::from(self.playhead.max(0.0));
         if let Some(card) = plan.media.strip_prefix("sound:") {
             self.place_card(card, None, seconds);
@@ -276,6 +346,12 @@ impl Studio {
     /// title - and, when the preset brings a font, registers the font on
     /// the project in the same step, so the painter finds it the first
     /// time it draws the words.
+    ///
+    /// The plain title is the one the person's choices shape: its words
+    /// are the interface's, in the chosen language, where its preset file
+    /// can only hold English, and it takes the look kept by "use this
+    /// style for new titles" when there is one. Every other preset is its
+    /// author's, words and all.
     fn add_title(
         &mut self,
         lane: Option<LaneId>,
@@ -283,15 +359,17 @@ impl Studio {
         len: TickLen,
         preset: &str,
     ) -> Option<String> {
-        let (title, offset_y, font) = match self.text_presets.iter().find(|held| held.id == preset)
-        {
-            Some(found) => (
-                found.style.clone(),
-                found.offset_y,
-                presets::install_font(&self.host.dirs, found),
-            ),
-            None => (new_title_style(&self.prefs), None, None),
+        let found = self.text_presets.iter().find(|held| held.id == preset);
+        let title = match found {
+            Some(found) => self.title_of_preset(found),
+            None => new_title_style(&self.prefs),
         };
+        // The look kept for new titles stands for the plain one whole.
+        let own =
+            found.filter(|_| preset != presets::PLAIN_TITLE || self.prefs.title_look.is_none());
+        let offset_y = own.and_then(|found| found.offset_y);
+        let motion = own.and_then(|found| found.motion.clone());
+        let font = own.and_then(|found| presets::install_font(&self.host.dirs, found));
         // Over the picture, not under it: the first free lane above every
         // occupied one, minted at the top when there is none. A drop onto a
         // lane names its lane and is placed there regardless.
@@ -303,12 +381,52 @@ impl Studio {
             offset_y,
             title: Some(title),
         };
-        match font {
-            Some((family, path)) => self.apply_making(Command::Batch {
+        let add = match font {
+            Some((family, path)) => Command::Batch {
                 commands: vec![Command::AddFont { family, path }, add],
-            }),
-            None => self.apply_making(add),
+            },
+            None => add,
+        };
+        let Some(motion) = motion else {
+            return self.apply_making(add);
+        };
+        // How the look comes and goes is the clip's, so it is given once
+        // there is a clip: one step with the adding of it.
+        self.flush_commit();
+        self.last_commit = None;
+        let made = made_item(self.apply_part("title", add));
+        if let Some(item) = made.as_deref().and_then(doc_view::parse) {
+            self.apply_part(
+                "title",
+                Command::UpdateClip {
+                    item,
+                    patch: ItemPatch {
+                        motion: Some(motion),
+                        ..ItemPatch::default()
+                    },
+                },
+            );
         }
+        if let Some(session) = self.session.as_mut() {
+            session.end_gesture();
+        }
+        made
+    }
+
+    /// The title a preset stands for: the plain one with the interface's
+    /// words, or in the look kept for new titles; any other as its author
+    /// wrote it.
+    pub(super) fn title_of_preset(&self, preset: &TextPreset) -> Title {
+        if preset.id != presets::PLAIN_TITLE {
+            return preset.style.clone();
+        }
+        if self.prefs.title_look.is_some() {
+            return new_title_style(&self.prefs);
+        }
+        let mut style = preset.style.clone();
+        style.content = t("studio.newTitle");
+        style.runs.clear();
+        style
     }
 
     /// A shape from the Stickers page, placed the way a title is: over
@@ -392,6 +510,8 @@ impl Studio {
         lane_titles
     }
 
+    /// The clips a batch's level writes to: two or more selected that all
+    /// carry sound, though of different kinds; see [`crate::batch_volume`].
     pub(super) fn volume_targets(&self) -> Vec<String> {
         crate::batch_volume::targets(self.doc(), &self.selection, |lane| self.locked(lane))
     }
@@ -410,6 +530,10 @@ impl Studio {
     /// takes it off; a double-click or the card's plus lays the layer.
     pub fn audition_catalogue(&mut self, id: &str) {
         if self.session.is_none() {
+            return;
+        }
+        let wanted = id.to_owned();
+        if self.fetch_first(id, move |studio| studio.audition_catalogue(&wanted)) {
             return;
         }
         let same = self.audition.as_deref() == Some(id);
@@ -476,6 +600,10 @@ impl Studio {
         }
         if !video && first == Kind::Image {
             self.notify(&t("studio.stillHasNoSound"), true);
+            return;
+        }
+        let wanted = id.to_owned();
+        if self.fetch_first(id, move |studio| studio.apply_catalogue(&wanted, video)) {
             return;
         }
         let mut commands: Vec<Command> = ids
@@ -596,6 +724,10 @@ impl Studio {
     /// playhead - on the cut there if one is near, over the shot under it
     /// if not.
     pub fn apply_transition(&mut self, id: &str) {
+        let wanted = id.to_owned();
+        if self.fetch_first(id, move |studio| studio.apply_transition(&wanted)) {
+            return;
+        }
         let label = Catalogue::builtin()
             .get(id)
             .map(|package| package.manifest.effect.name.clone())

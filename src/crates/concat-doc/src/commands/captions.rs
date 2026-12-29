@@ -9,7 +9,8 @@
 
 use crate::id::TypedId;
 use crate::model::{
-    Content, Item, ItemId, LaneId, TimedWord, Title, realign_words, word_by_word, word_spans,
+    Content, Item, ItemId, LaneId, TextRun, TimedWord, Title, realign_words, whole_words,
+    word_spans,
 };
 use crate::time::{TICKS_PER_SECOND, Tick, TickDur};
 
@@ -88,9 +89,9 @@ pub enum CaptionEdit {
 }
 
 /// The title of a caption, and the caption: its timed words a timed word
-/// to each of its words ([`word_by_word`]), so an edit word by word - a
+/// to each of its words ([`whole_words`]), so an edit word by word - a
 /// character corrected, a cut, a keyword - keeps the times of a caption
-/// saved with several words timed as one.
+/// saved with several words timed as one, or a word timed in pieces.
 fn caption(ed: &Ed<'_>, id: ItemId) -> Result<(Item, Title), CommandError> {
     let item = ed.item(id)?;
     let on_captions =
@@ -100,7 +101,7 @@ fn caption(ed: &Ed<'_>, id: ItemId) -> Result<(Item, Title), CommandError> {
     match &item.content {
         Content::Title(title) if on_captions => {
             let mut title = title.clone();
-            title.words = word_by_word(&title.content, &title.words);
+            title.words = whole_words(&title.content, &title.words);
             Ok(((*item).clone(), title))
         }
         _ => refuse("That is not a caption."),
@@ -108,8 +109,79 @@ fn caption(ed: &Ed<'_>, id: ItemId) -> Result<(Item, Title), CommandError> {
 }
 
 /// Seconds in ticks.
-fn seconds(t: TickDur) -> f64 {
+pub(crate) fn seconds(t: TickDur) -> f64 {
     t.get() as f64 / TICKS_PER_SECOND as f64
+}
+
+/// `title` without the words `left` says no to: its text closed over them
+/// with one space or line break where they were, and the looks of the rest
+/// still on them. `None` when no word is left.
+pub(crate) fn keep_words(title: &Title, left: impl Fn(&TimedWord) -> bool) -> Option<Title> {
+    let chars: Vec<char> = title.content.chars().collect();
+    let gap = |from: u32, to: u32| {
+        let to = (to as usize).min(chars.len());
+        (from as usize).min(to)..to
+    };
+    let mut stays = vec![false; chars.len()];
+    let mut words: Vec<TimedWord> = Vec::new();
+    // What stands between words since the last one left, and the piece of
+    // it to keep: a line break before a space.
+    let mut between = Some(gap(0, title.words.first()?.from));
+    for (index, word) in title.words.iter().enumerate() {
+        if left(word) {
+            stays[gap(word.from, word.to)].fill(true);
+            if let Some(between) = between.take() {
+                stays[between].fill(true);
+            }
+            words.push(*word);
+        } else if words.is_empty() {
+            between = None;
+        }
+        if let Some(next) = title.words.get(index + 1)
+            && !words.is_empty()
+        {
+            let gap = gap(word.to, next.from);
+            let breaks = chars[gap.clone()].contains(&'\n');
+            if between.is_none() || breaks {
+                between = Some(gap);
+            }
+        }
+    }
+    let last = title.words.last()?;
+    if words.last()?.to == last.to {
+        stays[gap(last.to, u32::MAX)].fill(true);
+    }
+    // How many characters are left before each.
+    let mut before = Vec::with_capacity(chars.len() + 1);
+    let mut count = 0_u32;
+    before.push(0);
+    for stays in &stays {
+        count += u32::from(*stays);
+        before.push(count);
+    }
+    let at = |index: u32| before[(index as usize).min(chars.len())];
+    for word in &mut words {
+        (word.from, word.to) = (at(word.from), at(word.to));
+    }
+    Some(Title {
+        content: chars
+            .iter()
+            .zip(&stays)
+            .filter_map(|(c, stays)| stays.then_some(*c))
+            .collect(),
+        runs: title
+            .runs
+            .iter()
+            .map(|run| TextRun {
+                start: at(run.start),
+                end: at(run.end),
+                ..run.clone()
+            })
+            .filter(|run| run.start < run.end)
+            .collect(),
+        words,
+        ..title.clone()
+    })
 }
 
 /// `old`'s timed words on `new`: one for one where the words are as many,

@@ -13,6 +13,7 @@
 use std::sync::atomic::AtomicBool;
 
 use concat_core::Halt;
+use concat_doc::model::{columns, spaced};
 use serde::{Deserialize, Serialize};
 
 use crate::transcribe::Segment;
@@ -138,48 +139,6 @@ fn ends_sentence(word: &str) -> bool {
     trimmed.ends_with(['.', '!', '?', '…', '。', '！', '？'])
 }
 
-/// Characters of a line, as a reader counts them: one written without
-/// spaces (a Chinese or Japanese one, [`tight`]) is as wide as two, as it
-/// is on screen, so a line of them fits where a line of letters does.
-fn chars(text: &str) -> usize {
-    text.chars().map(|c| if tight(c) { 2 } else { 1 }).sum()
-}
-
-/// Whether `c` belongs to a script written without spaces between its
-/// words - Chinese and Japanese ideographs, kana, and the full-width
-/// punctuation set among them - so the words either side of it are joined
-/// with nothing between, and each of its characters can be a timed word
-/// of its own. Hangul is not: Korean is written with spaces.
-pub(crate) fn tight(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x3000..=0x303F // CJK punctuation
-            | 0x3040..=0x30FF // kana
-            | 0x3400..=0x4DBF // ideographs, extension A
-            | 0x4E00..=0x9FFF // ideographs
-            | 0xF900..=0xFAFF // compatibility ideographs
-            | 0xFF00..=0xFFEF // full-width forms
-            | 0x20000..=0x2FA1F // ideographs, the supplementary planes
-    )
-}
-
-/// What goes between two words on a line: nothing where either side is
-/// written without spaces ([`tight`]), so Chinese reads "大家好" and not
-/// "大 家 好", and a space between any others.
-pub(crate) fn gap(before: &str, after: &str) -> &'static str {
-    let joined = before.trim_end().chars().next_back().is_some_and(tight)
-        || after.trim_start().chars().next().is_some_and(tight);
-    if joined { "" } else { " " }
-}
-
-/// The width of the gap after each word of `words` but the last.
-fn gaps(words: &[&Word]) -> Vec<usize> {
-    words
-        .windows(2)
-        .map(|pair| gap(&pair[0].text, &pair[1].text).len())
-        .collect()
-}
-
 /// The captions `words` make, in order, laid out as `layout` says. A
 /// caption ends at a sentence's end or a pause of [`PAUSE`] or more, and a
 /// run of speech longer than a screen holds is cut between its words; a
@@ -223,6 +182,42 @@ const LEAN_COST: f64 = 1.0e6;
 /// against twenty-seven.
 const CLAUSE_WORTH: f64 = 300.0;
 
+/// How wide each word of a phrase reads, and the space before it: one
+/// column, or none in a script written without.
+struct Widths {
+    words: Vec<usize>,
+    gaps: Vec<usize>,
+}
+
+impl Widths {
+    fn of(phrase: &[&Word]) -> Widths {
+        let text = |word: &&Word| word.text.trim().to_owned();
+        let gaps = phrase
+            .windows(2)
+            .map(|pair| usize::from(spaced(&text(&pair[0]), &text(&pair[1]))));
+        Widths {
+            words: phrase
+                .iter()
+                .map(|word| columns(word.text.trim()))
+                .collect(),
+            gaps: std::iter::once(0).chain(gaps).collect(),
+        }
+    }
+
+    /// The words in `range`, as widths of their own.
+    fn part(&self, range: std::ops::Range<usize>) -> Widths {
+        Widths {
+            words: self.words[range.clone()].to_vec(),
+            gaps: self.gaps[range].to_vec(),
+        }
+    }
+
+    /// The space after word `at` on a line that ends before `end`.
+    fn after(&self, at: usize, end: usize) -> usize {
+        if at + 1 < end { self.gaps[at + 1] } else { 0 }
+    }
+}
+
 /// The characters a line holds, the words it holds, and the lines a
 /// screen holds, as counts.
 struct Room {
@@ -248,21 +243,16 @@ impl Room {
         count == 1 || (count <= self.words && chars <= self.chars)
     }
 
-    /// How many lines `lengths` take filled one after the other, each as
-    /// full as it goes: the fewest they can take. `gaps` are the widths
-    /// between them ([`gap`]): a space, or nothing in Chinese.
-    fn lines_for(&self, lengths: &[usize], gaps: &[usize]) -> usize {
+    /// How many lines the words in `range` take filled one after the other,
+    /// each as full as it goes: the fewest they can take.
+    fn lines_for(&self, widths: &Widths, range: std::ops::Range<usize>) -> usize {
         let mut lines = 0;
         let (mut count, mut chars) = (0, 0);
-        for (index, &length) in lengths.iter().enumerate() {
-            let between = index
-                .checked_sub(1)
-                .and_then(|before| gaps.get(before))
-                .copied()
-                .unwrap_or(1);
-            if count > 0 && self.holds(count + 1, chars + between + length) {
+        for at in range {
+            let (length, gap) = (widths.words[at], widths.gaps[at]);
+            if count > 0 && self.holds(count + 1, chars + gap + length) {
                 count += 1;
-                chars += between + length;
+                chars += gap + length;
             } else {
                 lines += 1;
                 count = 1;
@@ -285,8 +275,7 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
         return;
     }
     let room = Room::of(layout);
-    let lengths: Vec<usize> = phrase.iter().map(|word| chars(word.text.trim())).collect();
-    let gaps = gaps(phrase);
+    let widths = Widths::of(phrase);
     // best[j]: the fewest screens and least cost for the first j words,
     // and where the last of them starts. Of two as good, the one whose
     // last screen starts later: the earlier ones fuller.
@@ -295,12 +284,12 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
     for end in 1..=n {
         let mut length = 0;
         for start in (0..end).rev() {
-            length += lengths[start] + if start + 1 < end { gaps[start] } else { 0 };
+            length += widths.words[start] + widths.after(start, end);
             let seconds = phrase[end - 1].end - phrase[start].start;
             let one = end - start == 1;
             if !one
                 && (seconds > layout.max_seconds
-                    || room.lines_for(&lengths[start..end], &gaps[start..end - 1]) > room.lines)
+                    || room.lines_for(&widths, start..end) > room.lines)
             {
                 break;
             }
@@ -336,7 +325,7 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
     }
     for range in cuts.into_iter().rev() {
         let words = &phrase[range.clone()];
-        let breaks = line_breaks(&lengths[range], words, &room);
+        let breaks = line_breaks(&widths.part(range), words, &room);
         out.push(segment_of(words, &breaks));
     }
 }
@@ -346,10 +335,9 @@ fn lay(phrase: &[&Word], layout: Layout, out: &mut Vec<Segment>) {
 /// ways to break them into that many, the one with the least sum of the
 /// lines' lengths squared - the most even - and never after a word that
 /// leans on the next where another break holds.
-fn line_breaks(lengths: &[usize], words: &[&Word], room: &Room) -> Vec<usize> {
-    let n = lengths.len();
-    let gaps = gaps(words);
-    let lines = room.lines_for(lengths, &gaps);
+fn line_breaks(widths: &Widths, words: &[&Word], room: &Room) -> Vec<usize> {
+    let n = widths.words.len();
+    let lines = room.lines_for(widths, 0..n);
     if lines <= 1 {
         return Vec::new();
     }
@@ -361,7 +349,7 @@ fn line_breaks(lengths: &[usize], words: &[&Word], room: &Room) -> Vec<usize> {
         for end in 1..=n {
             let mut length = 0;
             for start in (0..end).rev() {
-                length += lengths[start] + if start + 1 < end { gaps[start] } else { 0 };
+                length += widths.words[start] + widths.after(start, end);
                 if !room.holds(end - start, length) {
                     break;
                 }
@@ -399,12 +387,10 @@ fn segment_of(words: &[&Word], breaks: &[usize]) -> Segment {
     let start = words.first().map_or(0.0, |word| word.start);
     let mut text = String::new();
     for (index, word) in words.iter().enumerate() {
-        if index > 0 {
-            if breaks.contains(&index) {
-                text.push('\n');
-            } else {
-                text.push_str(gap(&words[index - 1].text, &word.text));
-            }
+        if breaks.contains(&index) {
+            text.push('\n');
+        } else if index > 0 && spaced(&text, word.text.trim()) {
+            text.push(' ');
         }
         text.push_str(word.text.trim());
     }
@@ -567,9 +553,150 @@ fn give_length(words: &mut [Word], speech: &[(f64, f64)]) {
     }
 }
 
+/// Which of `words` are fillers: the sounds a speaker makes while finding
+/// the next word - "um", "uh", "嗯", "呃" - not words of what is said, so
+/// that cutting them out leaves the sentence whole.
+///
+/// "嗯", "呃" and the English ones are fillers wherever they stand. "啊",
+/// "哦", "额" and their like are words as often as not ("好啊", "额头"),
+/// so they are fillers only as a word of their own at the start of a
+/// clause, set off by the punctuation after them: "啊，我们".
+/// "那个" and "就是" say something as often as they fill, and are left.
+pub fn fillers(words: &[Word]) -> Vec<bool> {
+    words
+        .iter()
+        .enumerate()
+        .map(|(index, word)| {
+            let bare: String = word
+                .text
+                .trim()
+                .trim_matches(|c: char| c.is_ascii_punctuation() || is_mark(c))
+                .to_lowercase();
+            if bare.is_empty() {
+                return false;
+            }
+            if always_filler(&bare) {
+                return true;
+            }
+            let starts_clause = index == 0
+                || words[index - 1]
+                    .text
+                    .trim_end()
+                    .ends_with(|c: char| c.is_ascii_punctuation() || is_mark(c));
+            let set_off = word
+                .text
+                .trim_end()
+                .ends_with(|c: char| c.is_ascii_punctuation() || is_mark(c))
+                || index + 1 == words.len();
+            starts_clause && set_off && bare.chars().all(|c| "啊哦噢额唔呣诶欸".contains(c))
+        })
+        .collect()
+}
+
+/// A filler wherever it stands: "嗯" and "呃", however many times over,
+/// and "um", "uh", "hmm", "er" and "ah" however long drawn out.
+fn always_filler(bare: &str) -> bool {
+    if bare.chars().all(|c| c == '嗯' || c == '呃') {
+        return true;
+    }
+    if !bare.chars().all(|c| c.is_ascii_lowercase()) || bare.len() < 2 {
+        return false;
+    }
+    // The letters in order, each held as long as the speaker likes.
+    let squeezed: String = {
+        let mut out = String::new();
+        for c in bare.chars() {
+            if !out.ends_with(c) {
+                out.push(c);
+            }
+        }
+        out
+    };
+    matches!(
+        squeezed.as_str(),
+        "um" | "uh" | "uhm" | "hm" | "m" | "mhm" | "er" | "erm" | "ah" | "eh"
+    )
+}
+
+/// Punctuation outside ASCII: the full-width marks Chinese and Japanese
+/// are written with, the ellipsis and the dashes.
+fn is_mark(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '、'
+            | '？'
+            | '！'
+            | '：'
+            | '；'
+            | '…'
+            | '—'
+            | '–'
+            | '「'
+            | '」'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '～'
+            | '·'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spoken_words(texts: &[&str]) -> Vec<Word> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| Word {
+                start: index as f64,
+                end: index as f64 + 0.5,
+                text: (*text).to_owned(),
+                confidence: 1.0,
+                keyword: false,
+            })
+            .collect()
+    }
+
+    /// "嗯" and "呃" and the English sounds are fillers wherever they
+    /// stand, with their punctuation and however drawn out; a word that
+    /// only starts like one is not.
+    #[test]
+    fn fillers_are_the_sounds_not_the_words() {
+        let words = spoken_words(&[
+            "Um,", "so", "uhh", "the", "plan,", "hmm...", "is", "umbrella", "Er,", "ah",
+        ]);
+        assert_eq!(
+            fillers(&words),
+            [
+                true, false, true, false, false, true, false, false, true, true
+            ]
+        );
+        let words = spoken_words(&["嗯，", "我", "们", "呃", "今", "天", "嗯嗯。"]);
+        assert_eq!(
+            fillers(&words),
+            [true, false, false, true, false, false, true]
+        );
+    }
+
+    /// "啊" and its like are fillers only at the start of a clause, set
+    /// off by their own punctuation: not the "啊" that ends "好啊", nor
+    /// the "额" of "额头".
+    #[test]
+    fn a_word_that_is_sometimes_a_filler_is_one_only_set_off_at_a_clause_start() {
+        let words = spoken_words(&["啊，", "我", "们", "好", "啊。", "额", "头。", "哦，", "对"]);
+        assert_eq!(
+            fillers(&words),
+            [true, false, false, false, false, false, false, true, false]
+        );
+    }
 
     /// A line whisper timed at one instant - "只有三个人。" at 13.6 s, after
     /// "我们" ended at 13.05 s and before "后来" at 14.63 s - is given the
@@ -678,21 +805,15 @@ mod tests {
             if *c == ' ' {
                 let either = [chars.get(at.wrapping_sub(1)), chars.get(at + 1)];
                 assert!(
-                    !either.iter().flatten().any(|c| tight(**c)),
+                    !either
+                        .iter()
+                        .flatten()
+                        .any(|c| columns(&c.to_string()) == 2),
                     "a space beside Chinese: {shown:?}"
                 );
             }
         }
         assert!(shown.contains("smart housing") || shown.contains("smart\nhousing"));
-        assert_eq!(gap("好", "我"), "");
-        assert_eq!(gap("做", "smart"), "");
-        assert_eq!(gap("smart", "housing"), " ");
-        assert_eq!(chars_of("大家好"), 6);
-        assert_eq!(chars_of("abc"), 3);
-    }
-
-    fn chars_of(text: &str) -> usize {
-        super::chars(text)
     }
 
     fn heard(start: f64, end: f64) -> Word {
@@ -1031,6 +1152,38 @@ mod tests {
         assert!(ends_sentence("why?)"));
         assert!(!ends_sentence("Mr"));
         assert!(!ends_sentence("well,"));
+    }
+
+    /// A long Chinese sentence is cut into captions a line holds, between
+    /// its words, with no space put between them (#1095).
+    #[test]
+    fn a_sentence_without_spaces_is_cut_between_its_words() {
+        let line = "今天天气非常好，我们一起去公园散步，然后在湖边吃了午饭，下午还看了一场很有意思的电影。";
+        let words: Vec<Word> = concat_doc::model::word_spans(line)
+            .into_iter()
+            .map(|(text, from, to)| Word {
+                start: f64::from(from) * 0.2,
+                end: f64::from(to) * 0.2,
+                text,
+                confidence: 1.0,
+                keyword: false,
+            })
+            .collect();
+        let short = captions(&words, Layout::SHORT);
+        assert!(short.len() >= 3, "{short:?}");
+        for caption in &short {
+            assert!(columns(&caption.text) <= 32, "{caption:?}");
+            assert!(!caption.text.contains(' '), "{caption:?}");
+        }
+        let whole: String = short.iter().map(|caption| caption.text.as_str()).collect();
+        assert_eq!(whole, line);
+        let kept: Vec<&str> = short
+            .iter()
+            .flat_map(|caption| caption.words.iter().map(|word| word.text.as_str()))
+            .collect();
+        let said: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(kept, said, "no word is cut in two");
+        assert!(captions(&words, Layout::ONE_WORD).len() > 15);
     }
 
     #[test]

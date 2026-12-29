@@ -22,7 +22,7 @@
 //! requires.
 
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -113,7 +113,7 @@ mod code {
 }
 
 /// What the agent is told about this server, once, when it connects.
-const INSTRUCTIONS: &str = "Concat is a video editor; these tools edit its projects. A project is a folder: open one (project_open) or make one (project_create), then pass its folder as `path` to every other tool. project_open and timeline_read give the whole project: the ids of lanes (tracks), clips and media. After that, each edit returns only what it changed - `created` (every new clip, with its id), `updated` (clips as they now are), `removed` (ids), `media` and `tracks` when they changed, and the timeline's `duration` - so read the timeline again only to see all of it. Times and durations are seconds on the timeline; positions within a clip (keyframes) are fractions from 0 to 1; sizes and offsets of titles and pictures are fractions of the frame. Every edit is one undoable step (edit_undo); edit_apply with a batch command makes several into one. Edits live in memory until project_save. To render, export_start then export_wait. preview_frame shows the frame at a time. narration_add reads words aloud onto the timeline (Chinese too, in a Mac's own voice) and turns the music under it down; transitions_set puts one transition on every cut. A refused edit says why in the window's words and changes nothing. When this server goes through the Concat window, concat_version's `live` names the projects open on its screen: open one with project_open and every edit shows there as it is made. Captions for what someone says must meet the mouth, in every video: never time them by guess, by reading the picture, or from captions burned into the footage. Hear the clip with captions_transcribe (a transcriber from models_list; models_download it once if none is downloaded), correct the words it got wrong, and lay them with captions_place, so each caption's times are the speech's own. Footage that already carries burned-in captions out of step is covered where they sit before the heard ones go on.";
+const INSTRUCTIONS: &str = "Concat is a video editor; these tools edit its projects. A project is a folder: open one (project_open) or make one (project_create), then pass its folder as `path` to every other tool. project_open and timeline_read give the whole project: the ids of lanes (tracks), clips and media. After that, each edit returns only what it changed - `created` (every new clip, with its id), `updated` (clips as they now are), `removed` (ids), `media` and `tracks` when they changed, and the timeline's `duration` - so read the timeline again only to see all of it. Times and durations are seconds on the timeline; positions within a clip (keyframes) are fractions from 0 to 1; sizes and offsets of titles and pictures are fractions of the frame. Every edit is one undoable step (edit_undo); edit_apply with a batch command makes several into one. Edits live in memory until project_save. To render, export_start then export_wait. preview_frame shows the frame at a time. narration_add reads words aloud onto the timeline (Chinese too, in a Mac's own voice) and turns the music under it down; transitions_set puts one transition on every cut. pauses_remove cuts a talk's pauses and fillers; music_duck turns music down under speech. A refused edit says why in the window's words and changes nothing. When this server goes through the Concat window, concat_version's `live` names the projects open on its screen: open one with project_open and every edit shows there as it is made. Captions for what someone says must meet the mouth, in every video: never time them by guess, by reading the picture, or from captions burned into the footage. Hear the clip with captions_transcribe (a transcriber from models_list; models_download it once if none is downloaded), correct the words it got wrong, and lay them with captions_place, so each caption's times are the speech's own. Footage that already carries burned-in captions out of step is covered where they sit before the heard ones go on.";
 
 /// The server's name and version, as `serverInfo`.
 fn server_info() -> Value {
@@ -223,28 +223,47 @@ fn read(
     requests: &mpsc::Sender<Incoming>,
 ) {
     let mut input = input;
+    let mut bytes = Vec::new();
+    let mut first = true;
     loop {
-        let mut bytes = Vec::new();
-        match std::io::Read::take(&mut input, MAX_LINE).read_until(b'\n', &mut bytes) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        // JSON is UTF-8. A line that is not is that line's mistake, not the
-        // end of the session: `read_line` would fail the read itself and
-        // stop the server here without a word.
-        let Ok(line) = String::from_utf8(bytes) else {
-            output.send(&failure(
-                Value::Null,
-                code::PARSE,
-                "not JSON: the line is not UTF-8",
-                None,
-            ));
-            continue;
+        let read = next_line(&mut input, &mut bytes);
+        let at_start = std::mem::take(&mut first);
+        let line = match read {
+            Line::End => return,
+            Line::Text(text) => text,
+            // JSON-RPC's own error for a message that cannot be read, and
+            // the next line read as if nothing happened: one bad byte, or
+            // one runaway line, is not the end of the session.
+            Line::NotText => {
+                output.send(&failure(
+                    Value::Null,
+                    code::PARSE,
+                    "not JSON: the line is not UTF-8",
+                    None,
+                ));
+                continue;
+            }
+            Line::TooLong => {
+                output.send(&failure(
+                    Value::Null,
+                    code::PARSE,
+                    &format!("not JSON: a line over {} MiB", MAX_LINE >> 20),
+                    None,
+                ));
+                continue;
+            }
+        };
+        // Some Windows shells start what they pipe with a byte-order mark,
+        // which JSON allows a reader to pass over.
+        let line = if at_start {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
         };
         if line.trim().is_empty() {
             continue;
         }
-        let message = match serde_json::from_str::<Value>(&line) {
+        let message = match serde_json::from_str::<Value>(line) {
             Ok(message) => message,
             Err(error) => {
                 output.send(&failure(
@@ -297,6 +316,56 @@ fn read(
     }
 }
 
+/// One line of input, as [`next_line`] reads it.
+enum Line<'a> {
+    /// Its text, with its newline when it had one.
+    Text(&'a str),
+    /// Bytes that are not UTF-8, which every JSON-RPC message is.
+    NotText,
+    /// Longer than [`MAX_LINE`]: read past to its end, and dropped.
+    TooLong,
+    /// The end of the input, or a read that failed.
+    End,
+}
+
+/// Reads one line into `bytes`: up to and including the next newline, or
+/// to the end of the input for a last line with none. A line over
+/// [`MAX_LINE`] is kept no further than that: the rest of it is read past
+/// and dropped, so no part of it is ever taken for a line of its own - a
+/// tail that happened to be a request would otherwise be run.
+fn next_line<'a>(input: &mut impl BufRead, bytes: &'a mut Vec<u8>) -> Line<'a> {
+    bytes.clear();
+    match Read::take(&mut *input, MAX_LINE + 1).read_until(b'\n', bytes) {
+        Ok(0) | Err(_) => return Line::End,
+        Ok(_) => {}
+    }
+    if bytes.last() != Some(&b'\n') && bytes.len() as u64 > MAX_LINE {
+        skip_line(input);
+        return Line::TooLong;
+    }
+    std::str::from_utf8(bytes).map_or(Line::NotText, Line::Text)
+}
+
+/// Reads past the rest of a line, its newline included, keeping none of
+/// it.
+fn skip_line(input: &mut impl BufRead) {
+    loop {
+        let (found, used) = match input.fill_buf() {
+            Ok([]) => return,
+            Ok(buffered) => match buffered.iter().position(|&byte| byte == b'\n') {
+                Some(at) => (true, at + 1),
+                None => (false, buffered.len()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        input.consume(used);
+        if found {
+            return;
+        }
+    }
+}
+
 /// A notification: a cancellation is acted on; the rest need nothing.
 fn notification(method: &str, params: &Value, cancels: &Mutex<Cancels>) {
     if method != "notifications/cancelled" {
@@ -335,23 +404,52 @@ fn success(id: &Value, mut result: Value, params: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-/// The caching hints 2026-07-28 requires on these results.
-fn cacheable(mut reply: Value) -> Value {
-    if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut)
-        && result.get("resultType") == Some(&json!("complete"))
-    {
-        result.insert("ttlMs".to_owned(), json!(0));
-        result.insert("cacheScope".to_owned(), json!("public"));
-    }
-    reply
-}
-
 fn failure(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
     let mut error = json!({ "code": code, "message": message });
     if let Some(data) = data {
         error["data"] = data;
     }
     json!({ "jsonrpc": "2.0", "id": id, "error": error })
+}
+
+/// How long a client may keep a cacheable result, in milliseconds: none,
+/// stale at once, so a client asks again whenever it wants it and nothing
+/// is assumed about how long it holds on to the answer.
+const TTL_MS: u64 = 0;
+/// Who may keep it: anyone, any client or shared cache, while no such
+/// result says anything of this user or machine - no path, no address, no
+/// token. One that ever does makes it "private".
+const CACHE_SCOPE: &str = "public";
+
+/// Whether `method`'s result is one the protocol lets a client keep, and
+/// so carries how long and for whom. Only the first two are served here;
+/// the others are named so one served later carries the hints without
+/// anybody having to remember them.
+fn cacheable(method: &str) -> bool {
+    matches!(
+        method,
+        "server/discover"
+            | "tools/list"
+            | "prompts/list"
+            | "resources/list"
+            | "resources/read"
+            | "resources/templates/list"
+    )
+}
+
+/// `reply` with the caching hints the 2026-07-28 protocol requires in a
+/// cacheable method's complete result - a strict client turns the result
+/// down without them. Anything else is passed on as it is: an error, or a
+/// handshake-era result, whose versions define no hints.
+fn with_cache_hints(method: &str, mut reply: Value) -> Value {
+    if cacheable(method)
+        && let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut)
+        && result.get("resultType").and_then(Value::as_str) == Some("complete")
+    {
+        result.insert("ttlMs".to_owned(), json!(TTL_MS));
+        result.insert("cacheScope".to_owned(), json!(CACHE_SCOPE));
+    }
+    reply
 }
 
 /// The protocol version a request names in its `_meta`, if it names one.
@@ -424,7 +522,7 @@ impl Server {
             }
             cancels.running = Some((key, Arc::clone(&flag)));
         }
-        let reply = self.answer(&id, &method, &params, backend, &flag);
+        let reply = with_cache_hints(&method, self.answer(&id, &method, &params, backend, &flag));
         if let Ok(mut cancels) = self.cancels.lock() {
             cancels.running = None;
         }
@@ -501,9 +599,9 @@ impl Server {
                 result["_meta"] = Value::Object(meta);
                 let mut reply = success(id, result, params);
                 reply["result"]["resultType"] = json!("complete");
-                cacheable(reply)
+                reply
             }
-            "tools/list" => cacheable(success(id, json!({ "tools": self.toolbox.list() }), params)),
+            "tools/list" => success(id, json!({ "tools": self.toolbox.list() }), params),
             "tools/call" => self.call(id, params, backend, cancelled),
             _ => failure(
                 id.clone(),
@@ -595,13 +693,22 @@ impl Server {
 mod tests {
     use super::*;
     use concat_api::{ApiError, Request};
-    use std::io::Cursor;
+
+    /// What the agent is told at the handshake fits in what a client
+    /// keeps of it: Claude Code cuts a server's instructions after 2048
+    /// characters, and the last of them is the rule that captions meet
+    /// the mouth.
+    #[test]
+    fn the_instructions_fit_what_a_client_keeps() {
+        let length = INSTRUCTIONS.chars().count();
+        assert!(length <= 2048, "{length} characters");
+    }
 
     /// A backend that answers every request with an empty object.
-    struct Idle;
+    struct Empty;
 
-    impl Backend for Idle {
-        fn call(&mut self, _request: Request) -> Result<Value, ApiError> {
+    impl Backend for Empty {
+        fn call(&mut self, _: Request) -> Result<Value, ApiError> {
             Ok(json!({}))
         }
 
@@ -610,13 +717,13 @@ mod tests {
         }
     }
 
-    /// A writer whose bytes the test can read after `serve` has returned.
+    /// What the server wrote, kept for the test to read once it returns.
     #[derive(Clone, Default)]
-    struct Shared(Arc<Mutex<Vec<u8>>>);
+    struct Written(Arc<Mutex<Vec<u8>>>);
 
-    impl Write for Shared {
+    impl Write for Written {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("lock").extend_from_slice(bytes);
+            self.0.lock().expect("unpoisoned").extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
@@ -625,15 +732,19 @@ mod tests {
         }
     }
 
-    /// Serves `input` to its end and returns every line written.
-    fn serve_bytes(input: &[u8]) -> Vec<Value> {
-        let written = Shared::default();
-        serve(Cursor::new(input.to_vec()), written.clone(), Box::new(Idle));
-        let bytes = written.0.lock().expect("lock").clone();
+    /// Serves `input` to its end, and every line written back.
+    fn served(input: Vec<u8>) -> Vec<Value> {
+        let written = Written::default();
+        serve(
+            std::io::Cursor::new(input),
+            written.clone(),
+            Box::new(Empty),
+        );
+        let bytes = written.0.lock().expect("unpoisoned").clone();
         String::from_utf8(bytes)
-            .expect("the server writes UTF-8")
+            .expect("only text goes out")
             .lines()
-            .map(|line| serde_json::from_str(line).expect("each line is JSON"))
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
             .collect()
     }
 
@@ -685,8 +796,8 @@ mod tests {
             input.push(b'\n');
         }
         serve(
-            Cursor::new(input),
-            Shared::default(),
+            std::io::Cursor::new(input),
+            Written::default(),
             Box::new(named.clone()),
         );
         assert_eq!(
@@ -695,16 +806,164 @@ mod tests {
         );
     }
 
+    /// One request as a line.
+    fn line(id: i64, method: &str, params: Value) -> Vec<u8> {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        format!("{request}\n").into_bytes()
+    }
+
+    /// The `_meta` of a request from a client of `version`, with the
+    /// capabilities a modern one must carry.
+    fn meta(version: &str) -> Value {
+        json!({ "_meta": {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        } })
+    }
+
+    /// The reply carrying `id`.
+    fn reply(lines: &[Value], id: i64) -> Value {
+        lines
+            .iter()
+            .find(|line| line["id"] == id)
+            .unwrap_or_else(|| panic!("no reply to {id}: {lines:?}"))
+            .clone()
+    }
+
+    fn hinted(reply: &Value) -> bool {
+        reply.pointer("/result/ttlMs").is_some() || reply.pointer("/result/cacheScope").is_some()
+    }
+
     #[test]
-    fn a_line_that_is_not_utf8_is_refused_and_the_session_goes_on() {
-        let mut input = b"\xff\xfe not text\n".to_vec();
-        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
-        input.push(b'\n');
-        let replies = serve_bytes(&input);
-        assert_eq!(replies.len(), 2, "{replies:?}");
-        assert_eq!(replies[0]["error"]["code"], code::PARSE);
-        assert_eq!(replies[0]["id"], Value::Null);
-        assert_eq!(replies[1]["id"], 1);
-        assert!(replies[1]["result"].is_object());
+    fn a_line_that_is_not_utf8_gets_one_parse_error_and_the_session_goes_on() {
+        let mut input = b"\xff\xfe{\"id\": 3}\n".to_vec();
+        input.extend(line(1, "ping", json!({})));
+        let lines = served(input);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[0]["id"], Value::Null);
+        assert_eq!(lines[1]["id"], 1);
+        assert!(lines[1]["result"].is_object(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_bad_line_loses_none_of_the_requests_around_it() {
+        let mut input = line(1, "ping", json!({}));
+        input.extend(line(2, "tools/list", json!({})));
+        input.extend(b"caf\xe9\n");
+        input.extend(line(3, "tools/list", meta(MODERN)));
+        let lines = served(input);
+        assert_eq!(lines.len(), 4, "three answers and one error: {lines:?}");
+        assert!(reply(&lines, 1)["result"].is_object());
+        assert!(reply(&lines, 2)["result"]["tools"].is_array());
+        assert!(reply(&lines, 3)["result"]["tools"].is_array());
+        let refused: Vec<&Value> = lines.iter().filter(|line| line["id"].is_null()).collect();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn a_last_request_without_a_newline_is_answered() {
+        let mut input = line(9, "ping", json!({}));
+        input.pop();
+        let lines = served(input);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], 9);
+    }
+
+    #[test]
+    fn a_line_over_the_cap_is_refused_once_and_none_of_it_runs() {
+        // Blank up to the cap, so a reader that cut the line there would
+        // pass over its head and run its tail.
+        let mut input = vec![b' '; MAX_LINE as usize];
+        input.extend(line(7, "ping", json!({})));
+        input.extend(line(8, "ping", json!({})));
+        let lines = served(input);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["id"], Value::Null);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["id"], 8);
+        assert!(lines.iter().all(|line| line["id"] != 7), "the tail ran");
+    }
+
+    #[test]
+    fn a_line_at_the_cap_is_read_whole() {
+        let request = line(4, "ping", json!({}));
+        let mut input = vec![b' '; MAX_LINE as usize + 1 - request.len()];
+        input.extend(request);
+        let lines = served(input);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], 4);
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_first_message_is_passed_over() {
+        let mut input = "\u{feff}".as_bytes().to_vec();
+        input.extend(line(1, "ping", json!({})));
+        let lines = served(input);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], 1);
+    }
+
+    #[test]
+    fn a_modern_discovery_and_tool_list_carry_the_caching_hints() {
+        let mut input = line(1, "server/discover", meta(MODERN));
+        input.extend(line(2, "tools/list", meta(MODERN)));
+        let lines = served(input);
+        let discovered = &reply(&lines, 1)["result"];
+        assert_eq!(discovered["resultType"], "complete");
+        assert_eq!(discovered["ttlMs"], 0);
+        assert_eq!(discovered["cacheScope"], "public");
+        assert!(discovered["supportedVersions"].is_array());
+        assert_eq!(discovered["_meta"][META_SERVER]["name"], "concat");
+        let listed = &reply(&lines, 2)["result"];
+        assert_eq!(listed["resultType"], "complete");
+        assert_eq!(listed["ttlMs"], 0);
+        assert_eq!(listed["cacheScope"], "public");
+        assert!(
+            listed["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_handshake_era_tool_list_carries_no_modern_fields() {
+        let mut input = line(
+            1,
+            "initialize",
+            json!({ "protocolVersion": LEGACY[0], "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }),
+        );
+        input.extend(line(2, "tools/list", json!({})));
+        let lines = served(input);
+        let listed = reply(&lines, 2);
+        assert!(listed["result"]["tools"].is_array(), "{listed}");
+        for field in ["resultType", "ttlMs", "cacheScope"] {
+            assert!(listed["result"].get(field).is_none(), "{field}: {listed}");
+        }
+    }
+
+    #[test]
+    fn errors_and_tool_results_carry_no_caching_hints() {
+        let mut input = line(1, "tools/list", meta("1900-01-01"));
+        input.extend(line(
+            2,
+            "tools/list",
+            json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": MODERN } }),
+        ));
+        input.extend(line(3, "server/discover", meta("1900-01-01")));
+        let mut called = meta(MODERN);
+        called["name"] = json!("concat_version");
+        called["arguments"] = json!({});
+        input.extend(line(4, "tools/call", called));
+        let lines = served(input);
+        assert_eq!(reply(&lines, 1)["error"]["code"], -32022);
+        assert_eq!(reply(&lines, 2)["error"]["code"], -32602);
+        assert_eq!(reply(&lines, 3)["error"]["code"], -32022);
+        let result = reply(&lines, 4);
+        assert_eq!(result["result"]["resultType"], "complete", "{result}");
+        for id in 1..=4 {
+            assert!(!hinted(&reply(&lines, id)), "{id}: {lines:?}");
+        }
     }
 }

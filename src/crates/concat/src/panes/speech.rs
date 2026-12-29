@@ -51,6 +51,10 @@ const DEFAULT_SYSTEM_VOICE: i32 = 3000;
 /// The many-voices model's: Heart, American, the voice its card grades
 /// best.
 const DEFAULT_KOKORO_VOICE: i32 = 3;
+
+/// The quick voice's first voice: Elizabeth, in English. In another
+/// language the list starts on her there.
+const DEFAULT_POCKET_VOICE: i32 = 4000;
 /// The speeds a voice can be asked for, as the rate multiplier the sheet's
 /// slider runs over; 1 is the voice's own.
 const SPEEDS: (f32, f32) = (0.5, 2.0);
@@ -117,6 +121,7 @@ fn reading_pace(family: Family) -> f32 {
         Family::System => 0.1,
         Family::Kokoro => 0.3,
         Family::Chatterbox => 1.6,
+        Family::Pocket => 0.3,
     }
 }
 
@@ -543,11 +548,15 @@ impl SpeechPane {
                 self.reference_start = 0.0;
             }
             SpeechMsg::Begin => self.run(studio),
+            // Stops the read. A pane of the dock stays where it is, with the
+            // words still in it; only a sheet over the editor goes (#1025).
             SpeechMsg::Cancel => {
                 studio.host.speech.cancel();
                 concat_speech::apart::cancel_speech();
                 self.running = false;
-                self.open = false;
+                if !studio.speech_docked {
+                    self.open = false;
+                }
             }
             SpeechMsg::Progress(stage) => self.pace.report(stage),
             SpeechMsg::Finished(result) => {
@@ -566,7 +575,12 @@ impl SpeechPane {
                             doc_view::media_at_path(studio.committed(), &summary.path)
                                 .map(|(id, _)| id)
                         });
-                        self.open = false;
+                        // A pane of the dock stays open for the next line
+                        // (#1025); a sheet steps aside to show the clip.
+                        if !studio.speech_docked {
+                            self.open = false;
+                        }
+                        self.message.clear();
                         if let Some(media) = media_id {
                             let clip = studio.apply(Command::AddClipAtFirstFree {
                                 media,
@@ -595,8 +609,13 @@ impl SpeechPane {
                             studio.notify(&t("speech.voiceAddedTimeline"), false);
                         }
                     }
-                    // Asked for: the sheet is already on its way down.
-                    Err(Halt::Cancelled) => self.open = false,
+                    // Asked for: a sheet is already on its way down, and a
+                    // pane of the dock stays.
+                    Err(Halt::Cancelled) => {
+                        if !studio.speech_docked {
+                            self.open = false;
+                        }
+                    }
                     // Closed while it ran: the panel is not there to say
                     // it, so the notice does, and the panel too next time.
                     Err(Halt::Failed(error)) => {
@@ -703,7 +722,7 @@ impl SpeechPane {
             .per_unit
             .unwrap_or(reading_pace(self.family) / CHARS_PER_SECOND / self.rate());
         let mut plan = vec![(Stage::Loading, load)];
-        if self.family == Family::Chatterbox {
+        if matches!(self.family, Family::Chatterbox | Family::Pocket) {
             plan.push((Stage::Reading, 0.3));
         }
         plan.push((Stage::Working, chars * per_char));
@@ -787,7 +806,7 @@ impl SpeechPane {
     /// Chatterbox does not: it reads at its own pace, and the sheet does
     /// not offer what the engine would ignore.
     pub fn reads_at_a_pace(&self) -> bool {
-        self.family != Family::Chatterbox
+        !matches!(self.family, Family::Chatterbox | Family::Pocket)
     }
 
     /// The rate the request carries: the slider's, or 1 for a model that
@@ -807,6 +826,11 @@ impl SpeechPane {
         match self.family {
             Family::System | Family::Kokoro => None,
             Family::Chatterbox => Some(CHATTERBOX_CLONE),
+            Family::Pocket => concat_speech::tts::pocket_clone(
+                self.language
+                    .as_deref()
+                    .unwrap_or(concat_speech::tts::POCKET_FIRST),
+            ),
         }
     }
 
@@ -910,6 +934,7 @@ impl SpeechPane {
             Family::System => DEFAULT_SYSTEM_VOICE,
             Family::Kokoro => DEFAULT_KOKORO_VOICE,
             Family::Chatterbox => DEFAULT_CHATTERBOX_VOICE,
+            Family::Pocket => DEFAULT_POCKET_VOICE,
         };
         wanted
             .and_then(|id| offered.iter().position(|voice| voice.id == id))
@@ -1019,6 +1044,7 @@ impl SpeechPane {
                 Family::System => t("speech.builtInSpeakersFast"),
                 Family::Kokoro => t("speech.manyVoicesFast"),
                 Family::Chatterbox => t("speech.studioVoiceSlow"),
+                Family::Pocket => t("speech.quickVoiceFast"),
             })
             .map(SharedString::from)
             .collect()
@@ -1098,6 +1124,7 @@ impl SpeechPane {
                 Family::System => 0,
                 Family::Kokoro => 1,
                 Family::Chatterbox => 2,
+                Family::Pocket => 3,
             },
             speed: self.speed,
             samples_offered: self.sample_voice().is_some(),
@@ -1115,6 +1142,7 @@ impl SpeechPane {
             step: self.pace.step,
             left: self.pace.left,
             stage: match self.pace.stage() {
+                Some(Stage::Fetching) => t("speech.downloadingLanguage"),
                 Some(Stage::Reading) => t("speech.readingTheSample"),
                 Some(Stage::Working) => t("speech.generatingVoice"),
                 _ => t("speech.loadingTheModel"),
@@ -1204,10 +1232,14 @@ impl SpeechPane {
             }
             VoiceChoice::Saved(id) => {
                 if self.sample_voice().is_none() {
-                    match models
-                        .iter()
-                        .position(|model| family_of(&model.id) == Family::Chatterbox)
-                    {
+                    // The quick voice first: it reads a saved voice in
+                    // a moment where the studio voice takes a while.
+                    let reads = |family: Family| {
+                        models
+                            .iter()
+                            .position(|model| family_of(&model.id) == family)
+                    };
+                    match reads(Family::Pocket).or_else(|| reads(Family::Chatterbox)) {
                         Some(row) => pick_model(self, row),
                         None => {
                             self.message = t("speech.needsCloningModel");
@@ -1396,7 +1428,7 @@ fn voice_label(name: &str) -> (String, String) {
 /// A voice's name, accent and gender, each on its own: empty where the
 /// name does not say.
 fn voice_parts(name: &str) -> (String, String, String) {
-    if name == "chatterbox_clone" {
+    if name == "chatterbox_clone" || name == "pocket_clone" {
         return (
             t("speech.theSelectedClipsVoice"),
             t("speech.readsVoiceHeardClip"),
@@ -1444,6 +1476,8 @@ fn language_name(code: &str) -> String {
     match code {
         "en-US" => "English (US)",
         "en-GB" => "English (UK)",
+        "en" => "English",
+        "de" => "Deutsch",
         "es" => "Español",
         "fr" => "Français",
         "hi" => "हिन्दी",
@@ -1451,6 +1485,7 @@ fn language_name(code: &str) -> String {
         "ja" => "日本語",
         "zh" => "中文",
         "pt-BR" => "Português (Brasil)",
+        "pt" => "Português",
         other => other,
     }
     .to_owned()
@@ -1473,7 +1508,7 @@ pub(crate) fn language_for_locale<'a>(locale: &str, codes: &[&'a str]) -> Option
 }
 
 /// The letter a voice's avatar shows: the first of its first name.
-fn avatar_letter(name: &str) -> String {
+pub(crate) fn avatar_letter(name: &str) -> String {
     name.split_whitespace()
         .next()
         .and_then(|first| first.chars().next())
@@ -1483,7 +1518,7 @@ fn avatar_letter(name: &str) -> String {
 
 /// Which of the avatar palette's eight hues a voice's name picks: a hash
 /// of the name (FNV-1a), so a voice keeps its colour from run to run.
-fn avatar_hue(name: &str) -> i32 {
+pub(crate) fn avatar_hue(name: &str) -> i32 {
     let hash = name
         .to_lowercase()
         .bytes()

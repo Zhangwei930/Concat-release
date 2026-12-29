@@ -65,13 +65,13 @@ fn colour_of_showing(doc: &Doc) -> model::ColorSpace {
 pub(crate) mod agents;
 mod backdrop;
 mod beats;
-mod consolidate;
-use consolidate::MergeJob;
+mod crop;
 mod masking;
 mod masks;
 use masking::{MaskFrame, MaskGrip};
 mod bin;
 mod chains;
+mod consolidate;
 #[cfg(test)]
 mod copy_tests;
 mod edit;
@@ -79,10 +79,13 @@ mod gestures;
 mod inspector;
 mod keyboard;
 mod keyframes;
+mod listed;
+mod look_panel;
 mod menus;
 #[cfg(test)]
 mod merge_words_tests;
 mod monitor;
+mod paste_settings;
 mod placing;
 mod project_files;
 mod publish;
@@ -90,7 +93,9 @@ mod speech;
 #[cfg(test)]
 mod speed_curve_tests;
 mod stage;
+mod talk;
 mod text;
+mod text_shelf;
 mod toast;
 pub use toast::ToastState;
 mod vision;
@@ -101,8 +106,7 @@ use crate::dock::{
     Dock, DockLayout, SEAT_GAP, default_dock, lay_out, nearest_row, row_at, row_top,
 };
 use crate::format::{
-    WAVE_BAR, WAVE_PITCH, frames_timecode, hex_of, running_time, wave_columns, wave_path,
-    when_phrase,
+    WAVE_BAR, WAVE_PITCH, frames_timecode, running_time, wave_columns, wave_path, when_phrase,
 };
 use crate::grading;
 use crate::host::{
@@ -196,19 +200,21 @@ struct EnhanceReadout {
     /// The scale a run would make, once to four times: Auto's, or the ask
     /// held to what this file may take.
     scale: f32,
-    /// What Auto comes to for this file, and the most it may be enlarged:
-    /// as far as 2K, never past the model's four times.
-    auto_scale: f32,
+    /// The most this file may be enlarged: as far as 2K, never past the
+    /// model's four times.
     max_scale: f32,
     /// The file's size and the copy's, "1280 × 720" and "2560 × 1440".
     source: String,
     output: String,
     /// Why the scale cannot move, or empty.
     size_note: String,
-    /// Before, after and the estimate for a whole run - its time, its
-    /// frames and each frame's time, the last two empty for a still - when
-    /// a preview of these settings is on hand.
-    preview: Option<(slint::Image, slint::Image, (String, String, String))>,
+    /// Before, after and how long a whole run would take, when a preview
+    /// of these settings is on hand.
+    preview: Option<(slint::Image, slint::Image, String)>,
+    /// A preview may make itself, and what the model's download is in
+    /// whole megabytes while it is not here; see `SelectedClipData`.
+    ready: bool,
+    model_mb: i32,
 }
 
 impl EnhancePreview {
@@ -522,6 +528,9 @@ pub enum Gesture {
         duration: f32,
         /// The pointer has left the dead zone around the press.
         started: bool,
+        /// The rest of the selection, trimmed at the same end by as much
+        /// as the pressed clip, each stopped at its own limits (#965).
+        with: Vec<String>,
     },
     /// Dragging a transition's duration handle on the timeline.
     TransitionResize {
@@ -550,6 +559,25 @@ pub enum Gesture {
         /// Half the picture's bounds at the press, in frame fractions, so
         /// an edge's position at any later scale is one multiplication.
         half: (f64, f64),
+    },
+    /// A grip dragged as a crop: the grabbed edges trim the picture where
+    /// it stands, or, with `slide`, the picture moves under its frame.
+    /// Every step is worked from the picture as the press found it.
+    StageCrop {
+        clip: String,
+        /// The picture at the press.
+        picture: Box<model::Picture>,
+        /// Its numbers at the playhead then.
+        stance: crop::Stance,
+        /// The source's size in its own pixels.
+        source: (f64, f64),
+        /// Which edges are grabbed, as seen: -1 left or top, 1 right or
+        /// bottom, 0 neither.
+        edges: (i8, i8),
+        /// The picture is slid under the frame; no edge moves.
+        slide: bool,
+        /// The press, in frame pixels.
+        from: (f64, f64),
     },
     /// An edge grip pulls one axis: the picture's stretch across or down,
     /// about its centre, measured along the box's own axis so a turned
@@ -766,11 +794,13 @@ pub struct Models {
     pub stage: Rc<VecModel<StageItemData>>,
     pub guides: Rc<VecModel<StageGuideData>>,
     pub media: Rc<VecModel<MediaItemData>>,
+    pub media_way: Rc<VecModel<crate::ui::MediaCrumb>>,
     pub templates: Rc<VecModel<TemplateCardData>>,
     pub video_effects: Rc<VecModel<EffectData>>,
     pub audio_effects: Rc<VecModel<EffectData>>,
     /// The catalogue's shelves, one list per kind, and the shelf labels.
     pub catalogue_effects: Rc<VecModel<CatalogueEntryData>>,
+    pub library_away: Rc<VecModel<crate::ui::ShelfAwayData>>,
     pub catalogue_filters: Rc<VecModel<CatalogueEntryData>>,
     /// The looks made from tables, for the Adjustments page's LUTs shelf.
     pub catalogue_luts: Rc<VecModel<CatalogueEntryData>>,
@@ -860,10 +890,16 @@ pub struct Models {
     pub seats: Rc<VecModel<SeatBox>>,
     pub dividers: Rc<VecModel<DockDivider>>,
     pub recents: Rc<VecModel<RecentProjectData>>,
-    /// The Latin ones, for the Text page's Styles shelf.
-    pub style_presets: Rc<VecModel<TextPresetData>>,
-    /// The rest, by the writing they are for, for its Languages shelf.
-    pub language_presets: Rc<VecModel<TextPresetData>>,
+    /// The Text page's cards, as its shelf and its search let through.
+    pub text_cards: Rc<VecModel<TextCardData>>,
+    /// Its shelves, by name.
+    pub text_groups: Rc<VecModel<SharedString>>,
+    /// The Text tab's styles, and the shown title's look; see `look_panel`.
+    pub look_cards: Rc<VecModel<TextCardData>>,
+    pub look_palette: Rc<VecModel<slint::Color>>,
+    pub look_fill: Rc<VecModel<slint::Color>>,
+    pub look_outlines: Rc<VecModel<crate::ui::LookOutlineData>>,
+    pub look_shadows: Rc<VecModel<crate::ui::LookShadowData>>,
     /// The families a title can be set in; see `Studio::font_families`.
     pub font_families: Rc<VecModel<SharedString>>,
     /// Those of them the font picker's search lets through.
@@ -872,6 +908,11 @@ pub struct Models {
     pub caption_cards: Rc<VecModel<crate::ui::CaptionStyleCard>>,
     /// The caption list's rows.
     pub caption_rows: Rc<VecModel<crate::ui::CaptionRowData>>,
+    /// The Transcript page's lines, the rows they were made from and the
+    /// laying out they are of.
+    pub transcript_lines: Rc<VecModel<crate::ui::TranscriptLineData>>,
+    pub transcript_shorts: Rc<VecModel<crate::ui::TranscriptShortData>>,
+    pub transcript_rows: RefCell<(u64, Vec<crate::panes::transcript::Row>)>,
 }
 
 impl Models {
@@ -884,10 +925,12 @@ impl Models {
             stage: Rc::new(VecModel::default()),
             guides: Rc::new(VecModel::default()),
             media: Rc::new(VecModel::default()),
+            media_way: Rc::new(VecModel::default()),
             templates: Rc::new(VecModel::default()),
             video_effects: Rc::new(VecModel::default()),
             audio_effects: Rc::new(VecModel::default()),
             catalogue_effects: Rc::new(VecModel::default()),
+            library_away: Rc::new(VecModel::default()),
             catalogue_filters: Rc::new(VecModel::default()),
             catalogue_luts: Rc::new(VecModel::default()),
             catalogue_audio: Rc::new(VecModel::default()),
@@ -946,12 +989,20 @@ impl Models {
             seats: Rc::new(VecModel::default()),
             dividers: Rc::new(VecModel::default()),
             recents: Rc::new(VecModel::default()),
-            style_presets: Rc::new(VecModel::default()),
-            language_presets: Rc::new(VecModel::default()),
+            text_cards: Rc::new(VecModel::default()),
+            text_groups: Rc::new(VecModel::default()),
+            look_cards: Rc::new(VecModel::default()),
+            look_palette: Rc::new(VecModel::default()),
+            look_fill: Rc::new(VecModel::default()),
+            look_outlines: Rc::new(VecModel::default()),
+            look_shadows: Rc::new(VecModel::default()),
             font_families: Rc::new(VecModel::default()),
             font_matches: Rc::new(VecModel::default()),
             caption_cards: Rc::new(VecModel::default()),
             caption_rows: Rc::new(VecModel::default()),
+            transcript_lines: Rc::new(VecModel::default()),
+            transcript_shorts: Rc::new(VecModel::default()),
+            transcript_rows: RefCell::default(),
         }
     }
 }
@@ -1048,13 +1099,23 @@ pub fn set_changed<T>(held: T, next: T, same: fn(&T, &T) -> bool, set: impl FnOn
 /// clip it was made for, so a small trim after does not run off the copy.
 const ENHANCE_MARGIN: f64 = 1.0;
 
+/// What a project's card on the launch screen says that takes reading the
+/// project to know.
+#[derive(Clone, Copy, Debug)]
+struct ProjectFacts {
+    /// How long its timeline runs; None when it cannot be read.
+    seconds: Option<f64>,
+    /// What its folder holds; None when the folder cannot be read.
+    bytes: Option<u64>,
+}
+
 /// The window's state. See the module docs for what is whose.
 pub struct Studio {
     pub host: Host,
     pub prefs: Preferences,
     /// What each effect library is showing, indexed the way `SHELF_KINDS`
     /// is: 0 filters, 1 effects, 2 audio.
-    pub library: [LibraryView; 4],
+    pub library: [LibraryView; 5],
 
     // ── the edit ──
     pub session: Option<Session>,
@@ -1079,6 +1140,8 @@ pub struct Studio {
     pub beats: HashMap<String, Arc<concat_speech::beats::Beats>>,
     pub beats_pending: HashSet<String>,
     pub beats_failed: HashSet<String>,
+    /// Audio › Pauses and Duck under speech; see `studio::talk`.
+    pub(crate) talk: talk::Talk,
     /// Filmstrips by media id: the picture, how many frames are in it, one
     /// frame's width and the strip's height, in the picture's own pixels.
     pub strips: HashMap<String, Strip>,
@@ -1094,11 +1157,11 @@ pub struct Studio {
     /// What the last art scan was for: the document's revision, the
     /// screen, and how much was pending. The scan runs when one of them
     /// changes and is a comparison on the pointer stream between.
-    art_stamp: Option<(u64, bool, usize, bool)>,
-    /// Media whose proxy has been seen to, this project: `proxy::ensure`
-    /// costs two stats of the file, and once is enough.
-    proxied: HashSet<String>,
+    art_stamp: Option<(u64, bool, usize)>,
     window_pending: HashSet<String>,
+    /// Cell strips that could not be decoded, so they are not asked for
+    /// again on every pointer event for as long as they are on screen.
+    window_failed: HashSet<String>,
     /// Envelopes, keyed by the things they are computed from. A move
     /// changes none of them, and a publish happens on every frame of one.
     waves: RefCell<HashMap<String, SharedString>>,
@@ -1121,6 +1184,10 @@ pub struct Studio {
     hover_hush: slint::Timer,
     /// One clip, held for Paste.
     pub clipboard: Vec<Held>,
+    /// The clip whose settings Copy Settings took, as it was then: what
+    /// Paste Settings gives other clips. Apart from the clipboard, so
+    /// copying settings never drops the clips copied.
+    pub settings_held: Option<Item>,
     /// The monitor: its frame, and the requests for the next.
     pub monitor: crate::panes::monitor::MonitorPane,
 
@@ -1133,6 +1200,9 @@ pub struct Studio {
     /// The notice that part of the project cannot be shown, held back while
     /// the relink dialog the same open raised is up; raised when it closes.
     pub unread_pending: Option<String>,
+    /// The look for files lost while the project is open, while one runs
+    /// on a worker; see [`Studio::look_for_lost_media`].
+    lost_look: Option<project_files::LostLook>,
     /// What the confirmation sheet is asking about, while it is up.
     pub confirm: Option<Confirm>,
     /// The clip whose incoming transition is selected, while no clip is:
@@ -1173,10 +1243,10 @@ pub struct Studio {
     pub recents: Vec<projects::Recent>,
     pub posters: HashMap<String, slint::Image>,
     posters_pending: HashSet<String>,
-    /// How long each recent project's timeline runs, in seconds, read on
-    /// the poster's worker. A path here has been tried, poster and all,
-    /// and is not asked for again until its project is next closed.
-    lengths: HashMap<String, Option<f64>>,
+    /// What each recent project's card says of it, read on the poster's
+    /// worker. A path here has been tried, poster and all, and is not asked
+    /// for again until its project is next closed.
+    cards: HashMap<String, ProjectFacts>,
     pub project_name: String,
 
     // ── the workspace ──
@@ -1201,6 +1271,15 @@ pub struct Studio {
     /// Bumped when a title is double-clicked on the stage: the inspector
     /// opens its words for typing. See `Editor.words-edit-token`.
     pub words_edit: i32,
+    /// The picture being cropped on the monitor, while one is: its grips
+    /// trim, a drag inside slides it under its frame, and the whole of
+    /// its source is outlined around it. It holds only while that clip is
+    /// the one thing selected; see [`Studio::cropping`].
+    pub crop_mode: Option<String>,
+    /// The shape the crop frame is held to while a picture is cropped, as
+    /// the monitor lists them; see [`CROP_SHAPES`](stage::CROP_SHAPES).
+    /// Free again each time crop mode is entered.
+    pub crop_shape: usize,
     /// Bumped when the library should show its Media page: a file the
     /// editor just made and put in the bin. See `Editor.media-jump-token`.
     pub media_jump: i32,
@@ -1213,6 +1292,9 @@ pub struct Studio {
     /// card is double-clicked or its plus pressed, which lays a filter
     /// layer at the playhead.
     audition: Option<String>,
+    /// The clips the Adjust panel's Compare is held on: the monitor draws
+    /// them without their grade. Empty while it is not held.
+    ungraded: Vec<String>,
     /// Counts every change to the document. What the flattened clip list
     /// below is keyed on, so a frame of an unchanged document reuses it.
     revision: u64,
@@ -1284,6 +1366,10 @@ pub struct Studio {
     /// a change has been seen, the folder as it was at that sight: the
     /// catalogue is rebuilt only when two polls agree, so a package still
     /// being copied in is not loaded half-way.
+    /// The folder of copies the project open keeps of the effects it
+    /// uses (`concat_host::carried`), read into the catalogue beside the
+    /// library's; None with no project open.
+    carried: Option<std::path::PathBuf>,
     packages_seen: u64,
     packages_pending: Option<u64>,
     /// The last inspector commit: what it changed and when. A control that
@@ -1291,6 +1377,10 @@ pub struct Studio {
     /// step of its own; a commit that changes the same thing as the last
     /// one, within a moment of it, replaces it in the history instead.
     last_commit: Option<(String, std::time::Instant)>,
+    /// A control is being dragged with the pointer down (see
+    /// [`Studio::pointer_held`]): its commits are one step however long
+    /// they pause.
+    held: bool,
     /// Each title's painted block in frame pixels, by clip id, as of the
     /// last time the monitor asked for a frame. What the stage box for a
     /// text clip is drawn from; see `footprint`.
@@ -1301,6 +1391,8 @@ pub struct Studio {
     pub drop: Option<DropPlan>,
     pub project_sheet: crate::panes::project::ProjectPane,
     pub captions: crate::panes::captions::CaptionsPane,
+    /// The library's Transcript page.
+    pub transcript: crate::panes::transcript::TranscriptPane,
     pub speech: crate::panes::speech::SpeechPane,
     /// The library's Audio page: the user's own sounds.
     pub sounds: crate::panes::sounds::SoundsPane,
@@ -1311,9 +1403,17 @@ pub struct Studio {
     pub meters: crate::meters::MeterFeed,
     /// The voiceover take, while one runs.
     pub voiceover: crate::panes::voiceover::VoiceoverPane,
+    /// Who is signed in to the Hub, and the sheet that signs someone in.
+    pub account: crate::panes::account::AccountPane,
     /// Every speaker the voice engine offers, in its own order.
     /// The looks the Text page offers; see `presets`.
     pub text_presets: Vec<TextPreset>,
+    /// The pictures on the Text page's cards; see `text_shelf`.
+    text_shelf: text_shelf::TextShelf,
+    /// What the library lists; see `listed`.
+    listed: listed::Listed,
+    /// The Text tab's styles and shuffle.
+    look_panel: look_panel::LookPanel,
     /// The fonts in the app's own folder - imported from the Text
     /// inspector, or brought by a preset - as (family, file), read once at
     /// start and added to as files come in. Offered to every title; a
@@ -1395,15 +1495,13 @@ pub struct Studio {
     /// A preview being made, for the clip by this id: whether the model is
     /// still downloading, and how far along.
     enhance_previewing: Option<(String, bool, f32)>,
-    /// Clips whose Enhance section is ticked but that have no copy yet: the
-    /// tick only turns the section on, so it needs somewhere to live until
-    /// a run leaves a copy, whose link then holds it. The window's, not
-    /// the project's: a tick with nothing made is not worth an undo step.
-    enhance_ticked: HashSet<String>,
+    /// The clip and size a preview was last asked for, whatever came of
+    /// it: one that failed is not started over by itself.
+    enhance_tried: Option<(String, f32)>,
     /// Reverse writing a clip's backwards copy, by clip: how far along.
     reverse_jobs: HashMap<String, f32>,
-    /// A selection being rendered into one clip, with its own cancel flag.
-    merge_job: Option<MergeJob>,
+    /// The merge of the selection being rendered, if one is.
+    merging: Option<consolidate::Merging>,
     /// The smart stroke being read, by the same name, while one is.
     region_job: Option<String>,
     /// The last smart stroke as the stage drew it, kept on screen from the
@@ -1536,6 +1634,8 @@ fn new_title_style(prefs: &crate::prefs::Preferences) -> Title {
         },
         crate::prefs::TitleLook::to_title,
     );
+    // Words in the interface's language: runs count characters of the
+    // words they were made for, so none come with them.
     Title {
         content: t("studio.newTitle"),
         runs: Vec::new(),
@@ -1569,11 +1669,12 @@ fn bundled_card(id: &str) -> Option<slint::Image> {
 
 /// The card a package shows on a shelf: an author's own still from the
 /// package's folder, else the card drawn for it by its own shader, else the
-/// one it shipped with; read once and kept.
+/// one it shipped with, else the library's; read once and kept.
 fn package_art(
     package: &concat_effects::catalogue::Package,
     look_art: &std::cell::RefCell<HashMap<String, slint::Image>>,
     card_paths: &HashMap<String, std::path::PathBuf>,
+    listed: &listed::Listed,
 ) -> slint::Image {
     let id = package.id();
     look_art
@@ -1586,6 +1687,7 @@ fn package_art(
                 .and_then(|folder| image_at(&folder.join("preview.png")))
                 .or_else(|| image_at(card_paths.get(id)?))
                 .or_else(|| bundled_card(id))
+                .or_else(|| listed.picture(id))
                 .unwrap_or_default()
         })
         .clone()
@@ -1611,25 +1713,78 @@ fn is_lut(package: &concat_effects::catalogue::Package) -> bool {
 
 /// One kind's shelves for the inspector: the shelf labels, in catalogue
 /// order, and every package on them with the index of its shelf. Only the
-/// packages `keep` takes are shelved at all.
+/// packages `keep` takes are shelved at all. With them stands what the
+/// library lists for the shelf `at` and is not here, each in the place it
+/// has once it is.
 fn shelves(
+    at: Option<usize>,
     kind: PackageKind,
     view: &LibraryView,
     favourites: &[String],
     look_art: &std::cell::RefCell<HashMap<String, slint::Image>>,
     card_paths: &HashMap<String, std::path::PathBuf>,
+    listed: &listed::Listed,
     keep: impl Fn(&concat_effects::catalogue::Package) -> bool,
 ) -> (Vec<SharedString>, Vec<CatalogueEntryData>) {
     let mut groups: Vec<String> = Vec::new();
     let mut entries = Vec::new();
     let query = view.query.trim().to_lowercase();
-    for package in Catalogue::builtin().of_kind(kind) {
-        let meta = &package.manifest.effect;
+    let mut away: Vec<_> = at.into_iter().flat_map(|at| listed.away(at)).collect();
+    // As the catalogue sorts its own. A manifest that gives no order is of
+    // order 0.
+    let order = |item: &concat_host::packs::Item| {
+        if item.order == i64::MAX {
+            0
+        } else {
+            item.order
+        }
+    };
+    away.sort_by(|(a, _), (b, _)| (order(a), &a.name).cmp(&(order(b), &b.name)));
+    let mut away = away.into_iter().peekable();
+    let mut packages = Catalogue::builtin()
+        .of_kind(kind)
         // The colour panel's own package: every picture clip can carry it,
         // and it has a tab, not a shelf.
-        if meta.id == ADJUST_ID || !keep(package) {
+        .filter(|package| package.id() != ADJUST_ID && keep(package))
+        .peekable();
+    loop {
+        let next = away.next_if(|(item, _)| {
+            packages.peek().is_none_or(|package| {
+                let meta = &package.manifest.effect;
+                (order(item), &item.name) < (i64::from(meta.order), &meta.name)
+            })
+        });
+        if let Some((item, state)) = next {
+            let group = shelf_of(&mut groups, &item.category);
+            let starred = favourites.contains(&item.id);
+            let shown = if view.favourites {
+                starred
+            } else if !query.is_empty() {
+                listed::finds(item, &query)
+            } else if !view.category.is_empty() {
+                item.category.eq_ignore_ascii_case(&view.category)
+                    || view.category.eq_ignore_ascii_case("All")
+            } else {
+                view.group < 0 || group as i32 == view.group
+            };
+            if shown {
+                entries.push(CatalogueEntryData {
+                    id: item.id.as_str().into(),
+                    name: item.name.as_str().into(),
+                    category: item.category.as_str().into(),
+                    group: group as i32,
+                    favourite: starred,
+                    art: listed.picture(&item.id).unwrap_or_default(),
+                    state,
+                    ..Default::default()
+                });
+            }
             continue;
         }
+        let Some(package) = packages.next() else {
+            break;
+        };
+        let meta = &package.manifest.effect;
         let category = if meta.category.is_empty() {
             "Other".to_owned()
         } else {
@@ -1637,13 +1792,7 @@ fn shelves(
         };
         // Shelf and package names come from the manifests in English and
         // are looked up like any other string, so a locale can carry them.
-        let group = match groups.iter().position(|held| *held == category) {
-            Some(index) => index,
-            None => {
-                groups.push(category.clone());
-                groups.len() - 1
-            }
-        };
+        let group = shelf_of(&mut groups, &category);
         // The shelves are built from every package and only the entries are
         // narrowed: a strip that lost a segment because a search matched
         // nothing on it would move under the pointer as you typed.
@@ -1667,7 +1816,7 @@ fn shelves(
         if !shown {
             continue;
         }
-        let art = package_art(package, look_art, card_paths);
+        let art = package_art(package, look_art, card_paths, listed);
         entries.push(CatalogueEntryData {
             id: meta.id.as_str().into(),
             name: name.into(),
@@ -1676,12 +1825,29 @@ fn shelves(
             description: description.into(),
             favourite: starred,
             art,
+            state: crate::ui::CardState::Here,
         });
     }
     (
         groups.into_iter().map(SharedString::from).collect(),
         entries,
     )
+}
+
+/// The index of the shelf `category` among `groups`, added when it is new.
+fn shelf_of(groups: &mut Vec<String>, category: &str) -> usize {
+    let category = if category.is_empty() {
+        "Other"
+    } else {
+        category
+    };
+    groups
+        .iter()
+        .position(|held| held == category)
+        .unwrap_or_else(|| {
+            groups.push(category.to_owned());
+            groups.len() - 1
+        })
 }
 
 /// How a manifest's unit is read out. Anything the inspector has no words
@@ -1769,6 +1935,7 @@ fn key_field_of(property: KeyProperty) -> ClipField {
 struct ShelfStamp {
     catalogue: usize,
     cards: u64,
+    listed: u64,
     lang: String,
     views: Vec<(String, i32, bool, String)>,
     favourites: Vec<String>,
@@ -1974,6 +2141,11 @@ fn command_kind(command: &Command) -> &'static str {
     match command {
         Command::AddMedia { .. } => "Import media",
         Command::RemoveMedia { .. } => "Remove media",
+        Command::AddMediaUnder { .. } => "Import folder",
+        Command::AddFolder { .. } => "New folder",
+        Command::RenameFolder { .. } => "Rename folder",
+        Command::RemoveFolder { .. } => "Delete folder",
+        Command::MoveToFolder { .. } => "Move to folder",
         Command::SetMediaPlaceholder { .. } => "Set media as a template slot",
         Command::FillSlot { .. } => "Fill template slot",
         Command::Batch { .. } => "Several edits",
@@ -2021,6 +2193,9 @@ fn command_kind(command: &Command) -> &'static str {
         Command::ConsolidateClips { .. } => "Merge into one clip",
         Command::RemoveClips { ripple: true, .. } => "Ripple delete",
         Command::RemoveClips { .. } => "Delete",
+        Command::RemovePauses { .. } => "Remove pauses",
+        Command::DuckClip { .. } => "Duck under speech",
+        Command::CutOut { .. } => "Cut out",
         Command::UpdateClip { .. } => "Change clip",
         Command::StyleTextRange { .. } => "Style text",
         Command::ClearTextStyles { .. } => "Clear text styles",
@@ -2059,7 +2234,9 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetCaptionLook { look: None, .. } => "Captions to titles",
         Command::SetCover { cover: Some(_) } => "Set cover",
         Command::SetCover { cover: None } => "Cover from the edit",
+        Command::LayPieces { .. } => "Lay out in pieces",
         Command::AddTimeline => "New timeline",
+        Command::ExcerptTimeline { .. } => "Copy to a new timeline",
         Command::RemoveTimeline { .. } => "Delete timeline",
         Command::SetTimelineVideo { .. } => "Project settings",
         Command::SetTimelineBackground { .. } => "Canvas background",
@@ -2222,6 +2399,13 @@ fn command_words(command: &Command) -> String {
         | Command::RemoveClips { items, .. }
         | Command::DuplicateClips { items } => {
             format!("{kind} {}", clips_of(items.len()))
+        }
+        Command::CutOut { items, spans } => {
+            format!(
+                "{kind} {} stretches of {}",
+                spans.len(),
+                clips_of(items.len())
+            )
         }
         Command::UpdateClip { patch, .. } => format!("{kind}: {}", patch_words(patch)),
         Command::SetClipSpeed { speed, .. } => format!("{kind} {:.2}x", speed.display()),
@@ -2452,6 +2636,48 @@ fn adjust_rows(chain: &[&Effect], at: Option<Tick>) -> Vec<AppliedParamData> {
             }
         })
         .collect()
+}
+
+/// What of a clip's grade is off its default; see `Grade` in the inspector.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct Graded {
+    changed: bool,
+    wheels: bool,
+    curves: bool,
+    /// A knob, or a wheel, rides keys.
+    keyed: bool,
+}
+
+fn grade_of(chain: &[&Effect]) -> Graded {
+    let mut graded = Graded::default();
+    let (Some(package), Some(link)) = (
+        Catalogue::builtin().get(ADJUST_ID),
+        chain.iter().find(|entry| entry.package == ADJUST_ID),
+    ) else {
+        return graded;
+    };
+    for (key, held) in &link.params {
+        let Some(param) = package.manifest.owner(key) else {
+            continue;
+        };
+        let keyed = !held.keys.is_empty();
+        // A wheel's puck rests in the middle, which its own key does not
+        // say; a curve has points only where somebody put them.
+        let rest = if key.ends_with(".x") || key.ends_with(".y") {
+            0.0
+        } else {
+            param.default
+        };
+        let curve = param.kind == ParamType::Curve;
+        if !keyed && !curve && held.value.is_none_or(|value| (value - rest).abs() < 1e-6) {
+            continue;
+        }
+        graded.changed = true;
+        graded.keyed |= keyed;
+        graded.wheels |= param.kind == ParamType::Wheel;
+        graded.curves |= curve;
+    }
+    graded
 }
 
 /// A colour knob's value as the document holds it: RGBA packed into one
@@ -2843,6 +3069,9 @@ pub enum Confirm {
     RemoveTrack { lane: LaneId },
     /// Exporting over a file that is already at `path`.
     ReplaceExport { path: String },
+    /// Writing subtitles over a file at `path` that the save dialog never
+    /// asked about: `.srt` was added to the name it was given.
+    ReplaceSubtitles { path: String },
     /// Quitting though the project could not be saved, for `error`. A
     /// close that cannot write the project keeps the window, and without
     /// this a disk unplugged, full or read-only made a window that would
@@ -2854,6 +3083,8 @@ pub enum Confirm {
     /// Applying a new address for the server, which restarts it and so
     /// stops the `jobs` scripts and apps have running.
     StopServerJobs { jobs: usize },
+    /// Signing out of the Hub.
+    SignOut,
 }
 
 /// One clip on the clipboard: the clip as it was when copied, the place
@@ -2950,10 +3181,6 @@ impl Studio {
             .and_then(|layout| layout.compact.as_ref())
             .and_then(Dock::from_saved)
             .unwrap_or_else(crate::dock::compact_dock);
-        let mut start = crate::panes::start::StartPane::default();
-        if let Some(location) = prefs.project_location() {
-            start.location = location.to_owned();
-        }
         // The remembered log level, unless this run's environment named
         // one: CONCAT_LOG is the louder ask.
         if concat_host::logs::environment_level().is_none()
@@ -2972,6 +3199,11 @@ impl Studio {
         let recents = projects::recents(&host.dirs.config);
         let text_presets = presets::all(&host.dirs);
         let saved_templates = templates::list(&host.dirs.config);
+        // The new-project sheet at the default folder for now; the folder
+        // the last project went in takes its place once it is found to be
+        // there, off this thread (see `start::offer_remembered_folder`).
+        let start = crate::panes::start::StartPane::default();
+        crate::panes::start::offer_remembered_folder(&prefs, &start.location);
         let mut studio = Self {
             prefs,
             library: Default::default(),
@@ -2986,13 +3218,14 @@ impl Studio {
             beats: HashMap::new(),
             beats_pending: HashSet::new(),
             beats_failed: HashSet::new(),
+            talk: talk::Talk::default(),
             strips: HashMap::new(),
             windows: HashMap::new(),
             art_pending: HashSet::new(),
             art_failed: HashSet::new(),
             art_stamp: None,
-            proxied: HashSet::new(),
             window_pending: HashSet::new(),
+            window_failed: HashSet::new(),
             waves: RefCell::new(HashMap::new()),
             lanes: crate::panes::timeline::TimelinePane::default(),
             selection: Vec::new(),
@@ -3004,12 +3237,14 @@ impl Studio {
             hover: None,
             hover_hush: slint::Timer::default(),
             clipboard: Vec::new(),
+            settings_held: None,
             monitor: crate::panes::monitor::MonitorPane::default(),
             export: Default::default(),
             settings: crate::panes::settings::SettingsPane::default(),
             ask: crate::panes::ask::AskPane::default(),
             relink: crate::panes::relink::RelinkPane::default(),
             unread_pending: None,
+            lost_look: None,
             confirm: None,
             transition_selected: None,
             preview_full: false,
@@ -3028,8 +3263,9 @@ impl Studio {
             recents,
             posters: HashMap::new(),
             posters_pending: HashSet::new(),
-            lengths: HashMap::new(),
-            project_name: t("common.untitledProject"),
+            cards: HashMap::new(),
+            // The start sheet's word, in the language just chosen above.
+            project_name: crate::panes::start::untitled_word(),
             dock,
             dock_aside,
             compact: false,
@@ -3040,9 +3276,12 @@ impl Studio {
             stage_guides: Vec::new(),
             inspector_jump: (0, "", ""),
             words_edit: 0,
+            crop_mode: None,
+            crop_shape: 0,
             media_jump: 0,
             captions_jump: 0,
             audition: None,
+            ungraded: Vec::new(),
             revision: 0,
             flat: None,
             titles_painting: false,
@@ -3059,19 +3298,26 @@ impl Studio {
             cards_busy: false,
             cards_again: false,
             packages_watch: slint::Timer::default(),
+            carried: None,
             packages_seen: 0,
             packages_pending: None,
             last_commit: None,
+            held: false,
             title_blocks: HashMap::new(),
             drop: None,
             project_sheet: crate::panes::project::ProjectPane::default(),
             captions: crate::panes::captions::CaptionsPane::default(),
+            transcript: crate::panes::transcript::TranscriptPane::default(),
             speech: crate::panes::speech::SpeechPane::with_saved(&host.dirs),
             sounds: crate::panes::sounds::SoundsPane::open(&host.dirs),
             source: None,
             meters: crate::meters::MeterFeed::default(),
             voiceover: crate::panes::voiceover::VoiceoverPane::default(),
+            account: crate::panes::account::AccountPane::default(),
             text_presets,
+            text_shelf: text_shelf::TextShelf::default(),
+            listed: listed::Listed::default(),
+            look_panel: look_panel::LookPanel::default(),
             installed_fonts: presets::installed_fonts(&host.dirs),
             system_fonts: Vec::new(),
             fonts_published: std::cell::Cell::new(None),
@@ -3097,9 +3343,9 @@ impl Studio {
             enhance_strength: concat_host::enhance::DEFAULT_STRENGTH,
             enhance_preview: None,
             enhance_previewing: None,
-            enhance_ticked: HashSet::new(),
+            enhance_tried: None,
             reverse_jobs: HashMap::new(),
-            merge_job: None,
+            merging: None,
             region_job: None,
             pending_stroke: None,
             tripped_strokes: HashSet::new(),
@@ -3199,6 +3445,57 @@ mod tests {
         write_keyable,
     };
     use crate::doc_view::{self, Kind, bench::Bench, tick};
+
+    /// A grade says what of it is off its default: a knob put back where it
+    /// rests is not a change, whatever is stored for it, and a wheel's puck
+    /// rests in the middle.
+    #[test]
+    fn a_grade_knows_what_was_changed() {
+        let mut link = doc_view::new_effect(super::ADJUST_ID);
+        assert_eq!(super::grade_of(&[]), super::Graded::default());
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+        doc_view::set_param(&mut link, "temperature", 6500.0);
+        doc_view::set_param(&mut link, "tint", 0.0);
+        doc_view::set_param(&mut link, "gamma.x", 0.0);
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+        doc_view::set_param(&mut link, "tint", 12.0);
+        let knob = super::grade_of(&[&link]);
+        assert!(knob.changed && !knob.wheels && !knob.curves && !knob.keyed);
+        doc_view::set_param(&mut link, "gamma.x", 0.2);
+        assert!(super::grade_of(&[&link]).wheels);
+        doc_view::set_param_key(&mut link, "tint", tick(1.0), 0.0, Ease::LINEAR);
+        assert!(super::grade_of(&[&link]).keyed);
+        link.params.clear();
+        assert_eq!(super::grade_of(&[&link]), super::Graded::default());
+    }
+
+    /// A plain title starts with the interface's words in the chosen
+    /// language, and in the look kept for new titles when there is one,
+    /// not the words that look was kept from.
+    #[test]
+    fn a_new_title_is_in_the_chosen_language_and_the_kept_look() {
+        let _language = crate::i18n::language_lock();
+        let root = std::env::temp_dir().join(format!("concat-new-title-{}", std::process::id()));
+        let dirs = concat_host::AppDirs::under(&root);
+        crate::i18n::select("de", &dirs);
+        let mut prefs = crate::prefs::Preferences::default();
+        let bundled = super::new_title_style(&prefs);
+        let kept = concat_doc::model::Title {
+            content: "Words of the title it was kept from".to_owned(),
+            font_family: "Kept Face".to_owned(),
+            ..concat_doc::model::Title::default()
+        };
+        prefs.title_look = Some(crate::prefs::TitleLook::from_title(&kept));
+        let styled = super::new_title_style(&prefs);
+        crate::i18n::select(crate::i18n::ENGLISH, &dirs);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(bundled.content, "Neuer Titel");
+        assert_eq!(bundled.font_family, "Hanken Grotesk");
+        assert_eq!(styled.content, "Neuer Titel");
+        assert_eq!(styled.font_family, "Kept Face");
+        assert!(styled.runs.is_empty());
+    }
 
     /// A ten-second clip of a file of `kind` at the start of the main
     /// lane: the bench it is on, its id, and the clip.
@@ -3350,11 +3647,13 @@ mod tests {
         }
         let view = Default::default();
         let (_, shelf) = super::shelves(
+            None,
             super::SHELF_KINDS[2],
             &view,
             &[],
             &std::cell::RefCell::new(std::collections::HashMap::new()),
             &std::collections::HashMap::new(),
+            &super::listed::Listed::default(),
             |package| !super::TREATMENTS.contains(&package.manifest.effect.id.as_str()),
         );
         let ids: Vec<String> = shelf.iter().map(|entry| entry.id.to_string()).collect();
@@ -3841,7 +4140,8 @@ mod tests {
         // A size is a size for every title in the batch.
         assert_eq!(batch_value(ClipField::FontSize, 0.08, 0.05, 0.02), 0.08);
         assert_eq!(relative_property(ClipField::FontSize), None);
-        // Volume is absolute: different starting gains land on the same level.
+        // A level is absolute: whatever each clip was at, it lands on the
+        // knob's value, not at its old distance from the first clip.
         assert_eq!(relative_property(ClipField::Volume), None);
         for current in [0.0, 0.25, 1.0, 2.0] {
             assert_eq!(batch_value(ClipField::Volume, 0.5, 1.0, current), 0.5);

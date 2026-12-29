@@ -142,7 +142,6 @@ impl Studio {
                     // The fill is the words' own colour; its strength is
                     // the title's opacity.
                     ClipTextField::Color => text.color = model::Color { a: 255, ..colour },
-                    ClipTextField::StrokeColor => text.stroke_color = colour,
                     // A plate seen through entirely is no plate.
                     ClipTextField::Background => text.plate = (colour.a > 0).then_some(colour),
                     _ => {}
@@ -320,6 +319,7 @@ impl Studio {
         style.runs.clear();
         self.prefs.title_look = Some(crate::prefs::TitleLook::from_title(&style));
         self.prefs.save(&self.host.dirs);
+        self.paint_text_cards();
         self.notify(&t("textPanel.newTitlesUseThisStyle"), false);
     }
 
@@ -388,30 +388,19 @@ impl Studio {
         if commands.is_empty() {
             return;
         }
-        // A caption lane restyled (the batch `style_targets` made of it):
-        // its look follows, so the lane keeps
-        // one look and captions laid on it later take this one.
-        if ids.len() > 1
-            && let Some(first) = ids.first()
+        // Every caption of a caption lane restyled or moved (the batch
+        // `style_targets` made of one, or all of them selected): the lane's
+        // look follows, so captions laid on it later take this one.
+        if let Some(first) = ids.first()
             && let Some(after) = doc_view::item_by(&echo, first)
-            && let Some(style) = doc_view::title(after)
             && let Some(lane) = doc_view::lane(self.committed(), after.lane)
             && let Some(look) = lane.captions.as_ref()
+            && let Some(next) = lane_look_after(&echo, after.lane, &ids, look)
         {
-            let next = model::CaptionLook {
-                title: Title {
-                    content: String::new(),
-                    runs: Vec::new(),
-                    ..style.clone()
-                },
-                offset_y: look.offset_y,
-            };
-            if next.title != look.title {
-                commands.push(Command::SetCaptionLook {
-                    lane: after.lane,
-                    look: Some(next),
-                });
-            }
+            commands.push(Command::SetCaptionLook {
+                lane: after.lane,
+                look: Some(next),
+            });
         }
         // One undo step per gesture, not per pointer move: a commit that
         // changes the same things on the same clips as the last, within a
@@ -420,13 +409,7 @@ impl Studio {
         // gesture on the same knob.
         let key = format!("{}:{}", ids.join("+"), commit_key(&commands));
         let now = std::time::Instant::now();
-        let continues = self
-            .last_commit
-            .as_ref()
-            .is_some_and(|(last, at)| *last == key && now.duration_since(*at).as_millis() < 900);
-        if !continues && let Some(session) = self.session.as_mut() {
-            session.end_gesture();
-        }
+        self.continue_gesture(&key, now);
         let command = match commands.len() {
             1 => commands.remove(0),
             _ => Command::Batch { commands },
@@ -434,4 +417,43 @@ impl Studio {
         self.apply_within(&key, command);
         self.last_commit = Some((key, now));
     }
+}
+
+/// A caption lane's look after an edit to the clips `ids`, as `echo` has
+/// them, when the edit gives it a new one.
+///
+/// The lane follows only an edit to every caption on it: some of them
+/// restyled or moved are theirs alone. Its look is the first clip's, and
+/// its place is where the captions sit when they all sit at one height;
+/// with any of them apart, or riding keys, the lane keeps the place it
+/// had, and applying the look moves none of them.
+pub(super) fn lane_look_after(
+    echo: &model::Model,
+    lane: model::LaneId,
+    ids: &[String],
+    look: &model::CaptionLook,
+) -> Option<model::CaptionLook> {
+    let captions: Vec<(String, &Item)> = doc_view::on_lane(echo, lane)
+        .filter(|(_, item)| doc_view::title(item).is_some())
+        .map(|(id, item)| (id.to_string(), item))
+        .collect();
+    if captions.is_empty() || !captions.iter().all(|(id, _)| ids.contains(id)) {
+        return None;
+    }
+    let first = doc_view::item_by(echo, ids.first()?)?;
+    let style = doc_view::title(first)?;
+    let height = &first.picture.offset_y;
+    let together = captions.iter().all(|(_, caption)| {
+        let own = &caption.picture.offset_y;
+        own.keys.is_empty() && own.value == height.value
+    });
+    let next = model::CaptionLook::of(
+        style,
+        if together {
+            height.value
+        } else {
+            look.offset_y
+        },
+    );
+    (next != *look).then_some(next)
 }

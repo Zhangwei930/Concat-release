@@ -44,11 +44,18 @@
 mod captions;
 mod clips;
 pub mod consolidation;
+mod cut_out;
+mod excerpt;
 mod heard;
 mod look;
+mod pieces;
 mod place;
 mod project;
+mod speech;
 mod speed;
+
+pub use clips::SHORTFALL;
+pub use heard::{plays, shows};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -58,14 +65,17 @@ use crate::document::{ChangeSet, Commit, Document, Draft, Origin, Rejected};
 use crate::id::{AnyId, MintError, RawId, TypedId, Writer};
 use crate::model::{
     Background, BeatMarks, CaptionLook, Color, ColorRange, Cover, Crop, CutIn, Cutout, Ease,
-    Effect, Frame, Item, ItemId, LaneId, Mask, MaskId, Media, MediaId, Model, Motion, SequenceId,
-    ShapeStyle, Speed, SpeedPoint, Stabilize, Stroke, TimedWord, Title, Violation, VoiceMix,
+    Effect, FolderId, Frame, Item, ItemId, LaneId, Mask, MaskId, Media, MediaId, Model, Motion,
+    SequenceId, ShapeStyle, Speed, SpeedPoint, Stabilize, Stroke, TimedWord, Title, Violation,
+    VoiceMix,
 };
 use crate::table::TableError;
 use crate::time::{Tick, TickDur, TickLen};
 
 pub use captions::{CaptionEdit, caption_matches};
 pub use heard::played_at;
+pub use pieces::Piece;
+pub use speech::{Sounded, Speech, duck_keys, pause_cuts, sounded, speakers_over};
 pub use speed::{speed_from_decimal, speed_graph};
 
 /// The shortest a trim, a split or a speed change leaves a clip: a
@@ -332,6 +342,49 @@ pub enum Command {
     RemoveMedia {
         /// The file.
         media: MediaId,
+    },
+    /// Files into the bin, each with the folders it goes under, from `into`
+    /// down: a folder brought in is so many files and the way to each. A
+    /// folder already there by a name is the one meant. A path already in
+    /// the bin stays where it is.
+    AddMediaUnder {
+        /// The folder all of it goes in; none is the bin itself.
+        into: Option<FolderId>,
+        /// Each file, and the names of the folders above it.
+        files: Vec<(Vec<String>, Media)>,
+    },
+    /// A folder in the bin, with these files and folders moved into it.
+    AddFolder {
+        /// What it is called.
+        name: String,
+        /// The folder it goes in; none is the bin itself.
+        parent: Option<FolderId>,
+        /// The files that go in it.
+        media: Vec<MediaId>,
+        /// The folders that go in it.
+        folders: Vec<FolderId>,
+    },
+    /// A folder's name.
+    RenameFolder {
+        /// Which.
+        folder: FolderId,
+        /// The name.
+        name: String,
+    },
+    /// A folder taken away. What was in it is where the folder was.
+    RemoveFolder {
+        /// Which.
+        folder: FolderId,
+    },
+    /// Files and folders of the bin into a folder, or out onto the bin's
+    /// own floor.
+    MoveToFolder {
+        /// The files.
+        media: Vec<MediaId>,
+        /// The folders.
+        folders: Vec<FolderId>,
+        /// Where to.
+        into: Option<FolderId>,
     },
     /// `setMediaPlaceholder`: a file made a template's slot, or back.
     SetMediaPlaceholder {
@@ -709,6 +762,14 @@ pub enum Command {
         /// The cut, on the timeline.
         at: Tick,
     },
+    /// `layPieces`: clips cut into pieces and laid out afresh on their own
+    /// lanes. A clip's first piece keeps its id; sound detached from the
+    /// whole of a clip is cut and laid with it. Refused where a piece would
+    /// land on something else. See [`Piece`].
+    LayPieces {
+        /// The pieces. A clip named in none is left as it is.
+        pieces: Vec<Piece>,
+    },
     /// `duplicateClips`: each clip copied whole and laid after its own
     /// end, or in the first gap from there, the latest first. A copy has
     /// no transition in and no tie. Answers with the earliest's copy.
@@ -775,6 +836,50 @@ pub enum Command {
         items: Vec<ItemId>,
         /// Close up.
         ripple: bool,
+    },
+    /// `removePauses`: the silences of a clip's speech taken out, as
+    /// [`pause_cuts`] finds them, and out of the sound detached from it
+    /// (or the picture it was detached from); each cut closes up its
+    /// lane behind it, and every lane where the timeline's lanes follow
+    /// its main lane. Captions heard in it go with their words. Answers
+    /// with how many pauses it cut.
+    RemovePauses {
+        /// The clip.
+        item: ItemId,
+        /// Where its file is speech.
+        speech: Speech,
+        /// Where in its file the speaker fills a pause, "um" or "嗯":
+        /// cut however short.
+        fillers: Speech,
+        /// A silence longer than this is shortened.
+        longest: TickDur,
+        /// How much of a shortened silence is kept either side of the
+        /// words.
+        keep: TickDur,
+    },
+    /// `duckClip`: a clip's volume keyed down to `level` of its own while
+    /// others speak over it, and back up after, as [`duck_keys`] finds;
+    /// any volume keys it had are replaced.
+    DuckClip {
+        /// The clip turned down: a song, a video's sound.
+        item: ItemId,
+        /// The clips that speak, each with where its file is speech.
+        voices: Vec<(ItemId, Speech)>,
+        /// Its gain under speech, as a share of its own: 0 to 1.
+        level: f64,
+        /// How long it takes to go down before the words and to come up
+        /// after them.
+        fade: TickDur,
+    },
+    /// `cutOut`: stretches of the timeline taken out of clips, and of any
+    /// sound detached from them, and the timeline closed over each. A
+    /// clip's first piece keeps its id. See [`cut_out`].
+    CutOut {
+        /// The clips.
+        items: Vec<ItemId>,
+        /// What goes, from and to, in any order; what no clip named
+        /// covers is left alone.
+        spans: Vec<(Tick, Tick)>,
     },
     /// `updateClip`: some of a clip's settings.
     UpdateClip {
@@ -902,6 +1007,23 @@ pub enum Command {
     /// highest in use, in the frame of the one showing, shown in a tab
     /// of its own. Answers with the sequence.
     AddTimeline,
+    /// `excerptTimeline`: a copy of a sequence, or of a stretch of it, as
+    /// a sequence of its own, shown in a tab of its own. Answers with the
+    /// sequence. See [`excerpt`].
+    ExcerptTimeline {
+        /// The sequence copied.
+        sequence: SequenceId,
+        /// From and to; none for the whole of it.
+        span: Option<(Tick, Tick)>,
+        /// What it is called; blank for the name of the one copied.
+        name: String,
+        /// The frame's width and height; none for the one copied's.
+        size: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
+        /// Captions to put on the copy, and their look: timed, and heard
+        /// in clips, as on the sequence copied. Those outside the stretch
+        /// are left out.
+        captions: Option<(Vec<Cue>, CaptionLook)>,
+    },
     /// `removeTimeline`: a sequence with its lanes and clips; the tab
     /// showing moves to a neighbour. A project keeps one, and a sequence
     /// placed inside another is not taken out.
@@ -980,14 +1102,32 @@ impl Command {
         let label = match self {
             Command::AddMedia { .. } => "Import file",
             Command::RemoveMedia { .. } => "Remove file",
+            Command::AddMediaUnder { files, .. }
+                if files.iter().all(|(under, _)| under.is_empty()) =>
+            {
+                "Import file"
+            }
+            Command::AddMediaUnder { .. } => "Import folder",
+            Command::AddFolder { .. } => "New folder",
+            Command::RenameFolder { .. } => "Rename folder",
+            Command::RemoveFolder { .. } => "Delete folder",
+            Command::MoveToFolder { .. } => "Move to folder",
             Command::SetMediaPlaceholder { .. } => "Mark slot",
             Command::FillSlot { .. } => "Fill slot",
             Command::UpdateMediaPath { .. } => "Relink file",
             Command::SetMediaColorRange { .. } => "Set colour range",
             Command::SetMediaBeats { .. } => "Mark beats",
+            // A batch of one kind of edit is called what each is: several
+            // subtitle files placed at once read "Add captions".
             Command::Batch { commands } => match commands.as_slice() {
-                [one] => return one.label(),
-                _ => "Edit",
+                [first, rest @ ..] => {
+                    let label = first.label();
+                    if rest.iter().all(|other| other.label() == label) {
+                        return label;
+                    }
+                    "Edit"
+                }
+                [] => "Edit",
             },
             Command::AddClip { .. } | Command::AddClipAtFirstFree { .. } => "Add clip",
             Command::AddClipsInSequence { .. } | Command::AddClipRanges { .. } => "Add clips",
@@ -1021,6 +1161,9 @@ impl Command {
             Command::MergeClips { .. } => "Merge clips",
             Command::ConsolidateClips { .. } => "Consolidate clips",
             Command::RemoveClips { .. } => "Delete",
+            Command::RemovePauses { .. } => "Remove pauses",
+            Command::DuckClip { .. } => "Duck under speech",
+            Command::CutOut { .. } => "Cut out",
             Command::UpdateClip { .. } => "Edit clip",
             Command::StyleTextRange { .. } | Command::ClearTextStyles { .. } => "Style words",
             Command::SetClipSpeed { .. } => "Change speed",
@@ -1047,7 +1190,9 @@ impl Command {
                 flag: LaneFlag::Muted,
                 ..
             } => "Mute lane",
+            Command::LayPieces { .. } => "Lay out in pieces",
             Command::AddTimeline => "New timeline",
+            Command::ExcerptTimeline { .. } => "Copy to a new timeline",
             Command::RemoveTimeline { .. } => "Delete timeline",
             Command::SetTimelineVideo { .. } => "Timeline format",
             Command::SetTimelineBackground { .. } => "Timeline background",
@@ -1224,6 +1369,25 @@ impl Ed<'_> {
                 Ok(())
             }
             C::RemoveMedia { media } => self.remove_media(*media),
+            C::AddMediaUnder { into, files } => self.add_media_under(*into, files),
+            C::AddFolder {
+                name,
+                parent,
+                media,
+                folders,
+            } => {
+                let id = self.add_folder(name, *parent)?;
+                self.move_to_folder(media, folders, Some(id))?;
+                self.out.created = Some(id.any());
+                Ok(())
+            }
+            C::RenameFolder { folder, name } => self.rename_folder(*folder, name),
+            C::RemoveFolder { folder } => self.remove_folder(*folder),
+            C::MoveToFolder {
+                media,
+                folders,
+                into,
+            } => self.move_to_folder(media, folders, *into),
             C::SetMediaPlaceholder { media, placeholder } => {
                 self.media_mut(*media, |m| m.placeholder = *placeholder)
             }
@@ -1407,6 +1571,20 @@ impl Ed<'_> {
             C::MergeClips { items } => self.merge(items),
             C::ConsolidateClips { items, file } => self.consolidate(items, file),
             C::RemoveClips { items, ripple } => self.remove_clips(items, *ripple),
+            C::RemovePauses {
+                item,
+                speech,
+                fillers,
+                longest,
+                keep,
+            } => self.remove_pauses(*item, speech, fillers, *longest, *keep),
+            C::DuckClip {
+                item,
+                voices,
+                level,
+                fade,
+            } => self.duck_clip(*item, voices, *level, *fade),
+            C::CutOut { items, spans } => self.cut_out(items, spans),
             C::UpdateClip { item, patch } => self.update_clip(*item, patch),
             C::StyleTextRange {
                 item,
@@ -1455,7 +1633,15 @@ impl Ed<'_> {
             }
             C::RemoveTrack { lane } => self.remove_lane(*lane),
             C::SetTrackFlag { lane, flag, value } => self.set_lane_flag(*lane, *flag, *value),
+            C::LayPieces { pieces } => self.lay_pieces(pieces),
             C::AddTimeline => self.add_timeline(),
+            C::ExcerptTimeline {
+                sequence,
+                span,
+                name,
+                size,
+                captions,
+            } => self.excerpt(*sequence, *span, name, *size, captions.as_ref()),
             C::RemoveTimeline { sequence } => self.remove_timeline(*sequence),
             C::SetTimelineVideo { sequence, frame } => {
                 self.sequence_mut(*sequence, |s| s.frame = frame.clone())

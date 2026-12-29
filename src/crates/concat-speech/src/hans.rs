@@ -24,8 +24,16 @@
 //! the line in traditional characters ([`PROMPT_TRADITIONAL`]) and left in
 //! them; its punctuation is full width all the same.
 
+use concat_doc::model::spaced;
+
 use crate::hans_table::HANS;
-use crate::words::{Word, tight};
+use crate::words::Word;
+
+/// Whether `c` is of a script written without spaces, so none is written
+/// beside it.
+fn tight(c: char) -> bool {
+    !spaced(c.encode_utf8(&mut [0; 4]), "a")
+}
 
 /// What whisper is told before Chinese speech: "What follows is
 /// sentences in Mandarin", in simplified characters and with Chinese
@@ -34,6 +42,14 @@ pub(crate) const PROMPT: &str = "以下是普通话的句子。";
 
 /// The same in traditional characters, for Chinese asked for in them.
 pub(crate) const PROMPT_TRADITIONAL: &str = "以下是普通話的句子。";
+
+/// [`PROMPT`] with the fillers a speaker says in it, for Chinese heard
+/// verbatim: whisper writes "嗯" and "呃" only where the text before the
+/// speech has them.
+pub(crate) const PROMPT_VERBATIM: &str = "嗯，以下是，呃，普通话的句子。";
+
+/// The same in traditional characters.
+pub(crate) const PROMPT_TRADITIONAL_VERBATIM: &str = "嗯，以下是，呃，普通話的句子。";
 
 /// The characters simplified Chinese writes too that are, in every other
 /// word, the traditional form of another, which the table leaves out:

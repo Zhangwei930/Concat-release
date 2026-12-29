@@ -21,6 +21,30 @@ fn write_number(clip: &mut Item, property: KeyProperty, value: f64, at: Tick) {
     doc_view::write_at(doc_view::animated_mut(clip, property), value, at);
 }
 
+/// A shape a crop frame can be held to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CropShape {
+    /// Whatever the edges are dragged to.
+    Free,
+    /// The source's own.
+    Original,
+    /// Width over height, as the picture is seen.
+    Seen(f64),
+}
+
+/// The shapes the monitor offers while a picture is cropped, in the order
+/// it lists them; `ui/workspace/preview-pane.slint` names them in the same
+/// order.
+pub const CROP_SHAPES: [CropShape; 7] = [
+    CropShape::Free,
+    CropShape::Original,
+    CropShape::Seen(16.0 / 9.0),
+    CropShape::Seen(9.0 / 16.0),
+    CropShape::Seen(1.0),
+    CropShape::Seen(4.0 / 5.0),
+    CropShape::Seen(4.0 / 3.0),
+];
+
 impl Studio {
     // ── the stage ──
     //
@@ -183,6 +207,41 @@ impl Studio {
                     mask: -1,
                     ..Default::default()
                 };
+                // What the monitor crops by, on the one clip selected: the
+                // whole source's box around the picture's, drawn while it
+                // is being cropped, and how many of its pixels are kept.
+                if selected
+                    && self.selection.len() == 1
+                    && let Some(source) = self.crop_source(clip)
+                {
+                    let (width, height) = self.output_size();
+                    let frame = (f64::from(width.max(1)), f64::from(height.max(1)));
+                    let held = clip.picture.crop.unwrap_or(crop::NONE);
+                    let stance = self.stance(clip);
+                    let (middle, size) = crop::whole(
+                        source,
+                        held,
+                        frame,
+                        stance,
+                        (clip.picture.flip_h, clip.picture.flip_v),
+                    );
+                    let (sin, cos) = stance.rotation.to_radians().sin_cos();
+                    item.croppable = true;
+                    // Crop mode, or a trim by the held key for as long as
+                    // the drag lasts: the frame reads as a crop either way.
+                    item.cropping = self.cropping().as_deref() == Some(id.as_str())
+                        || matches!(&self.gesture,
+                            Gesture::StageCrop { clip: on, .. } if *on == id);
+                    item.whole_cx =
+                        (footprint.cx + (middle.0 * cos - middle.1 * sin) / frame.0) as f32;
+                    item.whole_cy =
+                        (footprint.cy + (middle.0 * sin + middle.1 * cos) / frame.1) as f32;
+                    item.whole_w = (size.0 / frame.0) as f32;
+                    item.whole_h = (size.1 / frame.1) as f32;
+                    let kept = crop::kept(source, held);
+                    item.kept_w = kept.0.round() as i32;
+                    item.kept_h = kept.1.round() as i32;
+                }
                 // The mask's outline and grips, on the one clip selected.
                 if selected
                     && self.selection.len() == 1
@@ -226,16 +285,209 @@ impl Studio {
         ))
     }
 
+    /// The source's size, in its own pixels, when `clip` is a picture that
+    /// can be cropped: a video or a still whose size is known, on a lane
+    /// that is not locked.
+    fn crop_source(&self, clip: &Item) -> Option<(f64, f64)> {
+        if !matches!(self.kind(clip), Kind::Video | Kind::Image) || self.lane_locked(clip.lane) {
+            return None;
+        }
+        doc_view::media_of(self.doc(), clip)
+            .and_then(|media| media.size)
+            .map(|size| (f64::from(size.width.get()), f64::from(size.height.get())))
+    }
+
+    /// The picture's numbers at the playhead, as a crop is worked against
+    /// them.
+    fn stance(&self, clip: &Item) -> crop::Stance {
+        let at = at_playhead(clip, self.playhead);
+        crop::Stance {
+            scale: shown_at(clip, KeyProperty::Scale, at),
+            stretch: (
+                shown_at(clip, KeyProperty::StretchX, at),
+                shown_at(clip, KeyProperty::StretchY, at),
+            ),
+            rotation: shown_at(clip, KeyProperty::Rotation, at),
+        }
+    }
+
+    /// The one thing selected, when it is a picture under the playhead
+    /// that can be cropped.
+    fn crop_candidate(&self) -> Option<String> {
+        let id = self.sole_selection()?;
+        self.stage_clips()
+            .into_iter()
+            .any(|(shown, clip)| shown == id && self.crop_source(clip).is_some())
+            .then_some(id)
+    }
+
+    /// Whether the Crop button has something to work on.
+    pub fn croppable(&self) -> bool {
+        self.crop_candidate().is_some()
+    }
+
+    /// The picture being cropped on the monitor. Crop mode holds only
+    /// while its clip is the one thing selected and under the playhead: a
+    /// selection that moves on, or a playhead that leaves the clip, ends it
+    /// without a step of its own.
+    pub fn cropping(&self) -> Option<String> {
+        let id = self.crop_mode.as_ref()?;
+        (self.crop_candidate().as_ref() == Some(id)).then(|| id.clone())
+    }
+
+    /// The Crop button and its key: crop mode on for the picture selected,
+    /// or off. With nothing fit selected, the topmost picture under the
+    /// playhead is taken, so the key works on what is being looked at.
+    pub fn toggle_crop(&mut self) {
+        if self.cropping().is_some() {
+            self.crop_mode = None;
+            return;
+        }
+        self.flush_commit();
+        let target = self.crop_candidate().or_else(|| {
+            self.stage_clips()
+                .into_iter()
+                .rev()
+                .find(|(_, clip)| self.crop_source(clip).is_some())
+                .map(|(id, _)| id)
+        });
+        if let Some(id) = &target {
+            self.selection = vec![id.clone()];
+            self.transition_selected = None;
+        }
+        self.crop_mode = target;
+        self.crop_shape = 0;
+    }
+
+    /// A crop gesture on `id` from a press at (`x`, `y`), fractions of the
+    /// frame: the grabbed `edges` trimmed, or the picture slid under its
+    /// frame. None for a clip that cannot be cropped.
+    /// The shape the crop frame is held to, width over height in the
+    /// source's pixels, for a picture of `source` at `stance`: none while
+    /// it is free. A listed shape is the shape seen, so a picture pulled
+    /// wider than its source is cut narrower to come out square.
+    fn crop_shape_for(&self, source: (f64, f64), stance: crop::Stance) -> Option<f64> {
+        match CROP_SHAPES.get(self.crop_shape)? {
+            CropShape::Free => None,
+            CropShape::Original => Some(source.0 / source.1.max(1e-9)),
+            CropShape::Seen(shape) => Some(shape * stance.stretch.1 / stance.stretch.0.max(1e-9)),
+        }
+    }
+
+    /// A shape picked for the frame of the picture being cropped: the
+    /// frame is remade to it where it stands, and its grips hold it from
+    /// then on. Free lets the frame be whatever it already is.
+    pub fn crop_shape_chosen(&mut self, index: i32) {
+        let Some(id) = self.cropping() else {
+            return;
+        };
+        self.crop_shape = (index.max(0) as usize).min(CROP_SHAPES.len() - 1);
+        let Some(clip) = self.clip(&id).cloned() else {
+            return;
+        };
+        let Some(source) = self.crop_source(&clip) else {
+            return;
+        };
+        let Some(shape) = self.crop_shape_for(source, self.stance(&clip)) else {
+            return;
+        };
+        let flips = (clip.picture.flip_h, clip.picture.flip_v);
+        let shown = crop::seen(clip.picture.crop.unwrap_or(crop::NONE), flips.0, flips.1);
+        let to = crop::seen(crop::reshaped(shown, source, shape), flips.0, flips.1);
+        self.recrop_now(&id, to);
+    }
+
+    /// The crop taken off the picture being cropped, or the one selected:
+    /// what is shown stays where it is and the rest of the source comes
+    /// back around it.
+    pub fn crop_reset(&mut self) {
+        let Some(id) = self.crop_candidate() else {
+            return;
+        };
+        self.crop_shape = 0;
+        self.recrop_now(&id, crop::NONE);
+    }
+
+    /// One crop given to a picture in place, as a step of its own.
+    fn recrop_now(&mut self, id: &str, to: model::Crop) {
+        let Some(clip) = self.clip(id).cloned() else {
+            return;
+        };
+        if self.lane_locked(clip.lane) {
+            return;
+        }
+        let Some(source) = self.crop_source(&clip) else {
+            return;
+        };
+        let (width, height) = self.output_size();
+        let mut next = clip.picture.clone();
+        crop::recrop(
+            &mut next,
+            source,
+            (f64::from(width), f64::from(height)),
+            to,
+            self.stance(&clip),
+        );
+        if next == clip.picture {
+            return;
+        }
+        // The same road a drag of an edge takes, so it is one undo step
+        // and writes the same commands.
+        self.flush_commit();
+        let Some(gesture) = self.crop_gesture(id, (0, 0), false, 0.0, 0.0) else {
+            return;
+        };
+        self.begin_echo();
+        self.gesture = gesture;
+        self.echo_edit(id, |clip| clip.picture = next);
+        self.stage_released();
+    }
+
+    fn crop_gesture(
+        &self,
+        id: &str,
+        edges: (i8, i8),
+        slide: bool,
+        x: f64,
+        y: f64,
+    ) -> Option<Gesture> {
+        let clip = self.clip(id)?;
+        let source = self.crop_source(clip)?;
+        let (width, height) = self.output_size();
+        Some(Gesture::StageCrop {
+            clip: id.to_owned(),
+            picture: Box::new(clip.picture.clone()),
+            stance: self.stance(clip),
+            source,
+            edges,
+            slide,
+            from: (x * f64::from(width), y * f64::from(height)),
+        })
+    }
+
     /// The topmost picture under a frame point, skipping locked lanes the
     /// way a press on the lanes does.
+    ///
+    /// Off the frame nothing of a picture is drawn but the outline of one
+    /// that is selected, so there only a selected picture is hit: a press
+    /// on what looks like the bare well is never an unseen picture's.
     fn stage_hit(&self, x: f64, y: f64) -> Option<String> {
         let frame = self.output_size();
+        let off = !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y);
         self.stage_clips()
             .into_iter()
             .rev()
             .filter(|(_, clip)| !self.lane_locked(clip.lane))
+            .filter(|(id, _)| !off || self.selection.contains(id))
             .find(|(_, clip)| self.footprint(clip).contains(x, y, frame))
             .map(|(id, _)| id)
+    }
+
+    /// Whether a press at a frame point, which may lie off the frame, would
+    /// land on a picture: what the monitor asks before it takes a press on
+    /// the well for a drag of the view.
+    pub fn stage_hit_at(&self, x: f32, y: f32) -> bool {
+        self.stage_hit(f64::from(x), f64::from(y)).is_some()
     }
 
     /// A press on the stage floor: resolve the selection, then arm a move
@@ -266,6 +518,21 @@ impl Studio {
         // press on the floor, which clears it, is the commonest way out of
         // a title's text field.
         self.flush_commit();
+        // A picture being cropped: a press on it slides it under its
+        // frame. A press anywhere else is the way out of crop mode, and
+        // then means what it always does.
+        if let Some(cropped) = self.cropping() {
+            if !additive
+                && self.stage_hit(x, y).as_deref() == Some(cropped.as_str())
+                && let Some(gesture) = self.crop_gesture(&cropped, (0, 0), true, x, y)
+            {
+                self.begin_echo();
+                self.stage_guides.clear();
+                self.gesture = gesture;
+                return;
+            }
+            self.crop_mode = None;
+        }
         let Some(id) = self.stage_hit(x, y) else {
             if !additive {
                 self.selection.clear();
@@ -289,7 +556,7 @@ impl Studio {
             return;
         }
         let playhead = self.playhead;
-        let origins: Vec<StageOrigin> = self
+        let mut origins: Vec<StageOrigin> = self
             .stage_clips()
             .into_iter()
             .filter(|(shown, clip)| {
@@ -306,6 +573,29 @@ impl Studio {
                 }
             })
             .collect();
+        // Titles and captions selected with the one grabbed go with it
+        // wherever they are on the timeline: captions are placed as a
+        // set, and a person who selects them all means all of them.
+        // Footage out of sight stays put, and so does a title riding
+        // keys, whose ride is not on show to be dragged.
+        let elsewhere: Vec<StageOrigin> = self
+            .selection
+            .iter()
+            .filter(|held| !origins.iter().any(|origin| &origin.clip == *held))
+            .filter_map(|held| {
+                let clip = self.clip(held)?;
+                let still =
+                    clip.picture.offset_x.keys.is_empty() && clip.picture.offset_y.keys.is_empty();
+                (self.kind(clip) == Kind::Text && still && !self.lane_locked(clip.lane)).then(
+                    || StageOrigin {
+                        clip: held.clone(),
+                        offset_x: clip.picture.offset_x.value,
+                        offset_y: clip.picture.offset_y.value,
+                    },
+                )
+            })
+            .collect();
+        origins.extend(elsewhere);
         self.begin_echo();
         self.stage_guides.clear();
         self.gesture = Gesture::StageMove {
@@ -326,6 +616,12 @@ impl Studio {
         let Some(id) = self.stage_hit(f64::from(x), f64::from(y)) else {
             return;
         };
+        // A picture, selected on its own, is taken up to crop.
+        if self.crop_candidate().as_deref() == Some(id.as_str()) {
+            self.crop_mode = Some(id);
+            self.crop_shape = 0;
+            return;
+        }
         if self.kind_by(&id) != Kind::Text || self.sole_selection().as_deref() != Some(id.as_str())
         {
             return;
@@ -358,6 +654,32 @@ impl Studio {
             return;
         };
         if self.lane_locked(clip.lane) {
+            return;
+        }
+        // A crop grip, numbered forty past the grip it stands on: a corner
+        // trims the two edges that meet there, a side its own. On a clip
+        // that cannot be cropped it is the plain grip.
+        if (40..=48).contains(&grip) {
+            let edges = match grip {
+                40 => (-1, -1),
+                41 => (1, -1),
+                42 => (1, 1),
+                43 => (-1, 1),
+                45 => (0, -1),
+                46 => (1, 0),
+                47 => (0, 1),
+                48 => (-1, 0),
+                _ => return,
+            };
+            self.flush_commit();
+            match self.crop_gesture(id, edges, false, f64::from(x), f64::from(y)) {
+                Some(gesture) => {
+                    self.begin_echo();
+                    self.stage_guides.clear();
+                    self.gesture = gesture;
+                }
+                None => self.stage_grip_pressed(id, grip - 40, x, y),
+            }
             return;
         }
         let kind = self.kind(&clip);
@@ -683,6 +1005,50 @@ impl Studio {
                     }
                 });
             }
+            Gesture::StageCrop {
+                clip,
+                picture,
+                stance,
+                source,
+                edges,
+                slide,
+                from,
+            } => {
+                let frame = (f64::from(width), f64::from(height));
+                let held = picture.crop.unwrap_or(crop::NONE);
+                // The pointer's move along the picture's own axes, as
+                // shares of the source: what an edge under it moves by.
+                let each = crop::density(*source, held, frame, *stance);
+                let (lx, ly) = crop::along(
+                    (x * frame.0 - from.0, y * frame.1 - from.1),
+                    stance.rotation,
+                );
+                let by = (
+                    lx / (each.0 * source.0).max(1e-9),
+                    ly / (each.1 * source.1).max(1e-9),
+                );
+                let flips = (picture.flip_h, picture.flip_v);
+                let shown = crop::seen(held, flips.0, flips.1);
+                let mut next = (**picture).clone();
+                if *slide {
+                    // The picture follows the pointer; the frame stays.
+                    next.crop = crop::held(crop::seen(crop::slid(shown, by), flips.0, flips.1));
+                } else {
+                    // Held to a shape picked in crop mode, or with Shift
+                    // to the shape the frame had when it was grabbed.
+                    let lock = (self.crop_mode.as_deref() == Some(clip.as_str()))
+                        .then(|| self.crop_shape_for(*source, *stance))
+                        .flatten()
+                        .or_else(|| snap.then(|| crop::shape(*source, held)));
+                    let trimmed = match lock {
+                        Some(shape) => crop::trimmed_to(shown, *edges, by, *source, shape),
+                        None => crop::trimmed(shown, *edges, by),
+                    };
+                    let to = crop::seen(trimmed, flips.0, flips.1);
+                    crop::recrop(&mut next, *source, frame, to, *stance);
+                }
+                self.echo_edit(clip, |clip| clip.picture = next);
+            }
             Gesture::TextHeight {
                 clip,
                 centre,
@@ -789,6 +1155,7 @@ impl Studio {
             Gesture::StageScale { clip, .. }
             | Gesture::StageRotate { clip, .. }
             | Gesture::StageStretch { clip, .. }
+            | Gesture::StageCrop { clip, .. }
             | Gesture::StageMask { clip, .. }
             | Gesture::TextWidth { clip, .. }
             | Gesture::TextHeight { clip, .. } => vec![clip],
@@ -830,6 +1197,21 @@ impl Studio {
             return;
         };
         let mut commands = Vec::new();
+        // Every caption of a lane dragged together: the lane's place
+        // follows, so captions laid on it later land where these now sit.
+        let lane_look = touched
+            .first()
+            .and_then(|first| doc_view::item_by(&echo, first))
+            .and_then(|after| {
+                let look = doc_view::lane(self.committed(), after.lane)?
+                    .captions
+                    .as_ref()?;
+                let next = text::lane_look_after(&echo, after.lane, &touched, look)?;
+                Some(Command::SetCaptionLook {
+                    lane: after.lane,
+                    look: Some(next),
+                })
+            });
         for id in touched {
             let (Some(item), Some(after), Some(before)) = (
                 doc_view::parse::<ItemId>(&id),
@@ -866,6 +1248,17 @@ impl Studio {
             // document still holds.
             // https://github.com/jub0t/Concat/issues/228
             commands.extend(key_commands(item, before, after));
+            // A crop from the monitor, beside the scale and the place
+            // that hold the rest of the picture where it was.
+            if after.picture.crop != before.picture.crop {
+                commands.push(Command::UpdateClip {
+                    item,
+                    patch: ItemPatch {
+                        crop: Some(after.picture.crop),
+                        ..Default::default()
+                    },
+                });
+            }
             // A mask's grips move its numbers, held or keyed: the masks
             // carry their own keys, so the list is the whole of it.
             if after.masks != before.masks {
@@ -901,6 +1294,10 @@ impl Studio {
                     },
                 });
             }
+        }
+        // After the moves it follows, and only when something moved.
+        if !commands.is_empty() {
+            commands.extend(lane_look);
         }
         match commands.len() {
             0 => {

@@ -72,6 +72,22 @@ impl Studio {
         }
     }
 
+    /// Reads the effects from `carried`, a project's copies, in place of
+    /// the ones read before: the catalogue is read again when either has
+    /// any. A project with none, after one with none, costs nothing.
+    pub fn carry_from(&mut self, carried: Option<std::path::PathBuf>) {
+        let holds = |folder: &Option<std::path::PathBuf>| {
+            folder.as_deref().is_some_and(|folder| {
+                concat_effects::package_folders(folder).is_ok_and(|found| !found.is_empty())
+            })
+        };
+        let reread = holds(&self.carried) || holds(&carried);
+        self.carried = carried;
+        if reread {
+            self.reload_packages(false);
+        }
+    }
+
     /// Rebuilds the catalogue from the built-ins and the packages in
     /// `AppDirs::effects`, and says in the window what would not load: the first
     /// reason and how many more, with every reason in the log, so an
@@ -95,12 +111,36 @@ impl Studio {
         // The trials run on a compositor of their own on the window's
         // device, never the monitor's: one that times out is dead from
         // then on, and a refused package must not take the preview with
-        // it (audit 2026-10-04, #6). A dead one is replaced for the next.
+        // it (audit 2026-10-04, #6). They run on the window's thread, so
+        // one that times out is the last of this round: a device that
+        // ran a trial past its time is not one to wait on again, and a
+        // round of them on a device that has stopped held the window for
+        // the whole round, a trial's time each. The rest are offered
+        // untried, as with no device, and tried at the next start.
         let monitor = &self.host.monitor;
         let mut trialist = None;
-        let errors = Catalogue::install_with(&dir, &mut |package| {
+        let mut gave_up = false;
+        // The library's packages are tried once each, not at every start:
+        // there may be hundreds, and a trial is a pipeline built and run.
+        let mut trials = concat_host::packs::Trials::open(&self.host.dirs);
+        let library = concat_host::packs::effects(&self.host.dirs);
+        let recalled = concat_host::packs::recalled(&self.host.dirs);
+        // The copies the project open keeps of the effects it uses: the
+        // folder of the project open, or of the one about to open.
+        let carried = self.carried.clone();
+        let sources = concat_effects::Sources {
+            own: &dir,
+            library: &library,
+            carried: carried.as_deref(),
+            recalled: &recalled,
+        };
+        let refused = Catalogue::install_with(&sources, &mut |package| {
+            let kept = package.folder.as_deref().filter(|_| package.library);
+            if kept.is_some_and(|folder| trials.passed(folder)) {
+                return Ok(());
+            }
             for pass in package.trial_passes() {
-                if trialist.is_none() {
+                if trialist.is_none() && !gave_up {
                     trialist = monitor.sibling();
                 }
                 let Some(gpu) = trialist.as_mut() else {
@@ -109,13 +149,30 @@ impl Studio {
                 let tried = gpu.trial_at(&pass, TRIAL_SIDE, TRIAL_TIMEOUT);
                 if gpu.is_dead() {
                     trialist = None;
+                    gave_up = true;
                 }
                 if let Err(why) = tried {
                     return Err(format!("its shader failed its trial: {why}"));
                 }
             }
+            // Only with a device to try it on: a pass given for want of
+            // one is not a trial passed.
+            if let (Some(folder), true) = (kept, trialist.is_some()) {
+                trials.pass(folder);
+            }
             Ok(())
         });
+        trials.save();
+        if !refused.recalled.is_empty() {
+            log::info!(
+                "effects: the library has taken back {}; they are not offered",
+                refused.recalled.join(", ")
+            );
+        }
+        for error in &refused.library {
+            log::warn!("effects: a package of the library was refused: {error}; it is not offered");
+        }
+        let errors = refused.imported;
         for error in &errors {
             log::warn!("effects: an imported package was refused: {error}; it is not offered");
         }
@@ -138,7 +195,7 @@ impl Studio {
         } else if announce {
             let count = Catalogue::builtin()
                 .packages()
-                .filter(|package| package.folder.is_some())
+                .filter(|package| package.folder.is_some() && !package.library)
                 .count();
             self.notify(
                 &tf("studio.loadedCustomPackagesFrom", &[&count, &dir.display()]),
@@ -146,6 +203,18 @@ impl Studio {
             );
         }
         errors.len()
+    }
+
+    /// Reads the text presets and the fonts again where it is called, and
+    /// hands them to the window.
+    pub(super) fn reread_text_presets(dirs: &concat_host::dirs::AppDirs) {
+        let found = presets::all(dirs);
+        let fonts = presets::installed_fonts(dirs);
+        crate::host::on_ui(move |studio, _, _| {
+            studio.text_presets = found;
+            studio.installed_fonts = fonts;
+            studio.paint_text_cards();
+        });
     }
 
     /// Starts the watch on the effects folder: a poll every two seconds,

@@ -7,6 +7,9 @@ use concat_doc::model::TimeMap;
 
 use super::*;
 
+/// The step the edits of one paste are parts of.
+const PASTE: &str = "paste";
+
 /// Which side of the playhead Delete Left and Delete Right take away.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayheadSide {
@@ -68,7 +71,7 @@ pub(super) fn delete_to_playhead(
 /// An effect as a copy holds it: its keys moved by `shift` onto the
 /// copy's content time. It is given a new id by the edit it goes in, so
 /// a tie to one of the source's masks cannot follow it and is let go.
-fn shifted_effect(effect: &model::Effect, shift: TickDur) -> model::Effect {
+pub(super) fn shifted_effect(effect: &model::Effect, shift: TickDur) -> model::Effect {
     let mut effect = effect.clone();
     effect.mask = None;
     for param in effect.params.values_mut() {
@@ -80,7 +83,7 @@ fn shifted_effect(effect: &model::Effect, shift: TickDur) -> model::Effect {
 }
 
 /// A mask as a copy holds it, its keys moved by `shift`.
-fn shifted_mask(mask: &model::Mask, shift: TickDur) -> model::Mask {
+pub(super) fn shifted_mask(mask: &model::Mask, shift: TickDur) -> model::Mask {
     let mut mask = mask.clone();
     let each = |number: &mut model::Animated<f64>| {
         for key in &mut number.keys {
@@ -501,7 +504,6 @@ impl Studio {
             width,
             height,
             moving: false,
-            proxy: false,
             color_space,
             canvas,
             nearest: false,
@@ -559,11 +561,7 @@ impl Studio {
                                 .and_then(|id| id.typed::<MediaId>())
                                 .or_else(|| studio.media_at_path(&path))
                                 .map(|id| id.to_string());
-                            studio.media.filter = MediaFilter::All;
-                            studio.media.selected.clear();
-                            if let Some(id) = minted {
-                                studio.media.selected.insert(id);
-                            }
+                            studio.media.show_new(minted);
                             studio.media_jump += 1;
                             studio.notify(&tf("studio.frameSaved", &[&written]), false);
                         }
@@ -724,11 +722,18 @@ impl Studio {
             .or_else(|| self.sole_selection())
             .filter(|id| {
                 self.clip(id).is_some_and(|clip| {
-                    matches!(self.kind(clip), Kind::Video | Kind::Image)
-                        && !self.lane_locked(clip.lane)
-                        && cuts(clip, at)
+                    matches!(self.kind(clip), Kind::Video | Kind::Image) && cuts(clip, at)
                 })
             });
+        // Nothing to freeze says what would be: a picture clip under the
+        // playhead. One that is there on a locked track says that instead,
+        // since moving the playhead would not help.
+        if let Some(clip) = target.as_deref().and_then(|id| self.clip(id))
+            && self.lane_locked(clip.lane)
+        {
+            self.notify(&t("studio.freezeTrackLocked"), true);
+            return;
+        }
         let Some((id, clip)) = target.and_then(|id| {
             let clip = self.clip(&id)?.clone();
             Some((doc_view::parse::<ItemId>(&id)?, clip))
@@ -809,7 +814,7 @@ impl Studio {
         self.flush_commit();
         let before = self.selection.clone();
         if self
-            .apply_within("duplicate", Command::DuplicateClips { items })
+            .apply_part("duplicate", Command::DuplicateClips { items })
             .is_none()
         {
             self.selection = before;
@@ -837,7 +842,7 @@ impl Studio {
             })
             .collect();
         if !renames.is_empty() {
-            self.apply_within("duplicate", Command::Batch { commands: renames });
+            self.apply_part("duplicate", Command::Batch { commands: renames });
         }
         // One step for the lot, and the next Duplicate a step of its own.
         if let Some(session) = self.session.as_mut() {
@@ -917,7 +922,7 @@ impl Studio {
             let Some(source) = self.held_here(held) else {
                 continue;
             };
-            if let Some(id) = self.place_copy(&source, lanes[row], start, Some("paste")) {
+            if let Some(id) = self.place_copy(&source, lanes[row], start) {
                 created.push(id);
             }
         }
@@ -942,10 +947,14 @@ impl Studio {
             let here = match self.media_at_path(&file.path) {
                 Some(id) => id,
                 None => self
-                    .apply_in(
-                        Some("paste"),
+                    .apply_part(
+                        PASTE,
+                        // Its folder is one of the project it came from.
                         Command::AddMedia {
-                            media: file.clone(),
+                            media: model::Media {
+                                folder: None,
+                                ..file.clone()
+                            },
                         },
                     )?
                     .typed::<MediaId>()?,
@@ -984,43 +993,37 @@ impl Studio {
     /// A source that is on this timeline as it was held is copied whole by
     /// the document, keys, curve and all, then moved into place; anything
     /// else is laid and shaped (see [`lay_copy`] and [`shape_copy`]).
-    /// `gesture` folds the edits into one undo step with whatever else
-    /// names it; `None` leaves them steps of their own. A refused edit
-    /// shows the reason, leaves no clip behind and says `None`.
-    fn place_copy(
-        &mut self,
-        source: &Item,
-        lane: LaneId,
-        start: Tick,
-        gesture: Option<&str>,
-    ) -> Option<String> {
+    /// The edits are parts of the [`PASTE`] step, which the caller ends. A
+    /// refused edit shows the reason, leaves no clip behind and says
+    /// `None`.
+    fn place_copy(&mut self, source: &Item, lane: LaneId, start: Tick) -> Option<String> {
         let same_sequence = doc_view::sequence_of(self.doc(), source)
             == doc_view::lane(self.doc(), lane).map(|lane| lane.sequence);
         let whole = doc_view::id_of(self.doc(), source).filter(|_| same_sequence);
         if let Some(original) = whole {
-            let copy = made_item(self.apply_in(
-                gesture,
+            let copy = made_item(self.apply_part(
+                PASTE,
                 Command::DuplicateClips {
                     items: vec![original],
                 },
             ))?;
             let copy_id = doc_view::parse::<ItemId>(&copy)?;
             let edits = move_copy(self.doc(), source, copy_id, lane, start);
-            self.apply_in(gesture, Command::Batch { commands: edits });
+            self.apply_part(PASTE, Command::Batch { commands: edits });
             return Some(copy);
         }
         let lay = lay_copy(self.doc(), source, lane)?;
-        let created = made_item(self.apply_in(gesture, lay))?;
+        let created = made_item(self.apply_part(PASTE, lay))?;
         let laid = doc_view::parse::<ItemId>(&created)?;
         let shaping = shape_copy(self.doc(), source, laid, lane, start);
         let before = self.revision;
-        self.apply_in(gesture, Command::Batch { commands: shaping });
+        self.apply_part(PASTE, Command::Batch { commands: shaping });
         if self.revision == before {
             // The shaping was refused (and the reason shown): the whole
             // file is not left lying at the lane's end as if it were the
             // copy.
-            self.apply_in(
-                gesture,
+            self.apply_part(
+                PASTE,
                 Command::RemoveClips {
                     items: vec![laid],
                     ripple: false,
@@ -1150,6 +1153,83 @@ mod tests {
 
     fn command_or_panic(command: Option<Command>) -> Command {
         command.expect("a cut")
+    }
+
+    /// The copies one paste lays, through the session as the window makes
+    /// them: laid or duplicated, then shaped or moved by the id the part
+    /// before made. All are there at their places, and one undo takes the
+    /// lot (#1159).
+    #[test]
+    fn every_clip_of_a_paste_lands_and_one_undo_takes_them_back() {
+        let root = std::env::temp_dir().join(format!("concat-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("a folder");
+        let info = concat_host::projects::create(
+            &root.to_string_lossy(),
+            "Paste",
+            1920,
+            1080,
+            30,
+            1,
+            [0, 0, 0, 255],
+        )
+        .expect("creates");
+        let mut session = concat_host::Session::open_info(&info).expect("opens");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut bench = Bench::new();
+        let media = bench.add_media("a.mov", MediaKind::Video, 4.0);
+        let file = doc_view::media(bench.doc(), media).expect("a file").clone();
+        let made = |change: concat_host::Change| change.applied.created.expect("made");
+        let media = made(session.apply(&Command::AddMedia { media: file }).unwrap())
+            .typed()
+            .expect("a file's id");
+        let lane = doc_view::lanes(&session.document())[0];
+        let source = made(
+            session
+                .apply(&Command::AddClip {
+                    media,
+                    lane,
+                    start: Tick::ZERO,
+                    ripple: false,
+                })
+                .unwrap(),
+        )
+        .typed::<ItemId>()
+        .expect("a clip's id");
+        let held = doc_view::item(&session.document(), source)
+            .expect("the clip")
+            .clone();
+        let before = session.document();
+        // Copied whole, as a clip still on the timeline is.
+        let whole = Command::DuplicateClips {
+            items: vec![source],
+        };
+        let first = made(session.apply_part(PASTE, &whole).unwrap())
+            .typed::<ItemId>()
+            .expect("a clip's id");
+        let at = doc_view::tick(20.0);
+        let commands = move_copy(&session.document(), &held, first, lane, at);
+        session
+            .apply_part(PASTE, &Command::Batch { commands })
+            .expect("the copy is there to move");
+        // Laid and shaped, as one that was cut is.
+        let lay = lay_copy(&session.document(), &held, lane).expect("laid");
+        let second = made(session.apply_part(PASTE, &lay).unwrap())
+            .typed::<ItemId>()
+            .expect("a clip's id");
+        let later = doc_view::tick(40.0);
+        let commands = shape_copy(&session.document(), &held, second, lane, later);
+        session
+            .apply_part(PASTE, &Command::Batch { commands })
+            .expect("the copy is there to shape");
+        session.end_gesture();
+
+        let document = session.document();
+        let start = |id| doc_view::item(&document, id).map(|item| item.start);
+        assert_eq!(start(source), Some(Tick::ZERO));
+        assert_eq!(start(first), Some(at));
+        assert_eq!(start(second), Some(later));
+        assert!(session.undo().is_some());
+        assert!(session.document().same_content(&before));
     }
 
     #[test]

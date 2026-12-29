@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 import { Theme } from "../theme/theme.slint";
-import { Fmt, Focus } from "../util.slint";
+import { Fmt, Focus, Gesture } from "../util.slint";
 import { Glyph, Icon } from "../icons.slint";
 import { FocusRing } from "focus-ring.slint";
 
@@ -36,12 +36,22 @@ export component NumberField inherits Rectangle {
     in property <bool> keyframe;
     in-out property <bool> keyframed;
     in property <bool> enabled: true;
+    /// The number in the muted ink: a value nobody has touched, among
+    /// siblings where the ones that were should stand out.
+    in property <bool> quiet: false;
     /// The corners, a side at a time; see Field.
     in property <length> radius-left: Theme.r;
     in property <length> radius-right: Theme.r;
 
     callback changed(value: float);
     callback keyframe-toggled(on: bool);
+
+    /// Values a scrub rests on as it passes near them, so the ones people
+    /// come back to (a speed of 1x, 2x, 0.5x) are found without aiming at
+    /// a pixel (#968). Off unless asked for; typing and the arrow keys
+    /// never rest, nor does a scrub with Alt held, which is the fine one.
+    in property <bool> rests: false;
+    pure callback rest(value: float) -> float;
 
     // Display and parsing are overridable callbacks. Defaults round to
     // `precision` and append `suffix`.
@@ -114,7 +124,7 @@ export component NumberField inherits Rectangle {
         ti := TextInput {
             horizontal-stretch: 1;
             text: root.display;
-            color: Theme.fg;
+            color: root.quiet && !self.has-focus ? Theme.fg-dim : Theme.fg;
             // A number, so the technical face — this is the control the rest
             // of the app reaches for whenever it needs a dimension typed.
             font-family: Theme.font-technical;
@@ -246,8 +256,14 @@ export component NumberField inherits Rectangle {
             if (event.kind == PointerEventKind.down) {
                 self.origin = root.value;
                 self.travelled = false;
-            } else if (event.kind == PointerEventKind.up && !self.travelled) {
-                ti.focus();
+                Gesture.held(true);
+            } else if (event.kind == PointerEventKind.up) {
+                Gesture.held(false);
+                if (!self.travelled) {
+                    ti.focus();
+                }
+            } else if (event.kind == PointerEventKind.cancel) {
+                Gesture.held(false);
             }
         }
 
@@ -256,10 +272,10 @@ export component NumberField inherits Rectangle {
                 self.travelled = true;
             }
             if (self.travelled) {
-                root.apply(self.origin
+                let raw = self.origin
                     + ((self.mouse-x - self.pressed-x) / root.px-per-step)
-                        * root.step * (self.shift ? 10 : self.alt ? 0.1 : 1),
-                    self.alt);
+                        * root.step * (self.shift ? 10 : self.alt ? 0.1 : 1);
+                root.apply(root.rests && !self.alt ? root.rest(raw) : raw, self.alt);
             }
         }
     }

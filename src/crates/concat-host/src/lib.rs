@@ -19,6 +19,7 @@
 //! Nothing here knows about a window. Long work reports through callbacks
 //! and cancels through flags, and the caller decides which thread it runs on.
 
+pub mod account;
 pub mod ai_apps;
 pub mod ask;
 pub mod awake;
@@ -27,7 +28,10 @@ pub mod capcut;
 pub mod caption_styles;
 pub mod captions;
 pub mod cards;
+pub mod carried;
 pub mod consolidate;
+#[cfg(test)]
+mod consolidate_tests;
 pub mod crash;
 pub mod cutout;
 pub mod dirs;
@@ -36,20 +40,25 @@ mod earlier_project_tests;
 pub mod enhance;
 pub mod export;
 pub mod export_apart;
+/// How a title's finish is written as text.
+pub mod finish;
+pub mod gpu_hang;
+pub mod interrupt;
 pub mod jobs;
 pub mod lock;
 pub mod logs;
+pub mod look_parts;
 pub mod machine;
 pub mod media;
 pub mod memory;
 pub mod models;
 pub mod net;
+pub mod packs;
 pub mod playback;
 pub mod preview;
 #[cfg(test)]
 mod project_save_tests;
 pub mod projects;
-pub mod proxy;
 pub mod record;
 pub mod reverse;
 mod route;
@@ -60,6 +69,7 @@ pub mod stabilize;
 pub mod templates;
 #[cfg(test)]
 mod test_doc;
+pub mod text_presets;
 pub mod titles;
 pub mod updates;
 pub mod voices;
@@ -77,7 +87,7 @@ pub use titles::{TitleClip, Titles};
 
 /// The one scheduler every decode for the screen goes through: the
 /// monitor's frames and the frames ahead of the playhead first, then
-/// filmstrips, the bin's artwork and proxies in turn, on a few threads
+/// filmstrips, the bin's artwork in turn, on a few threads
 /// with one always kept clear of the background work. Owns the reader
 /// pool the monitors read; see `concat_media::Prefetcher`.
 pub fn scheduler() -> &'static std::sync::Arc<concat_media::Prefetcher> {

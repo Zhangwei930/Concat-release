@@ -37,8 +37,6 @@ const WAIT_LONGEST: f64 = 600.0;
 /// How long `captions_transcribe` waits when told nothing: a few minutes
 /// of speech is heard in well under this on any machine Concat runs on.
 const TRANSCRIBE_DEFAULT: f64 = 300.0;
-/// How many stages an export has, for one progress figure across them.
-const STAGES: usize = 5;
 /// How long `narration_add` waits for its reading when told nothing: a
 /// minute of words is read in seconds by any voice but the studio one.
 const NARRATE_DEFAULT: f64 = 120.0;
@@ -48,20 +46,25 @@ pub(crate) const CROSS_FADE: &str = "concat.dissolve";
 const TRANSITION_DEFAULT: f64 = 0.5;
 /// The shortest transition the document keeps.
 const TRANSITION_SHORTEST: f64 = 0.1;
+/// How many places `export_wait` counts an export's stages in, each an
+/// equal share of the one figure it reports for the whole job.
+const STAGE_PLACES: f64 = 5.0;
 
-/// Where a stage comes in an export, from 0. A job's status names the
+/// Where `stage` falls among [`STAGE_PLACES`], from 0: the analyses an
+/// export may start with - "cutout" while masks are found, "stabilize"
+/// while shake is measured - then each
 /// stage the exporter reports - "rendering" (or "rendering in software",
 /// going again after the hardware encoder stopped), "mixing audio",
-/// "muxing" - and the API's documentation names them "video", "audio" and "mux"; both
-/// are known here, and one this does not know counts as the first.
-fn stage_place(stage: &str) -> usize {
+/// "muxing" - in the words the API reports them in. A stage this build
+/// has no word for, or none yet, is counted as the first.
+fn stage_place(stage: &str) -> f64 {
     match stage {
-        "cutout" => 0,
-        "stabilize" => 1,
-        "video" | "rendering" | "rendering in software" => 2,
-        "audio" | "mixing audio" => 3,
-        "mux" | "muxing" => 4,
-        _ => 0,
+        "cutout" => 0.0,
+        "stabilize" => 1.0,
+        "rendering" | "rendering in software" => 2.0,
+        "mixing audio" => 3.0,
+        "muxing" => 4.0,
+        _ => 0.0,
     }
 }
 
@@ -105,6 +108,12 @@ pub enum Action {
     Narrate,
     /// One transition on every cut of a lane: a batch of `updateClip`s.
     Transitions,
+    /// `media.speech` over a clip's window, a verbatim transcription for
+    /// its fillers when asked, and one `removePauses`.
+    Pauses,
+    /// `media.speech` over each clip that speaks over a sound, and one
+    /// `duckClip`.
+    Duck,
 }
 
 /// How a reply is shown to the agent.
@@ -548,6 +557,32 @@ pub fn catalogue() -> Vec<Tool> {
             idempotent: true,
             action: Action::Transitions,
         },
+        Tool {
+            name: "pauses_remove",
+            title: "Remove pauses",
+            description: "Takes the pauses out of a clip where someone talks, in one undoable step, as a talking-head edit wants: the clip's sound is heard with the voice detector the captions are timed by, and each silence longer than `longest` seconds (0.5 when absent) is cut down to `keep` (0.15) either side of the words; the silence before the first words and after the last goes too. Sound as loud as speech nearly is is never cut. With `fillers: true` the clip is also heard word for word with a transcriber (`model`, a downloaded one from `models_list`, the first downloaded when absent; `language` as for `captions_transcribe`), and each \"um\", \"uh\", \"嗯\", \"呃\" - and \"啊\" or \"哦\" set off at the start of a clause - is cut however short, with the pause it fills. Each cut closes up the clip's lane and the sound detached from it, and every lane when the timeline's lanes follow its main lane; captions heard in the clip stay on their words. Do it before laying captions or music, so they are timed to the tight cut. Returns what changed and `removed`: how many pauses it cut, how many fillers it heard, and the seconds taken out.",
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            action: Action::Pauses,
+        },
+        Tool {
+            name: "music_duck",
+            title: "Turn music down under speech",
+            description: "Turns a sound clip - a song, a video's own sound - down while someone speaks over it, and back up between, in one undoable step: each clip that speaks (`voiceClipIds`; when absent, every other clip with sound that plays at the same time and is not muted) is heard with the voice detector, and the clip's volume is keyed to `level` (0.25 when absent: a quarter, about 12 dB down) of its own wherever the speech is, going down over `fade` seconds (0.25) before the words and coming up over `fade` after; gaps too short to come up in stay down. Any volume keys the clip had are replaced. Do it after the cut is settled; after moving or trimming the talk, call it again. Returns what changed and `ducked`: the voices heard and how many keys were set.",
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            action: Action::Duck,
+        },
+        method(
+            "media_speech",
+            "Hear where a file is speech",
+            "Where a file's sound is speech, as the voice detector the captions are timed by hears it: `speech`, spans `[start, end]` in seconds into the file, from `from` to `to` (the whole file when absent); and `loud`, the spans beside them nearly as loud - a quiet first word, a laugh - which are not silence. For cutting by what is said: `pauses_remove` and `music_duck` do the common cuts with it in one call.",
+            "media.speech",
+            Raw,
+        )
+        .reading(),
         method(
             "project_cover",
             "Write the project's cover",
@@ -596,7 +631,7 @@ pub fn catalogue() -> Vec<Tool> {
         method(
             "export_status",
             "Export status",
-            "How an export job stands, at once: `state` (\"running\", \"done\", \"cancelled\" or \"failed\"), `stage` (\"cutout\", \"stabilize\", \"rendering\", \"mixing audio\" or \"muxing\"), frames done of total, `fraction` of the stage (0-1), and once done the file and its picture size (`width`, `height`), or the error.",
+            "How an export job stands, at once: `state` (\"running\", \"done\", \"cancelled\" or \"failed\"), `stage` (\"cutout\", \"stabilize\", \"rendering\", \"rendering in software\" when the video is drawn again on the CPU, \"mixing audio\" or \"muxing\"), frames done of total, `fraction` of the stage (0-1), and once done the file and its picture size (`width`, `height`), or the error.",
             "export.status",
             Raw,
         )
@@ -964,6 +999,78 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
             },
             "required": ["path"],
         })),
+        Action::Pauses => {
+            let transcribe = schemas.method("captions.transcribe")?;
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "path": transcribe.pointer("/properties/path")?.clone(),
+                    "clipId": {
+                        "type": "string",
+                        "description": "The clip where someone talks: a video or a sound.",
+                    },
+                    "longest": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": concat_api::wire::PAUSE_LONGEST,
+                        "description": "The longest silence left as it is, in seconds.",
+                    },
+                    "keep": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": concat_api::wire::PAUSE_KEEP,
+                        "description": "What is kept of a silence that is cut, either side of the words, in seconds.",
+                    },
+                    "fillers": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Cut \"um\", \"uh\", \"嗯\", \"呃\" and the like too: the clip is heard word for word, which takes a transcriber and some seconds.",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "The transcriber for `fillers`, from `models_list`; the first downloaded when absent.",
+                    },
+                    "language": transcribe.pointer("/properties/language")?.clone(),
+                    "timeoutSeconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": WAIT_LONGEST,
+                        "default": TRANSCRIBE_DEFAULT,
+                        "description": "How long to wait for the hearing word for word, in seconds.",
+                    },
+                },
+                "required": ["path", "clipId"],
+            }))
+        }
+        Action::Duck => Some(json!({
+            "type": "object",
+            "properties": {
+                "path": schemas.method("project.get")?.pointer("/properties/path")?.clone(),
+                "clipId": {
+                    "type": "string",
+                    "description": "The clip turned down: a song, or a video's own sound.",
+                },
+                "voiceClipIds": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "The clips that speak; every other clip with sound playing over it and not muted when absent.",
+                },
+                "level": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": concat_api::wire::DUCK_LEVEL,
+                    "description": "Its volume under speech, as a share of its own: 0.25 is about 12 dB down.",
+                },
+                "fade": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": concat_api::wire::DUCK_FADE,
+                    "description": "How long it takes to go down before the words and to come up after them, in seconds.",
+                },
+            },
+            "required": ["path", "clipId"],
+        })),
         Action::Mask => {
             let update = schemas.command("updateClip")?;
             let mut masks = update
@@ -1122,6 +1229,26 @@ fn run(
                 Unfinished::Running(note) => Ok(Outcome::json(note)),
                 Unfinished::Refused(error) => Err(error),
             }),
+        Action::Pauses => pauses(arguments, backend, context.cancelled, context.progress)
+            .map(|(view, removed)| {
+                let mut out = seen.changed(path, summary::view(&view));
+                if let Some(fields) = out.as_object_mut() {
+                    fields.insert("removed".to_owned(), removed);
+                }
+                Outcome::json(out)
+            })
+            .or_else(|still| match still {
+                Unfinished::Running(note) => Ok(Outcome::json(note)),
+                Unfinished::Refused(error) => Err(error),
+            }),
+        Action::Duck => {
+            let (view, ducked) = duck(arguments, backend)?;
+            let mut out = seen.changed(path, summary::view(&view));
+            if let Some(fields) = out.as_object_mut() {
+                fields.insert("ducked".to_owned(), ducked);
+            }
+            Ok(Outcome::json(out))
+        }
         Action::Transitions => {
             let (view, cuts) = transitions(arguments, backend)?;
             let mut out = seen.changed(path, summary::view(&view));
@@ -1742,6 +1869,272 @@ pub(crate) fn cut_commands(
         .collect()
 }
 
+/// The document an editor view carries, read as its file is read.
+fn document_of(view: &Value) -> Result<concat_doc::Document<concat_doc::model::Model>, ApiError> {
+    concat_doc::file::read(view["project"].to_string().as_bytes())
+        .map(|opened| opened.document)
+        .map_err(|error| ApiError::failed(format!("the project could not be read: {error}")))
+}
+
+/// A clip's id, as the document has it.
+fn clip_id(clip: &str) -> Result<concat_doc::model::ItemId, ApiError> {
+    clip.parse()
+        .map_err(|_| ApiError::invalid(format!("{clip:?} is no clip's id")))
+}
+
+/// `[start, end]` spans of seconds from a reply's array of them.
+fn spans_of(given: &Value) -> Vec<[f64; 2]> {
+    given
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|span| Some([span.get(0)?.as_f64()?, span.get(1)?.as_f64()?]))
+        .collect()
+}
+
+/// Spans of seconds as spans of ticks, as the API reads them from JSON.
+fn ticked(spans: &[[f64; 2]]) -> concat_doc::commands::Speech {
+    use concat_doc::Tick;
+    spans
+        .iter()
+        .filter_map(|[a, b]| {
+            Some((
+                Tick::from_display_seconds(a.max(0.0))?,
+                Tick::from_display_seconds(b.max(0.0))?,
+            ))
+        })
+        .collect()
+}
+
+fn ticks_long(seconds: f64) -> concat_doc::TickDur {
+    concat_doc::TickDur::from_display_seconds(seconds.max(0.0)).unwrap_or(concat_doc::TickDur::ZERO)
+}
+
+/// The first transcriber on this machine: one that hears every language
+/// before one that hears English alone.
+fn default_transcriber(backend: &mut dyn Backend) -> Result<String, ApiError> {
+    let models = backend.call(request("models.list", json!({}))?)?;
+    let downloaded: Vec<&Value> = models["transcribers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["downloaded"] == true)
+        .collect();
+    downloaded
+        .iter()
+        .find(|model| model["englishOnly"] != true)
+        .or(downloaded.first())
+        .and_then(|model| model["id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::invalid(
+                "fillers are heard with a transcriber, and none is downloaded: models_download one from models_list",
+            )
+        })
+}
+
+/// `pauses_remove`: the clip's speech heard, its fillers too when asked,
+/// and its pauses cut in one `removePauses`. With the editor view after
+/// it (as it was, when there was nothing to cut) and what was cut.
+fn pauses(
+    mut arguments: Value,
+    backend: &mut dyn Backend,
+    cancelled: &AtomicBool,
+    progress: Option<&dyn Fn(f64, f64, String)>,
+) -> Result<(Value, Value), Unfinished> {
+    let timeout = take_timeout(&mut arguments, TRANSCRIBE_DEFAULT)?;
+    let missing =
+        |field: &str| ApiError::invalid(format!("invalid arguments: missing field `{field}`"));
+    let path = text(&arguments, "path")?
+        .ok_or_else(|| missing("path"))?
+        .to_owned();
+    let clip = text(&arguments, "clipId")?
+        .ok_or_else(|| missing("clipId"))?
+        .to_owned();
+    let longest = number(&arguments, "longest")?
+        .unwrap_or(concat_api::wire::PAUSE_LONGEST)
+        .max(0.0);
+    let keep = number(&arguments, "keep")?
+        .unwrap_or(concat_api::wire::PAUSE_KEEP)
+        .max(0.0);
+    let fillers = match arguments.get("fillers") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => {
+            return Err(ApiError::invalid("invalid arguments: `fillers` is true or false").into());
+        }
+    };
+    let view = backend.call(request("project.get", json!({ "path": path }))?)?;
+    let document = document_of(&view)?;
+    let model = document.tables();
+    let id = clip_id(&clip)?;
+    let sound = concat_doc::commands::sounded(model, id)
+        .ok_or_else(|| ApiError::invalid(format!("clip {clip} plays no sound to hear")))?;
+    let heard = backend.call(request(
+        "media.speech",
+        json!({ "file": sound.path, "stream": sound.stream, "from": sound.from, "to": sound.to }),
+    )?)?;
+    let mut sounding = spans_of(&heard["speech"]);
+    sounding.extend(spans_of(&heard["loud"]));
+    sounding.sort_by(|a, b| a[0].total_cmp(&b[0]));
+
+    let mut filled: Vec<[f64; 2]> = Vec::new();
+    if fillers {
+        let transcriber = match text(&arguments, "model")? {
+            Some(model) => model.to_owned(),
+            None => default_transcriber(backend)?,
+        };
+        let mut ask =
+            json!({ "path": path, "clipId": clip, "model": transcriber, "verbatim": true });
+        if let Some(language) = text(&arguments, "language")? {
+            ask["language"] = json!(language);
+        }
+        let started = backend.call(request("captions.transcribe", ask)?)?;
+        let job = started["job"]
+            .as_str()
+            .ok_or_else(|| ApiError::failed("the transcription began without naming its job"))?
+            .to_owned();
+        let status = wait_job(json!({ "job": job }), timeout, backend, cancelled, progress)?;
+        match status["state"].as_str().unwrap_or_default() {
+            "done" => {}
+            "running" => {
+                return Err(Unfinished::Running(json!({
+                    "job": job,
+                    "state": "running",
+                    "note": "still hearing the clip word for word: wait for `job` with export_wait, then call pauses_remove again with a longer timeoutSeconds",
+                })));
+            }
+            _ => return Err(job_failure(&status, "the transcription did not finish").into()),
+        }
+        let from = status["sourceStart"].as_f64().unwrap_or(sound.from);
+        for segment in status["segments"].as_array().into_iter().flatten() {
+            for word in segment["words"].as_array().into_iter().flatten() {
+                if word["filler"] == true
+                    && let (Some(start), Some(end)) = (word["start"].as_f64(), word["end"].as_f64())
+                {
+                    filled.push([from + start, from + end]);
+                }
+            }
+        }
+    }
+
+    let cuts = concat_doc::commands::pause_cuts(
+        model,
+        id,
+        &ticked(&sounding),
+        &ticked(&filled),
+        ticks_long(longest),
+        ticks_long(keep),
+    )
+    .map_err(|error| ApiError::invalid(error.to_string()))?;
+    let seconds: f64 = cuts
+        .iter()
+        .map(|(a, b)| (*b - *a).get() as f64 / concat_doc::TICKS_PER_SECOND as f64)
+        .sum();
+    let removed = json!({
+        "clipId": clip,
+        "pauses": cuts.len(),
+        "fillers": filled.len(),
+        "seconds": round3(seconds),
+    });
+    if cuts.is_empty() {
+        return Ok((view, removed));
+    }
+    let view = backend.call(request(
+        "edit.apply",
+        json!({ "path": path, "command": {
+            "op": "removePauses", "clipId": clip, "speech": sounding, "fillers": filled,
+            "longest": longest, "keep": keep,
+        } }),
+    )?)?;
+    Ok((view, removed))
+}
+
+/// `music_duck`: each voice's speech heard, and the clip keyed down under
+/// it in one `duckClip`. With the editor view after it and what was heard.
+fn duck(arguments: Value, backend: &mut dyn Backend) -> Result<(Value, Value), ApiError> {
+    let missing =
+        |field: &str| ApiError::invalid(format!("invalid arguments: missing field `{field}`"));
+    let path = text(&arguments, "path")?.ok_or_else(|| missing("path"))?;
+    let clip = text(&arguments, "clipId")?.ok_or_else(|| missing("clipId"))?;
+    let level = number(&arguments, "level")?
+        .unwrap_or(concat_api::wire::DUCK_LEVEL)
+        .clamp(0.0, 1.0);
+    let fade = number(&arguments, "fade")?
+        .unwrap_or(concat_api::wire::DUCK_FADE)
+        .max(0.0);
+    let view = backend.call(request("project.get", json!({ "path": path }))?)?;
+    let document = document_of(&view)?;
+    let model = document.tables();
+    let id = clip_id(clip)?;
+    let named: Option<Vec<concat_doc::model::ItemId>> = match arguments.get("voiceClipIds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(ids)) => Some(
+            ids.iter()
+                .map(|id| clip_id(id.as_str().unwrap_or_default()))
+                .collect::<Result<_, _>>()?,
+        ),
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "invalid arguments: `voiceClipIds` is a list of clip ids",
+            ));
+        }
+    };
+    let voices = match named {
+        Some(named) => named,
+        None => concat_doc::commands::speakers_over(model, id)
+            .ok_or_else(|| ApiError::invalid(format!("no clip {clip} on the timeline")))?,
+    };
+    // One hearing a stretch of a file, however many clips play it.
+    let mut heard: HashMap<String, Vec<[f64; 2]>> = HashMap::new();
+    let mut spoken: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
+    for voice in voices {
+        let Some(sound) = concat_doc::commands::sounded(model, voice) else {
+            continue;
+        };
+        let key = format!(
+            "{}|{:?}|{}|{}",
+            sound.path, sound.stream, sound.from, sound.to
+        );
+        if !heard.contains_key(&key) {
+            let reply = backend.call(request(
+                "media.speech",
+                json!({ "file": sound.path, "stream": sound.stream, "from": sound.from, "to": sound.to }),
+            )?)?;
+            heard.insert(key.clone(), spans_of(&reply["speech"]));
+        }
+        spoken.push((voice.to_string(), heard[&key].clone()));
+    }
+    let keys = concat_doc::commands::duck_keys(
+        model,
+        id,
+        &spoken
+            .iter()
+            .filter_map(|(voice, speech)| Some((clip_id(voice).ok()?, ticked(speech))))
+            .collect::<Vec<_>>(),
+        level,
+        ticks_long(fade),
+    )
+    .map_err(|error| ApiError::invalid(error.to_string()))?;
+    let voices: Vec<Value> = spoken
+        .iter()
+        .map(|(voice, speech)| json!({ "clipId": voice, "speech": speech }))
+        .collect();
+    let view = backend.call(request(
+        "edit.apply",
+        json!({ "path": path, "command": {
+            "op": "duckClip", "clipId": clip, "voices": voices, "level": level, "fade": fade,
+        } }),
+    )?)?;
+    let ducked = json!({
+        "clipId": clip,
+        "voices": spoken.iter().map(|(voice, _)| voice).collect::<Vec<_>>(),
+        "keys": keys.len(),
+        "level": level,
+    });
+    Ok((view, ducked))
+}
+
 /// `transitions_set`: one transition on every cut of a lane, as one
 /// batch. With the editor view after it and how many cuts it set.
 fn transitions(arguments: Value, backend: &mut dyn Backend) -> Result<(Value, usize), ApiError> {
@@ -1832,10 +2225,11 @@ fn wait_job(
         let running = current["state"] == "running";
         if let Some(progress) = progress {
             let stage = current["stage"].as_str().unwrap_or_default();
-            let place = stage_place(stage) as f64;
             let fraction = current["fraction"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
             let overall = if running {
-                ((place + fraction) / STAGES as f64 * 100.0).min(99.9)
+                // Short of 100 until the job has ended: a last stage done
+                // is not yet a file written.
+                ((stage_place(stage) + fraction) / STAGE_PLACES * 100.0).min(99.9)
             } else {
                 100.0
             };
@@ -2134,6 +2528,18 @@ mod tests {
                 "narration_add",
                 json!({ "path": "/tmp/Cut", "text": "秋天的京都。", "start": 0.5, "speed": 1.1, "musicVolume": 0.3, "timeoutSeconds": 60 }),
             ),
+            (
+                "pauses_remove",
+                json!({ "path": "/tmp/Cut", "clipId": "c1", "longest": 0.4, "keep": 0.1, "fillers": true, "model": "small", "language": "zh", "timeoutSeconds": 120 }),
+            ),
+            (
+                "music_duck",
+                json!({ "path": "/tmp/Cut", "clipId": "c2", "voiceClipIds": ["c1"], "level": 0.3, "fade": 0.2 }),
+            ),
+            (
+                "media_speech",
+                json!({ "file": "/tmp/talk.mp4", "stream": 0, "from": 2.0, "to": 12.0 }),
+            ),
             ("template_list", json!({})),
             ("shapes_list", json!({})),
             ("clips_bounds", json!({ "path": "/tmp/Cut" })),
@@ -2221,7 +2627,11 @@ mod tests {
                 Action::Mask => mask(sample.clone()),
                 // No one request: its sample fits its schema, and that is
                 // all there is to check here.
-                Action::QuickCut | Action::Narrate | Action::Transitions => continue,
+                Action::QuickCut
+                | Action::Narrate
+                | Action::Transitions
+                | Action::Pauses
+                | Action::Duck => continue,
             };
             let built = built.unwrap_or_else(|error| panic!("{name}: {error}"));
             // Back again: the request as the API writes it fits the API's
@@ -2232,18 +2642,34 @@ mod tests {
         }
     }
 
-    /// A backend whose export reports the statuses it is given, in order,
-    /// the last for ever.
-    struct Statuses(std::collections::VecDeque<Value>);
+    #[test]
+    fn a_wrong_argument_is_refused_by_the_schema_and_by_the_type_alike() {
+        let toolbox = Toolbox::new();
+        let (_, schema) = toolbox.find("clip_speed").expect("a tool");
+        let wrong = json!({ "path": "/p", "clipId": "c1", "speed": "fast" });
+        assert!(check(schema, &wrong, schema, "clip_speed").is_err());
+        let error = edit("setClipSpeed", wrong).expect_err("refused");
+        assert_eq!(error.code, ErrorCode::Invalid);
+        let missing = request("project.open", json!({}));
+        assert!(missing.expect_err("refused").message.contains("path"));
+        assert!(
+            captions(json!({ "path": "/p", "captions": [{ "start": 2, "end": 1, "text": "x" }] }))
+                .is_err()
+        );
+    }
 
-    impl Backend for Statuses {
-        fn call(&mut self, _request: Request) -> Result<Value, ApiError> {
-            let status = if self.0.len() > 1 {
-                self.0.pop_front()
-            } else {
-                self.0.front().cloned()
-            };
-            Ok(status.expect("a status"))
+    /// A backend that answers each `export.status` with the next of
+    /// `statuses`, and with the last of them for ever after.
+    struct Replay {
+        statuses: Vec<Value>,
+        next: usize,
+    }
+
+    impl Backend for Replay {
+        fn call(&mut self, _: Request) -> Result<Value, ApiError> {
+            let at = self.next.min(self.statuses.len() - 1);
+            self.next += 1;
+            Ok(self.statuses[at].clone())
         }
 
         fn describe(&self) -> Value {
@@ -2251,40 +2677,47 @@ mod tests {
         }
     }
 
-    /// An export that mixes sound and muxes it reports the stages the
-    /// exporter names - "rendering", "mixing audio", "muxing" - and the
-    /// wait's progress climbs through them to the end.
-    #[test]
-    fn export_wait_progress_follows_the_stages_the_exporter_reports() {
-        let running = |stage: &str, frame: i64, total: i64| {
-            json!({ "state": "running", "stage": stage, "frame": frame, "total": total,
-                    "fraction": if total > 0 { frame as f64 / total as f64 } else { 0.0 } })
+    /// A job's status as `export.status` replies with it.
+    fn status(state: &str, stage: Option<&str>, frame: i64, total: i64, fraction: f64) -> Value {
+        let mut status = json!({
+            "job": "j1",
+            "path": "/tmp/Cut",
+            "output": "/tmp/cut.mp4",
+            "state": state,
+            "frame": frame,
+            "total": total,
+            "fraction": fraction,
+        });
+        if let Some(stage) = stage {
+            status["stage"] = json!(stage);
+        }
+        status
+    }
+
+    /// What `export_wait` reports over `statuses`: each figure, what it is
+    /// out of, and the sentence beside it.
+    fn reported(statuses: Vec<Value>) -> Vec<(f64, f64, String)> {
+        let mut backend = Replay { statuses, next: 0 };
+        let heard = std::sync::Mutex::new(Vec::new());
+        let report = |progress: f64, total: f64, message: String| {
+            heard
+                .lock()
+                .expect("unpoisoned")
+                .push((progress, total, message));
         };
-        let mut backend = Statuses(
-            [
-                running("rendering", 50, 100),
-                running("mixing audio", 0, 100),
-                running("muxing", 100, 100),
-                json!({ "state": "done", "stage": "muxing", "frame": 100, "total": 100, "fraction": 1.0 }),
-            ]
-            .into(),
-        );
-        let seen = std::cell::RefCell::new(Vec::new());
-        let report =
-            |progress: f64, total: f64, _: String| seen.borrow_mut().push((progress, total));
         let cancelled = AtomicBool::new(false);
-        let outcome = export_wait(
-            json!({ "job": "j1" }),
+        export_wait(
+            json!({ "job": "j1", "timeoutSeconds": 30 }),
             &mut backend,
             &cancelled,
             Some(&report),
         )
         .expect("waits");
-        assert!(!outcome.is_error);
-        assert_eq!(
-            *seen.borrow(),
-            vec![(50.0, 100.0), (60.0, 100.0), (99.9, 100.0), (100.0, 100.0)]
-        );
+        heard.into_inner().expect("unpoisoned")
+    }
+
+    fn figures(heard: &[(f64, f64, String)]) -> Vec<f64> {
+        heard.iter().map(|(progress, _, _)| *progress).collect()
     }
 
     /// What `models.list` says of a computer with the many voices and the
@@ -2418,18 +2851,56 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_argument_is_refused_by_the_schema_and_by_the_type_alike() {
-        let toolbox = Toolbox::new();
-        let (_, schema) = toolbox.find("clip_speed").expect("a tool");
-        let wrong = json!({ "path": "/p", "clipId": "c1", "speed": "fast" });
-        assert!(check(schema, &wrong, schema, "clip_speed").is_err());
-        let error = edit("setClipSpeed", wrong).expect_err("refused");
-        assert_eq!(error.code, ErrorCode::Invalid);
-        let missing = request("project.open", json!({}));
-        assert!(missing.expect_err("refused").message.contains("path"));
-        assert!(
-            captions(json!({ "path": "/p", "captions": [{ "start": 2, "end": 1, "text": "x" }] }))
-                .is_err()
-        );
+    fn the_figure_climbs_through_the_stages_the_api_reports() {
+        let heard = reported(vec![
+            status("running", Some("rendering"), 50, 100, 0.5),
+            status("running", Some("mixing audio"), 0, 100, 0.0),
+            status("running", Some("muxing"), 100, 100, 1.0),
+            status("done", Some("muxing"), 100, 100, 1.0),
+        ]);
+        assert_eq!(figures(&heard), [50.0, 60.0, 99.9, 100.0]);
+        assert!(heard.iter().all(|(_, total, _)| *total == 100.0));
+        assert_eq!(heard[0].2, "running rendering 50/100");
+    }
+
+    #[test]
+    fn each_stage_has_its_place_and_one_without_a_known_word_is_the_first() {
+        assert_eq!(stage_place("cutout"), 0.0);
+        assert_eq!(stage_place("stabilize"), 1.0);
+        assert_eq!(stage_place("rendering"), 2.0);
+        assert_eq!(stage_place("rendering in software"), 2.0);
+        assert_eq!(stage_place("mixing audio"), 3.0);
+        assert_eq!(stage_place("muxing"), 4.0);
+        assert_eq!(stage_place("pondering"), 0.0);
+        assert_eq!(stage_place(""), 0.0);
+        let heard = reported(vec![
+            status("running", None, 5, 10, 0.5),
+            status("running", Some("stabilize"), 0, 0, 0.5),
+            status("done", None, 10, 10, 1.0),
+        ]);
+        assert_eq!(figures(&heard), [10.0, 30.0, 100.0]);
+    }
+
+    #[test]
+    fn the_figure_never_falls() {
+        let heard = reported(vec![
+            status("running", Some("rendering"), 50, 100, 0.5),
+            // Drawn again from its first frame: lower, so nothing is said.
+            status("running", Some("rendering in software"), 10, 100, 0.1),
+            status("running", Some("rendering in software"), 80, 100, 0.8),
+            status("done", Some("muxing"), 100, 100, 1.0),
+        ]);
+        assert_eq!(figures(&heard), [50.0, 56.0, 100.0]);
+    }
+
+    #[test]
+    fn a_running_job_stays_short_of_the_whole_and_an_ended_one_is_all_of_it() {
+        for ended in ["done", "failed", "cancelled"] {
+            let heard = reported(vec![
+                status("running", Some("muxing"), 100, 100, 7.0),
+                status(ended, Some("muxing"), 100, 100, 1.0),
+            ]);
+            assert_eq!(figures(&heard), [99.9, 100.0], "{ended}");
+        }
     }
 }

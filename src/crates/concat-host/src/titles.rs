@@ -123,6 +123,8 @@ pub struct Titles {
     previews: PathBuf,
     /// The system's faces plus the project's files, loaded once each.
     fonts: Mutex<Option<Fonts>>,
+    /// Where Concat keeps fonts on this computer; see [`Titles::font_at`].
+    font_folders: [PathBuf; 2],
     loaded_files: Mutex<HashSet<String>>,
     /// What is known to be on disk, by key.
     memo: Mutex<HashMap<u64, Art>>,
@@ -267,6 +269,10 @@ impl Titles {
             dir,
             previews: dirs.data.join("caption-previews"),
             fonts: Mutex::new(None),
+            font_folders: [
+                crate::text_presets::fonts_dir(dirs),
+                crate::packs::fonts(dirs),
+            ],
             loaded_files: Mutex::new(HashSet::new()),
             memo: Mutex::new(HashMap::new()),
             live: Mutex::new(LivePaintings::new(
@@ -346,7 +352,7 @@ impl Titles {
         let missing = {
             let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen = HashSet::new();
-            keys_of(project, width, height)
+            self.keys_of(project, width, height)
                 .into_iter()
                 .flatten()
                 .filter(|(key, _)| seen.insert(*key) && !live.has(*key))
@@ -362,7 +368,7 @@ impl Titles {
     /// Paints in memory every title on the timeline not painted there yet,
     /// on every core: the work [`Titles::ready_live`] leaves.
     pub fn paint_live_all(&self, project: &Model, width: u32, height: u32) {
-        let keys = keys_of(project, width, height);
+        let keys = self.keys_of(project, width, height);
         self.paint_ahead(project, width, height, true, &keys, &|| false);
         // One alone is left to the pass by paint_ahead; paint it here.
         for (key, painting) in keys.into_iter().flatten() {
@@ -376,9 +382,62 @@ impl Titles {
         }
     }
 
-    /// The titles as image clips, and whether every one is there: `paint`
-    /// paints those that are not, and without it they are left out. None
-    /// once `cancel` is set.
+    /// A text preset's card: its own words in its own look, painted as a
+    /// title is and sized to the card, on a dark ground, or a light one
+    /// for a look too dark to be seen there; as the PNG's path. `font` is
+    /// the file its face is in, for a face the app does not carry. Painted
+    /// once and kept, as a caption style's is.
+    pub fn text_card(&self, look: &Title, font: Option<&Path>) -> Result<PathBuf, String> {
+        let mut style = title_style(look);
+        style.max_width = 0.0;
+        style.max_height = 0.0;
+        let mut bytes = format!("text:{style:?}:{font:?}").into_bytes();
+        bytes.extend_from_slice(&PREVIEW.0.to_le_bytes());
+        bytes.extend_from_slice(&PREVIEW.1.to_le_bytes());
+        // 1: the first of them.
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let path = self
+            .previews
+            .join(format!("text-{:016x}.png", crate::media::fnv1a(&bytes)));
+        if path.is_file() {
+            return Ok(path);
+        }
+        let card = {
+            let mut fonts = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
+            let fonts = fonts.get_or_insert_with(Fonts::new);
+            if let Some(file) = font {
+                let mut loaded = self.loaded_files.lock().unwrap_or_else(|e| e.into_inner());
+                if loaded.insert(file.to_string_lossy().into_owned()) {
+                    fonts.add_file(file);
+                }
+            }
+            // Measured small, where the words sit on the lines they are
+            // written in, then grown to the card. On a canvas twice as
+            // wide, so words held at an edge have the room centred ones do.
+            let small = PREVIEW_SIZE / style.font_size.max(0.001);
+            grown(&mut style, small);
+            let wide = PREVIEW.0 * 2;
+            let measured = concat_text::render_frame(fonts, &style, wide, PREVIEW.1)
+                .map_err(|error| error.to_string())?;
+            let fill = |share: f64, of: u32, is: u32| share * f64::from(of) / f64::from(is.max(1));
+            grown(
+                &mut style,
+                fill(PREVIEW_FILL.0, PREVIEW.0, measured.block_width).min(fill(
+                    PREVIEW_FILL.1,
+                    PREVIEW.1,
+                    measured.block_height,
+                )),
+            );
+            let painted = concat_text::render_frame(fonts, &style, wide, PREVIEW.1)
+                .map_err(|error| error.to_string())?;
+            card_of(&painted)
+        };
+        let png = crate::media::encode_png(&card)?;
+        std::fs::create_dir_all(&self.previews).map_err(|error| error.to_string())?;
+        std::fs::write(&path, png).map_err(|error| error.to_string())?;
+        Ok(path)
+    }
+
     /// A card showing caption style `package` with `line` on it: the line
     /// as two lines, one word said, on a dark neutral ground, as the PNG's
     /// path. Painted once, then kept under the data directory by
@@ -556,7 +615,7 @@ impl Titles {
         if live {
             self.live.lock().unwrap_or_else(|e| e.into_inner()).begin();
         }
-        let keys = keys_of(project, width, height);
+        let keys = self.keys_of(project, width, height);
         if paint {
             self.paint_ahead(project, width, height, live, &keys, &stopped);
         }
@@ -1006,11 +1065,60 @@ impl Titles {
         let fonts = held.get_or_insert_with(Fonts::new);
         let mut loaded = self.loaded_files.lock().unwrap_or_else(|e| e.into_inner());
         for font in &project.fonts {
-            if !font.path.is_empty() && loaded.insert(font.path.clone()) {
-                fonts.add_file(Path::new(&font.path));
+            // One that is nowhere yet is looked for again next time: the
+            // library may be fetching it.
+            if let Some(file) = self.font_at(&font.path)
+                && loaded.insert(file.to_string_lossy().into_owned())
+            {
+                fonts.add_file(&file);
             }
         }
         fonts
+    }
+
+    /// Where a project's font is on this computer: where the project says,
+    /// or, for a project made on another one, the file of that name among
+    /// the fonts Concat keeps. None when it is in neither.
+    fn font_at(&self, path: &str) -> Option<PathBuf> {
+        if path.is_empty() {
+            return None;
+        }
+        let said = Path::new(path);
+        if said.is_file() {
+            return Some(said.to_owned());
+        }
+        // Either system's separators: the other computer may run the other.
+        let name = path.rsplit(['/', '\\']).next()?;
+        self.font_folders
+            .iter()
+            .map(|folder| folder.join(name))
+            .find(|file| file.is_file())
+    }
+
+    /// Each clip's key and painting, in the timeline's order - `None` for a
+    /// clip that is neither a title nor a shape - so a pass names each once.
+    /// A clip with no style of its own is painted in `plain`.
+    fn keys_of<'a>(
+        &self,
+        project: &'a Model,
+        width: u32,
+        height: u32,
+    ) -> Vec<Option<(u64, Painting<'a>)>> {
+        let mut faces = Vec::new();
+        for font in &project.fonts {
+            faces.extend_from_slice(font.family.as_bytes());
+            faces.push(0);
+            faces.extend_from_slice(font.path.as_bytes());
+            faces.push(0);
+            // A title painted before its font was here is painted again.
+            if let Some(file) = self.font_at(&font.path)
+                && file != Path::new(&font.path)
+            {
+                faces.extend_from_slice(file.to_string_lossy().as_bytes());
+                faces.push(0);
+            }
+        }
+        keys_of(project, &faces, width, height)
     }
 
     fn remember(&self, key: u64, art: Art) {
@@ -1027,10 +1135,13 @@ impl Titles {
 /// FNV-1a over the bytes, as the other caches on disk are keyed, because a
 /// file's name has to mean the same thing after a toolchain upgrade and the
 /// standard hasher makes no such promise.
-/// Each clip's key and painting, in the timeline's order - `None` for a
-/// clip that is neither a title nor a shape - so a pass names each once.
-/// A clip with no style of its own is painted in `plain`.
-fn keys_of(project: &Model, width: u32, height: u32) -> Vec<Option<(u64, Painting<'_>)>> {
+/// See [`Titles::keys_of`]; `faces` says which fonts the project's are.
+fn keys_of<'a>(
+    project: &'a Model,
+    faces: &[u8],
+    width: u32,
+    height: u32,
+) -> Vec<Option<(u64, Painting<'a>)>> {
     placed(project)
         .into_iter()
         .map(|placed| {
@@ -1047,7 +1158,7 @@ fn keys_of(project: &Model, width: u32, height: u32) -> Vec<Option<(u64, Paintin
                 (Content::Shape(shape), _) => Painting::Shape(shape),
                 _ => return None,
             };
-            Some((key_of(project, painting, width, height), painting))
+            Some((key_of(faces, painting, width, height), painting))
         })
         .collect()
 }
@@ -1220,7 +1331,7 @@ fn picture_base(item: &Item, index: usize) -> ExportClip {
     }
 }
 
-fn key_of(project: &Model, painting: Painting<'_>, width: u32, height: u32) -> u64 {
+fn key_of(faces: &[u8], painting: Painting<'_>, width: u32, height: u32) -> u64 {
     let mut bytes = Vec::new();
     // The style as written out field by field, in a stable order, with no
     // need to keep a serialiser in step with the struct. A shape's is prefixed, so
@@ -1253,12 +1364,7 @@ fn key_of(project: &Model, painting: Painting<'_>, width: u32, height: u32) -> u
     bytes.push(0);
     bytes.extend_from_slice(&width.to_le_bytes());
     bytes.extend_from_slice(&height.to_le_bytes());
-    for font in &project.fonts {
-        bytes.extend_from_slice(font.family.as_bytes());
-        bytes.push(0);
-        bytes.extend_from_slice(font.path.as_bytes());
-        bytes.push(0);
-    }
+    bytes.extend_from_slice(faces);
     // Bumped when the painter's output changes for the same input, so stale
     // files are not mistaken for current ones. 3: left- and right-aligned
     // blocks moved to their anchors. 4: the sidecar gained each word's box,
@@ -1284,6 +1390,62 @@ const PREVIEW_SIZE: f64 = 0.05;
 /// How much of the card's width and height the sample fills at most.
 const PREVIEW_FILL: (f64, f64) = (0.8, 0.7);
 const PREVIEW_GROUND: &str = "#1c1c1e";
+/// The grounds a text preset's card is on: the dark one as above, and the
+/// light one for a look that would not be seen there.
+const CARD_GROUNDS: ([u8; 3], [u8; 3]) = ([0x1c, 0x1c, 0x1e], [0xe4, 0xe4, 0xe7]);
+
+/// The middle of a painted title's block as a card, over its ground.
+fn card_of(painted: &concat_text::RenderedFrame) -> Frame {
+    let ground = if reads_dark(&painted.rgba) {
+        CARD_GROUNDS.1
+    } else {
+        CARD_GROUNDS.0
+    };
+    let (wide, tall) = (painted.width as i32, painted.height as i32);
+    let left = wide / 2 + painted.block_dx - PREVIEW.0 as i32 / 2;
+    let top = tall / 2 + painted.block_dy - PREVIEW.1 as i32 / 2;
+    let mut pixels = Vec::with_capacity((PREVIEW.0 * PREVIEW.1 * 4) as usize);
+    for y in 0..PREVIEW.1 as i32 {
+        for x in 0..PREVIEW.0 as i32 {
+            let (x, y) = (left + x, top + y);
+            let px = if (0..wide).contains(&x) && (0..tall).contains(&y) {
+                let at = (y * wide + x) as usize * 4;
+                [
+                    painted.rgba[at],
+                    painted.rgba[at + 1],
+                    painted.rgba[at + 2],
+                    painted.rgba[at + 3],
+                ]
+            } else {
+                [0; 4]
+            };
+            let alpha = u32::from(px[3]);
+            for (ink, under) in px.iter().zip(ground) {
+                let over = u32::from(*ink) * alpha + u32::from(under) * (255 - alpha);
+                pixels.push(((over + 127) / 255) as u8);
+            }
+            pixels.push(255);
+        }
+    }
+    Frame::from_rgba(PREVIEW.0, PREVIEW.1, pixels)
+        .unwrap_or_else(|| Frame::transparent(PREVIEW.0, PREVIEW.1))
+}
+
+/// Whether hardly any of a painting is bright enough to be seen on a dark
+/// ground: black words with nothing round them. A colour is as bright as
+/// its strongest channel: pure red and blue are seen on black, though
+/// neither is light.
+fn reads_dark(rgba: &[u8]) -> bool {
+    let (mut ink, mut bright) = (0u64, 0u64);
+    for px in rgba.chunks_exact(4) {
+        let alpha = u64::from(px[3]);
+        ink += alpha;
+        if px[..3].iter().any(|&channel| channel > 110) {
+            bright += alpha;
+        }
+    }
+    bright * 5 < ink
+}
 
 /// How many painted titles the directory keeps. Each is a frame-sized PNG -
 /// larger for a title whose ink runs past the frame - mostly transparent, so this is tens of megabytes at most; above it the
@@ -1463,6 +1625,7 @@ fn title_style(style: &Title) -> TitleStyle {
         max_width: style.max_width,
         max_height: style.max_height,
         tracking: style.tracking,
+        finish: style.finish.as_deref().map(crate::finish::painted),
         runs: runs
             .into_iter()
             .map(|run| TitleRun {
@@ -1626,6 +1789,9 @@ fn spoken_style(title: &Title, moment: Moment) -> (TitleStyle, Option<usize>) {
     if hidden.is_some() && !style.background.is_empty() {
         // The plate keeps its room, so the word lies where it does on it.
         style.background = "#00000000".to_owned();
+        if let Some(cut) = style.finish.as_mut().and_then(|f| f.plate.as_mut()) {
+            cut.edge = None;
+        }
     }
     (style, spoken)
 }
@@ -1866,6 +2032,9 @@ fn shape_style(style: &ShapeStyle) -> concat_text::ShapeStyle {
 }
 
 #[cfg(test)]
+mod decoration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_doc::{Doc, at, long};
@@ -1937,6 +2106,42 @@ mod tests {
             .map(|key| key.property.as_str())
             .collect();
         assert_eq!(names, ["scale"]);
+        let _ = std::fs::remove_dir_all(dirs.data.parent().expect("a scratch root"));
+    }
+
+    /// A project says where its font was on the computer it was made on.
+    /// Here the file is found by its name, and a title painted before it
+    /// had come is painted again; a font that is where the project says
+    /// changes nothing.
+    #[test]
+    fn a_font_from_another_computer_is_found_by_its_name() {
+        let dirs = scratch("moved-font");
+        let mut doc = Doc::new();
+        title(&mut doc, 0.0, 2.0, None);
+        doc.apply(Command::AddFont {
+            family: "Sample Face".to_owned(),
+            path: r"D:\Someone\packs\fonts\Sample-Face.ttf".to_owned(),
+        });
+        let titles = Titles::new(&dirs);
+        let key = |titles: &Titles| {
+            titles.keys_of(doc.model(), 640, 360)[0]
+                .as_ref()
+                .expect("the title")
+                .0
+        };
+        let path = &doc.model().fonts[0].path;
+        let before = key(&titles);
+        assert_eq!(titles.font_at(path), None);
+
+        let fonts = crate::packs::fonts(&dirs);
+        std::fs::create_dir_all(&fonts).expect("the fonts' folder");
+        std::fs::write(fonts.join("Sample-Face.ttf"), b"a font").expect("a file");
+        assert_eq!(titles.font_at(path), Some(fonts.join("Sample-Face.ttf")));
+        assert_ne!(key(&titles), before);
+
+        let own = fonts.join("Sample-Face.ttf");
+        assert_eq!(titles.font_at(&own.to_string_lossy()), Some(own));
+        assert_eq!(titles.font_at(""), None);
         let _ = std::fs::remove_dir_all(dirs.data.parent().expect("a scratch root"));
     }
 
@@ -2652,6 +2857,7 @@ fn card_grow(fonts: &Fonts, style: &TitleStyle) -> Result<f64, String> {
 /// `style` grown `by`, its air and outline with it.
 fn grown(style: &mut TitleStyle, by: f64) {
     style.font_size *= by;
+    style.tracking *= by;
     style.stroke_width *= by;
     style.background_padding_x *= by;
     style.background_padding_y *= by;

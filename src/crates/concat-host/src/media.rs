@@ -491,6 +491,16 @@ pub fn write_artwork(project: &str, key: &str, bytes: &[u8]) -> Result<(), Strin
 /// single keyframe could plausibly cover several tiles.
 const STRIP_SEQUENTIAL_FRAMES: f64 = 3000.0;
 
+/// The most a glance's strip may decode in one pass, in pixels: two hundred
+/// frames of HD, or fifty of 4K. Past it every tile is one keyframe. An
+/// import drew its strips by reading whole files on every core, and a
+/// gigabyte of 4K heated a laptop for a row of pictures 64 pixels high.
+const STRIP_GLANCE_PIXELS: f64 = 200.0 * 1920.0 * 1080.0;
+
+/// The threads a strip decodes on: it is never what a person waits for, and
+/// the cores belong to the picture and the window.
+const STRIP_THREADS: u16 = 2;
+
 /// Renders a strip of evenly spaced frames from a video as one picture.
 ///
 /// One image rather than N, because the timeline draws the frames as slices
@@ -500,7 +510,20 @@ const STRIP_SEQUENTIAL_FRAMES: f64 = 3000.0;
 /// reports no duration there is nothing to space frames across, so this
 /// refuses rather than guessing.
 pub fn filmstrip(path: &str, count: u32, height: u32) -> Result<Frame, String> {
-    filmstrip_between(path, 0.0, f64::INFINITY, count, height)
+    strip_of(path, 0.0, f64::INFINITY, count, height, false)
+}
+
+/// The strip a cut on the timeline is drawn with: [`filmstrip_between`],
+/// but with each tile the nearest keyframe before its instant wherever the
+/// exact picture would take a long pass through the footage.
+pub fn filmstrip_glance(
+    path: &str,
+    from: f64,
+    to: f64,
+    count: u32,
+    height: u32,
+) -> Result<Frame, String> {
+    strip_of(path, from, to, count, height, false)
 }
 
 /// The same strip, sampled across one stretch of the footage - `from` to
@@ -523,6 +546,17 @@ pub fn filmstrip_between(
     to: f64,
     count: u32,
     height: u32,
+) -> Result<Frame, String> {
+    strip_of(path, from, to, count, height, true)
+}
+
+fn strip_of(
+    path: &str,
+    from: f64,
+    to: f64,
+    count: u32,
+    height: u32,
+    exact: bool,
 ) -> Result<Frame, String> {
     let count = count.clamp(1, 60);
     let height = height.clamp(16, 240);
@@ -556,7 +590,14 @@ pub fn filmstrip_between(
     let instant = |index: usize| from + span * (index as f64 + 0.5) / f64::from(count);
     let mut tiles: Vec<Option<Frame>> = (0..count).map(|_| None).collect();
 
-    if span * fps <= STRIP_SEQUENTIAL_FRAMES {
+    let frames = span * fps;
+    let pixels = frames * f64::from(video.width) * f64::from(video.height);
+    let pass = if exact {
+        frames <= STRIP_SEQUENTIAL_FRAMES
+    } else {
+        pixels <= STRIP_GLANCE_PIXELS
+    };
+    if pass {
         // The pass is exact, but it decodes every frame at full size, and a
         // minute of 4K is many seconds of that. Where each tile's slice is
         // long enough to hold a keyframe, the keyframes are tried first:
@@ -570,7 +611,7 @@ pub fn filmstrip_between(
             read_through(path, from, fps, &instant, width, height, &mut tiles)?;
         }
     } else {
-        seek_each(path, &instant, width, height, &mut tiles)?;
+        seek_each(path, &instant, &video.keyframes, width, height, &mut tiles)?;
         if tiles.iter().all(Option::is_none) {
             // An index that will not seek at all: read the file instead, as
             // far as the tiles reach.
@@ -610,7 +651,8 @@ fn read_through(
     // no deblocking are invisible there, and halve the work of the pass.
     let mut options = DecodeOptions::default()
         .scaled_to(width, height)
-        .at_a_glance();
+        .at_a_glance()
+        .threaded(STRIP_THREADS);
     if from > 0.0 {
         options = options.starting_at(Rational::approximate(from).unwrap_or(Rational::ZERO));
     }
@@ -701,10 +743,13 @@ fn in_slice(at: f64, from: f64, slice: f64, index: usize) -> bool {
 }
 
 /// One seek per tile, to the keyframe at or before its instant. Near
-/// enough for a thumbnail, and one decode each however long the file.
+/// enough for a thumbnail, and one decode each however long the file; fewer
+/// where `keyframes`, the file's own list of them, says that two tiles have
+/// the same one.
 fn seek_each(
     path: &str,
     instant: &dyn Fn(usize) -> f64,
+    keyframes: &[Rational],
     width: u32,
     height: u32,
     tiles: &mut [Option<Frame>],
@@ -716,7 +761,12 @@ fn seek_each(
             .nearest_keyframes(),
     )
     .map_err(describe)?;
+    let before = |index: usize| keyframes.partition_point(|key| key.as_f64() <= instant(index));
     for (index, tile) in tiles.iter_mut().enumerate() {
+        // The caller fills an empty tile with the picture before it.
+        if index > 0 && !keyframes.is_empty() && before(index) == before(index - 1) {
+            continue;
+        }
         let time = Rational::approximate(instant(index)).unwrap_or(Rational::ZERO);
         if let Ok(Some(frame)) = decoder.seek(time).and_then(|()| decoder.next_frame()) {
             *tile = Some(frame);
@@ -890,6 +940,29 @@ pub fn timeline_seconds(project: &str) -> Option<f64> {
     Some(document.end_of(sequence).display_seconds())
 }
 
+/// What a project's folder takes on the disk: every file in it, the
+/// previews and other work files with the project itself. Footage that lives
+/// elsewhere is not in the folder and not counted, so this is what deleting
+/// the project gives back. Links are not followed. A part that cannot be
+/// read counts for nothing; None when the folder itself cannot be.
+pub fn folder_bytes(folder: &Path) -> Option<u64> {
+    let mut total = 0;
+    let mut waiting = vec![std::fs::read_dir(folder).ok()?];
+    while let Some(entries) = waiting.pop() {
+        for entry in entries.flatten() {
+            // The entry's own metadata: a link is its own few bytes here,
+            // never what it points at.
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                waiting.extend(std::fs::read_dir(entry.path()));
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    Some(total)
+}
+
 /// Below this mean brightness, out of 255, a frame is a black one: a
 /// leader, the foot of a fade, a lens cap. A night scene is well above it.
 const DEAD_BELOW: u32 = 10;
@@ -1009,7 +1082,7 @@ pub fn frame_at(
 
 /// Encodes an 8-bit RGBA frame as a lossless PNG, dropping the alpha channel
 /// when every pixel is opaque.
-fn encode_png(frame: &Frame) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(frame: &Frame) -> Result<Vec<u8>, String> {
     let opaque = frame.pixels().chunks_exact(4).all(|pixel| pixel[3] == 255);
     let (colour, data) = if opaque {
         let mut rgb = Vec::with_capacity(frame.width() as usize * frame.height() as usize * 3);
@@ -1304,6 +1377,7 @@ mod tests {
                 color_range: None,
                 signal: Signal::Sdr,
                 keyframes: std::sync::Arc::from([]),
+                alpha: false,
             }),
             audio: None,
             audio_streams: Vec::new(),
@@ -1313,6 +1387,27 @@ mod tests {
     /// FFmpeg's `image2` demuxer, which reads JPEGs, states the one frame's
     /// length as the file's duration; a JPEG is still a still. A GIF that
     /// runs for seconds is not.
+    #[test]
+    fn a_folder_weighs_every_file_in_it_and_nothing_it_links_to() {
+        let away = tempfile::tempdir().expect("a folder");
+        std::fs::write(away.path().join("footage.mp4"), vec![0; 9_000]).expect("written");
+        let project = tempfile::tempdir().expect("a folder");
+        std::fs::write(project.path().join("concat.json"), vec![0; 100]).expect("written");
+        let deep = project.path().join("cache").join("previews");
+        std::fs::create_dir_all(&deep).expect("made");
+        std::fs::write(deep.join("one.mp4"), vec![0; 2_000]).expect("written");
+        assert_eq!(folder_bytes(project.path()), Some(2_100));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(away.path(), project.path().join("linked")).expect("linked");
+            let weighed = folder_bytes(project.path()).expect("read");
+            assert!((2_100..9_000).contains(&weighed), "{weighed}");
+        }
+
+        assert_eq!(folder_bytes(&project.path().join("gone")), None);
+    }
+
     #[test]
     fn a_picture_that_lasts_one_frame_is_a_still() {
         use FileKind as MediaKind;

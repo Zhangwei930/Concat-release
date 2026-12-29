@@ -66,9 +66,9 @@ pub enum SettingsMsg {
     /// The playhead steps' row: an index into `PlayheadStep::ALL`; see
     /// `Preferences::playhead_step`.
     PlayheadStepChanged(i32),
-    /// The scrub copies switch: whether every video gets a small copy that
-    /// a scrub reads; see `Preferences::scrub_copies`.
-    ProxiesChanged(bool),
+    /// The library switch: whether new effects, filters and transitions
+    /// are fetched at start; see `Preferences::library_sync`.
+    LibraryChanged(bool),
     /// The remember-layout switch: whether a launch opens on the last
     /// session's panels and window size.
     RememberLayoutChanged(bool),
@@ -267,6 +267,17 @@ fn note_line(note: Option<server_edit::Note>) -> String {
         Some(server_edit::Note::WeakToken) => {
             tf("settings.tokenNote", &[&concat_server::MIN_TOKEN_CHARS])
         }
+    }
+}
+
+/// An interface size as the Scale row names it: System for none, and a
+/// percent written the way the interface's language writes one ("150 %",
+/// "%150"). The row's choices are these over [`prefs::UI_SCALES`], so the
+/// list in Rust is the only one.
+pub fn scale_label(percent: Option<u32>) -> String {
+    match percent {
+        None => t("settings.scaleSystem"),
+        Some(percent) => tf("settings.scalePercent", &[&percent]),
     }
 }
 
@@ -525,13 +536,12 @@ impl SettingsPane {
                 studio.prefs.playhead_step = Some(step);
                 studio.prefs.save(&studio.host.dirs);
             }
-            SettingsMsg::ProxiesChanged(on) => {
-                log::info!("settings: Scrub copies {}", on_off(on));
-                studio.prefs.scrub_copies = Some(on);
+            SettingsMsg::LibraryChanged(on) => {
+                log::info!("settings: New effects from the library {}", on_off(on));
+                studio.prefs.library_sync = Some(on);
                 studio.prefs.save(&studio.host.dirs);
-                // On, the media already in the project gets its scrub copies
-                // straight away (refresh_art's stamp holds the switch);
-                // off, playback reads the files from the next frame.
+                // On, what the library holds now arrives without a restart.
+                studio.sync_library();
             }
             SettingsMsg::RememberLayoutChanged(on) => {
                 log::info!("settings: Remember layout {}", on_off(on));
@@ -548,11 +558,17 @@ impl SettingsPane {
             }
             SettingsMsg::GpuChanged(on) => {
                 log::info!(
-                    "settings: Draw on the GPU {} · from the next start",
+                    "settings: Hardware acceleration {} · from the next start",
                     on_off(on)
                 );
                 studio.prefs.software_gpu = !on;
                 studio.prefs.software_after_crash = None;
+                // On again is the person's own go at the card that hung.
+                if on && let Some(card) = studio.prefs.gpu_hung.take() {
+                    log::info!(
+                        "settings: Hardware acceleration tries {card} again, which once did not finish a frame"
+                    );
+                }
                 studio.prefs.save(&studio.host.dirs);
                 // Read only at launch: offered as a restart now, which
                 // saves and reopens the project, or later.
@@ -770,9 +786,6 @@ impl SettingsPane {
                         quit_for_switch("for an update", || {});
                     }
                     Ok(Installed::Replaced) => {
-                        // The bundle on disk is already the new build; what
-                        // is left is to start it, and that waits on the
-                        // project being saved.
                         log::info!("update: {version} is in place · Concat starts it");
                         studio.notify(&tf("settings.versionInstalled", &[&version]), false);
                         quit_for_switch("for an update", move || {
@@ -1313,10 +1326,26 @@ impl SettingsPane {
                 .map(|model| {
                     let (fetched, unpacking) =
                         downloading.get(&model.id).copied().unwrap_or((None, false));
+                    // Named in the reader's language; the phone's voice,
+                    // which only a phone offers, by the engine's table.
+                    let (name, note) = match model.family {
+                        concat_speech::tts::Family::Chatterbox => {
+                            (t("settings.voiceStudio"), t("settings.voiceStudioNote"))
+                        }
+                        concat_speech::tts::Family::Kokoro => {
+                            (t("settings.voiceMany"), t("settings.voiceManyNote"))
+                        }
+                        concat_speech::tts::Family::Pocket => {
+                            (t("settings.voiceQuick"), t("settings.voiceQuickNote"))
+                        }
+                        concat_speech::tts::Family::System => {
+                            (model.label.clone(), model.blurb.clone())
+                        }
+                    };
                     ModelState {
                         id: model.id.clone(),
-                        name: model.label.clone(),
-                        note: model.blurb.clone(),
+                        name,
+                        note,
                         megabytes: model.size_bytes as f32 / 1_000_000.0,
                         accuracy: if model.id.contains("int8") { 4 } else { 5 },
                         installed: model.downloaded,
@@ -1464,7 +1493,14 @@ impl SettingsPane {
             click_moves_playhead: studio.prefs.click_moves_playhead(),
             playhead_snap: studio.prefs.playhead_snaps(),
             playhead_step: studio.prefs.playhead_step().index() as i32,
-            proxies: studio.prefs.scrub_copies(),
+            scales: ModelRc::new(VecModel::from(
+                std::iter::once(None)
+                    .chain(prefs::UI_SCALES.iter().copied().map(Some))
+                    .map(|percent| SharedString::from(scale_label(percent)))
+                    .collect::<Vec<_>>(),
+            )),
+            scale_by_environment: platform::ui_scale_by_environment(),
+            library: studio.prefs.syncs_library(),
             remember_layout: studio.prefs.remembers_layout(),
             gpu: !studio.prefs.draws_in_software(),
             gpu_switchable: cfg!(any(windows, target_os = "linux", target_os = "macos")),
@@ -1547,15 +1583,6 @@ fn fixed_note(why: Fixed) -> String {
     }
 }
 
-/// Saves and closes the project, then quits - running `after`, the start of
-/// a build already replaced on disk, only once the project has been written.
-///
-/// A switch is only worth making if the save lands first. The relaunch of a
-/// replaced build used to be scheduled before the save, so a save that then
-/// failed started the new build over a window that still held the old
-/// session. Now a failed save starts nothing and quits nothing: the window
-/// stays up with `close_project`'s reason, and the bundle already on disk
-/// can be started by hand.
 /// Saves, quits and starts Concat again on `project`; see
 /// `updates::restart`. A save that fails keeps the window, as any close.
 pub(crate) fn restart(project: Option<std::path::PathBuf>) {
@@ -1570,11 +1597,16 @@ pub(crate) fn restart(project: Option<std::path::PathBuf>) {
 
 /// Closes the window to make way for another start of Concat - `how`, as
 /// [`crate::closing`] says it - and runs `after` once the project is saved.
+///
+/// On a turn of the window's own, with the studio free: the message that
+/// asks for it is still being handled. The next Concat starts - or the
+/// installer is left to finish - only once the save landed; one that
+/// failed keeps this window, offering to quit without saving.
 fn quit_for_switch(how: &'static str, after: impl FnOnce() + Send + 'static) {
-    on_ui(move |studio, app, models| {
+    on_ui(move |studio, app, _| {
         crate::closing(how);
         studio.save_layout(slint::ComponentHandle::window(app));
-        let outcome = close_window(
+        let closed = close_window(
             || studio.close_project(),
             || {
                 after();
@@ -1582,11 +1614,10 @@ fn quit_for_switch(how: &'static str, after: impl FnOnce() + Send + 'static) {
                 slint::quit_event_loop().ok();
             },
         );
-        if let Err(error) = outcome {
+        if let Err(error) = closed {
             log::debug!("close: not switching, project could not be saved: {error}");
             studio.offer_quit_without_saving(error);
             studio.refresh_art();
-            studio.publish(app, models);
         }
     });
 }

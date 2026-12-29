@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 //! Reading the edit back out of the session, and changing it.
 
+use concat_host::session::Fold;
+
 use super::*;
 
 impl Studio {
@@ -107,6 +109,14 @@ impl Studio {
                     crate::panes::export::ExportMsg::Overwrite,
                 ));
             }
+            Some(Confirm::ReplaceSubtitles { path }) => {
+                self.handle(crate::panes::Msg::Captions(
+                    crate::panes::captions::CaptionsMsg::ExportTo {
+                        path: std::path::PathBuf::from(path),
+                        confirmed: true,
+                    },
+                ));
+            }
             Some(Confirm::Restart) => {
                 let project = self
                     .session
@@ -117,6 +127,11 @@ impl Studio {
             Some(Confirm::StopServerJobs { .. }) => {
                 self.handle(crate::panes::Msg::Settings(
                     crate::panes::settings::SettingsMsg::ServerApply { stop_jobs: true },
+                ));
+            }
+            Some(Confirm::SignOut) => {
+                self.handle(crate::panes::Msg::Account(
+                    crate::panes::account::AccountMsg::SignOutConfirmed,
                 ));
             }
             Some(Confirm::QuitWithoutSaving { .. }) => {
@@ -153,13 +168,16 @@ impl Studio {
                     ..Default::default()
                 }
             }
-            Confirm::ReplaceExport { path } => crate::ui::ConfirmData {
-                open: true,
-                title: t("export.replaceFileTitle").into(),
-                message: tf("export.replaceFileMessage", &[path]).into(),
-                action: t("export.replace").into(),
-                ..Default::default()
-            },
+            // Subtitles are an export too, and replaced the same way.
+            Confirm::ReplaceExport { path } | Confirm::ReplaceSubtitles { path } => {
+                crate::ui::ConfirmData {
+                    open: true,
+                    title: t("export.replaceFileTitle").into(),
+                    message: tf("export.replaceFileMessage", &[path]).into(),
+                    action: t("export.replace").into(),
+                    ..Default::default()
+                }
+            }
             Confirm::QuitWithoutSaving { error } => crate::ui::ConfirmData {
                 open: true,
                 title: t("close.unsavedTitle").into(),
@@ -175,6 +193,14 @@ impl Studio {
                 cancel: t("settings.restartLater").into(),
                 calm: true,
                 glyph: crate::ui::Glyph::Reset,
+            },
+            Confirm::SignOut => crate::ui::ConfirmData {
+                open: true,
+                title: t("account.signOutTitle").into(),
+                message: t("account.signOutMessage").into(),
+                action: t("account.signOut").into(),
+                glyph: crate::ui::Glyph::LogOut,
+                ..Default::default()
             },
             Confirm::StopServerJobs { jobs } => crate::ui::ConfirmData {
                 open: true,
@@ -287,31 +313,45 @@ impl Studio {
     /// when nothing is in reach. A drag used to snap only the dragged
     /// clip's start, so an end never met the next clip (reported on
     /// Reddit), and a group could snap to where its own clips had been.
-    pub fn snap_shift(&self, edges: &[f32], threshold: f32, moving: &[&str]) -> f32 {
+    ///
+    /// Each edge says the lane its clip lands on, and an edge of a clip on
+    /// that lane is taken before anything else in reach: a clip pushed up
+    /// to its neighbour meets it, rather than stopping short on a nearer
+    /// edge on another lane and leaving a gap that plays as silence
+    /// (#985). In seconds of double precision, so a snap on an hour-long
+    /// timeline lands on the neighbour's tick, not a sample beside it.
+    pub fn snap_shift(&self, edges: &[(f64, LaneId)], threshold: f64, moving: &[&str]) -> f64 {
         if !self.lanes.snap {
             return 0.0;
         }
-        let mut targets = vec![0.0, self.playhead];
+        let mut targets: Vec<(f64, Option<LaneId>)> =
+            vec![(0.0, None), (f64::from(self.playhead), None)];
         let moving: Vec<ItemId> = moving.iter().filter_map(|id| doc_view::parse(id)).collect();
         for (id, item) in doc_view::items(self.doc()) {
             if moving.contains(&id) {
                 continue;
             }
-            targets.push(doc_view::start_s(item) as f32);
-            targets.push(doc_view::end_s(item) as f32);
+            targets.push((doc_view::start_s(item), Some(item.lane)));
+            targets.push((doc_view::end_s(item), Some(item.lane)));
         }
-        let mut best = 0.0;
-        let mut best_distance = threshold;
-        for &edge in edges {
-            for &target in &targets {
-                let distance = (target - edge).abs();
-                if distance < best_distance {
-                    best = target - edge;
-                    best_distance = distance;
+        let nearest = |same_lane: bool| {
+            let mut best = None;
+            let mut best_distance = threshold;
+            for &(edge, lane) in edges {
+                for &(target, on) in &targets {
+                    if same_lane && on != Some(lane) {
+                        continue;
+                    }
+                    let distance = (target - edge).abs();
+                    if distance < best_distance {
+                        best = Some(target - edge);
+                        best_distance = distance;
+                    }
                 }
             }
-        }
-        best
+            best
+        };
+        nearest(true).or_else(|| nearest(false)).unwrap_or(0.0)
     }
 
     /// Where a scrub asked for `time` lands while the toolbar's playhead
@@ -426,7 +466,39 @@ impl Studio {
         // Anything but an inspector commit ends the coalescing window; the
         // commit path sets `last_commit` again right after calling here.
         self.last_commit = None;
-        self.apply_as(None, command, words)
+        self.apply_as(Fold::Own, command, words)
+    }
+
+    /// Whether an edit of `key` now is a move of the gesture the last
+    /// commit belongs to: the same thing changed, while the pointer that
+    /// drags it is down, or within a moment of the last move when no
+    /// pointer says when a gesture ends (a wheel, the arrow keys). Starts
+    /// a new gesture when it is not.
+    pub(super) fn continue_gesture(&mut self, key: &str, now: std::time::Instant) -> bool {
+        let continues = self.last_commit.as_ref().is_some_and(|(last, at)| {
+            last == key && (self.held || now.duration_since(*at).as_millis() < 900)
+        });
+        if !continues && let Some(session) = self.session.as_mut() {
+            session.end_gesture();
+        }
+        continues
+    }
+
+    /// A control's pointer went down or came up. Either way the gesture
+    /// before it is over: a press starts the drag's own step, and a
+    /// release ends it, so the next drag of the same knob is another
+    /// (#968).
+    pub fn pointer_held(&mut self, on: bool) {
+        // A commit still waiting on its timer is the last move of what
+        // came before, and lands in that step first.
+        self.flush_commit();
+        if on || self.held {
+            self.last_commit = None;
+            if let Some(session) = self.session.as_mut() {
+                session.end_gesture();
+            }
+        }
+        self.held = on;
     }
 
     /// [`Studio::apply`] as one move of an inspector gesture: the same
@@ -437,26 +509,30 @@ impl Studio {
         // dial turned is many of these.
         let words = command_words(&command);
         log::debug!("edit: {words} (part of one gesture)");
-        self.apply_as(Some(gesture), command, words)
+        self.apply_as(Fold::Move(gesture), command, words)
     }
 
-    /// The command made on the session, as a step of its own or as a move
-    /// of `gesture`. The echo, if any, is dropped either way, because the
+    /// [`Studio::apply`] as one of several edits that are a step together:
+    /// made on what the one before it left, where a move of a gesture
+    /// takes that one's place. Whoever makes the last one ends the gesture.
+    pub(super) fn apply_part(&mut self, gesture: &str, command: Command) -> Option<AnyId> {
+        let words = command_words(&command);
+        Asked::log(format_args!("edit: {words} (part of one step)"));
+        self.apply_as(Fold::Part(gesture), command, words)
+    }
+
+    /// The command made on the session, folded into the step before it as
+    /// `fold` says. The echo, if any, is dropped either way, because the
     /// session's document is the truth again; a refusal becomes a notice.
     /// The selection the edit reports becomes the window's.
-    fn apply_as(
-        &mut self,
-        gesture: Option<&str>,
-        command: Command,
-        words: String,
-    ) -> Option<AnyId> {
+    fn apply_as(&mut self, fold: Fold<'_>, command: Command, words: String) -> Option<AnyId> {
         self.echo = None;
         let selection = self.selected_ids();
         let session = self.session.as_mut()?;
         session.set_selection(selection);
         let chosen = matches!(command, Command::SetTimelineVideo { .. });
         let before = colour_of_showing(&self.document);
-        match session.apply_within(gesture, &command) {
+        match session.apply_as(fold, &command) {
             Ok(change) => {
                 self.refresh_document();
                 let after = colour_of_showing(&self.document);
@@ -474,16 +550,6 @@ impl Studio {
                 self.notify(&error, true);
                 None
             }
-        }
-    }
-
-    /// [`Studio::apply`], or [`Studio::apply_within`] when `gesture` names
-    /// one: for the edits that are a step of their own from one caller and
-    /// part of a larger step from another, as laying a copy is.
-    pub(super) fn apply_in(&mut self, gesture: Option<&str>, command: Command) -> Option<AnyId> {
-        match gesture {
-            Some(gesture) => self.apply_within(gesture, command),
-            None => self.apply(command),
         }
     }
 
@@ -530,6 +596,14 @@ impl Studio {
         self.ensure_stabilizers();
         self.ensure_voices();
         self.ensure_regions();
+        self.follow_transcript();
+    }
+
+    /// Brings the Transcript page up to the timeline, while it is up.
+    pub(super) fn follow_transcript(&mut self) {
+        let mut pane = std::mem::take(&mut self.transcript);
+        pane.follow(self);
+        self.transcript = pane;
     }
 
     pub fn undo(&mut self) {
@@ -599,6 +673,8 @@ impl Studio {
     /// Starts a gesture's preview: the echo is a copy of the document the
     /// pointer will change, a pointer per table to make.
     pub fn begin_echo(&mut self) {
+        // An edit is to be seen: a Compare still down ends.
+        self.ungraded.clear();
         if self.echo.is_none() {
             self.echo = Some(Doc::clone(self.doc()));
         }
@@ -657,7 +733,7 @@ impl Studio {
         };
         self.autosave.stop();
         // The write order is captured with the snapshot, not later when a
-        // worker happens to pick it up.
+        // write starts: an older snapshot that lands late is passed over.
         let pending = session.prepare_save(None);
         let path = pending.folder.to_string_lossy().into_owned();
         self.dirty = false;
