@@ -228,7 +228,6 @@ impl AudioBus {
     }
 }
 
-/// An FFmpeg `volume` expression for a gain that changes over a clip, or
 /// Straight segments per eased one, when a gain ride is flattened for the
 /// filtergraph.
 ///
@@ -240,12 +239,18 @@ impl AudioBus {
 /// four times the accuracy nobody can hear, at twice the length.
 const EASE_STEPS: usize = 12;
 
+/// An FFmpeg `volume` expression for a gain that changes over a clip, or
 /// None when the track is empty and the scalar gain will do.
 ///
 /// The shape is `Track::value_at` written out: hold the first key's value
 /// before it, hold the last key's after it, and run straight between
 /// neighbours. Nested `if`s rather than anything cleverer, because that is
 /// what the expression language has.
+///
+/// The `if`s halve the ride rather than walk it a key at a time (see
+/// [`pick`]). FFmpeg reads an expression no more than about a hundred deep,
+/// and a song turned down under twenty-five phrases, or a ride of nine
+/// eased keys, is past that: the graph was refused and the export with it.
 ///
 /// Straight, and never eased, because an ease is a cubic bezier and solving
 /// one for y at a given x takes a loop the expression language does not
@@ -259,17 +264,17 @@ const EASE_STEPS: usize = 12;
 fn volume_expr(track: &Track, duration: f64) -> Option<String> {
     let flat = track.resample(EASE_STEPS);
     let keys = flat.keys();
-    let first = keys.first()?;
+    let (first, last) = (keys.first()?, keys.last()?);
     if duration <= 0.0 {
         return Some(format!("{:.6}", first.value.max(0.0)));
     }
     let gain = |value: f64| format!("{:.6}", value.max(0.0));
     let x = format!("(t/{duration:.6})");
 
-    // From the tail back: each step wraps what it has in "before this key,
-    // ride this segment".
-    let mut expr = gain(keys[keys.len() - 1].value);
-    for pair in keys.windows(2).rev() {
+    // The ride in pieces, each up to and including the place it is given
+    // with: the hold before the first key, then the segment to each next.
+    let mut pieces = vec![(first.at, gain(first.value))];
+    for pair in keys.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         let span = b.at - a.at;
         let segment = if span <= 0.0 {
@@ -282,13 +287,33 @@ fn volume_expr(track: &Track, duration: f64) -> Option<String> {
                 a.at
             )
         };
-        expr = format!("if(lte({x},{:.6}),{segment},{expr})", b.at);
+        pieces.push((b.at, segment));
     }
-    Some(format!(
-        "if(lte({x},{:.6}),{},{expr})",
-        first.at,
-        gain(first.value)
-    ))
+    let mut expr = String::new();
+    pick(&mut expr, &x, &pieces, &gain(last.value));
+    Some(expr)
+}
+
+/// Writes the choice of the first of `pieces` that `x` is not past, or
+/// `after` past them all. The pieces are in order, so the middle one says
+/// which half to look in, and the `if`s nest as deep as halving goes: 13
+/// for five thousand pieces.
+fn pick(expr: &mut String, x: &str, pieces: &[(f64, String)], after: &str) {
+    match pieces {
+        [] => expr.push_str(after),
+        [(to, piece)] => {
+            expr.push_str(&format!("if(lte({x},{to:.6}),{piece},{after})"));
+        }
+        _ => {
+            let (before, rest) = pieces.split_at(pieces.len() / 2);
+            let (to, last) = &before[before.len() - 1];
+            expr.push_str(&format!("if(lte({x},{to:.6}),"));
+            pick(expr, x, &before[..before.len() - 1], last);
+            expr.push(',');
+            pick(expr, x, rest, after);
+            expr.push(')');
+        }
+    }
 }
 
 /// Refuses a filter chain that could break out of its slot in the graph.
@@ -1610,6 +1635,8 @@ impl<'a> Feed<'a> {
 
 #[cfg(test)]
 mod tests {
+    use concat_core::animate::{Ease, Key};
+
     use super::*;
 
     fn clip(path: &str) -> AudioClip {
@@ -2529,6 +2556,142 @@ mod tests {
         let offset = (0.5 * f64::from(MIX_RATE)) as usize;
         let difference = worst(&treated[offset..], &window, 0.0, 3.0);
         assert!(difference <= 1, "the window differs by {difference}");
+    }
+
+    /// The gain a 440 Hz tone of `seconds` comes out of the mix with under
+    /// `ride`, at each of the seconds `at`: its peak over the 60 ms around
+    /// there, as a share of the tone's own.
+    fn gains_under(name: &str, ride: Track, seconds: f64, at: &[f64]) -> Vec<f64> {
+        let dir = std::env::temp_dir().join(format!("concat-ride-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let source = dir.join("tone.wav");
+        tone_wav(&source, seconds);
+        let mut tone = clip("tone.wav");
+        tone.path = source;
+        tone.duration = seconds;
+        tone.volume_curve = ride;
+        let mixed = left(&[tone], &[], 0.0, seconds);
+        let _ = std::fs::remove_dir_all(&dir);
+        at.iter()
+            .map(|at| {
+                let index = |seconds: f64| (seconds * f64::from(MIX_RATE)) as usize;
+                let around = &mixed[index(at - 0.03)..index(at + 0.03)];
+                let peak = around.iter().map(|s| i32::from(*s).abs()).max();
+                f64::from(peak.unwrap_or(0)) / (0.5 * 32767.0)
+            })
+            .collect()
+    }
+
+    fn assert_gains(heard: &[f64], meant: &[f64]) {
+        assert_eq!(heard.len(), meant.len());
+        for (index, (heard, meant)) in heard.iter().zip(meant).enumerate() {
+            assert!(
+                (heard - meant).abs() < 0.02,
+                "gain {index} is {heard:.3}, not {meant:.3}"
+            );
+        }
+    }
+
+    /// A song turned down under a minute of talk, a phrase a second: four
+    /// keys a phrase, 240 in all, down at every phrase and up between each
+    /// two. FFmpeg reads an expression no more than about a hundred `if`s
+    /// deep, and a ride past that used to fail the whole export.
+    #[test]
+    fn a_song_ducked_under_a_long_talk_mixes() {
+        let seconds = 60.0;
+        let keys = (0..60)
+            .flat_map(|phrase| {
+                let from = f64::from(phrase);
+                [(0.2, 1.0), (0.4, 0.25), (0.7, 0.25), (0.9, 1.0)].map(|(at, value)| Key {
+                    at: (from + at) / seconds,
+                    value,
+                    ease: Ease::LINEAR,
+                })
+            })
+            .collect();
+        let (at, meant): (Vec<f64>, Vec<f64>) = (0..60)
+            .flat_map(|phrase| {
+                let from = f64::from(phrase);
+                [(from + 0.1, 1.0), (from + 0.55, 0.25)]
+            })
+            .unzip();
+        assert_gains(&gains_under("duck", Track::new(keys), seconds, &at), &meant);
+    }
+
+    /// An eased ride is walked in [`EASE_STEPS`] straight pieces a key, so
+    /// it reached the same limit at nine keys. Two keys a second, holding
+    /// a level between them: each level is heard in the middle of its hold,
+    /// since the filter takes a new gain once a buffer and not a sample.
+    #[test]
+    fn an_eased_ride_of_many_keys_mixes() {
+        let seconds = 20.0;
+        let ease = Ease {
+            x1: 0.42,
+            y1: 0.0,
+            x2: 0.58,
+            y2: 1.0,
+        };
+        let level = |hold: i32| if hold % 2 == 0 { 1.0 } else { 0.25 };
+        let keys = (0..20)
+            .flat_map(|hold| {
+                [0.3, 0.7].map(|at| Key {
+                    at: (f64::from(hold) + at) / seconds,
+                    value: level(hold),
+                    ease,
+                })
+            })
+            .collect();
+        let at: Vec<f64> = (0..20).map(|hold| f64::from(hold) + 0.55).collect();
+        let meant: Vec<f64> = (0..20).map(level).collect();
+        assert_gains(&gains_under("ease", Track::new(keys), seconds, &at), &meant);
+    }
+
+    /// The first key's value holds before it and the last one's after it,
+    /// and two keys in one place are a step there.
+    #[test]
+    fn a_ride_holds_at_its_ends_and_steps_where_two_keys_meet() {
+        let key = |at: f64, value: f64| Key {
+            at,
+            value,
+            ease: Ease::LINEAR,
+        };
+        let ride = Track::new(vec![
+            key(0.25, 0.8),
+            key(0.5, 0.8),
+            key(0.5, 0.2),
+            key(0.75, 0.4),
+        ]);
+        let heard = gains_under("step", ride, 4.0, &[0.2, 1.5, 1.9, 2.1, 3.1, 3.8]);
+        assert_gains(&heard, &[0.8, 0.8, 0.8, 0.21, 0.4, 0.4]);
+        let one = Track::new(vec![key(0.5, 0.3)]);
+        assert_gains(&gains_under("one", one, 1.0, &[0.1, 0.9]), &[0.3, 0.3]);
+    }
+
+    /// However many keys a ride has, its expression nests no deeper than
+    /// halving them takes: well inside what FFmpeg reads.
+    #[test]
+    fn a_ride_s_expression_stays_shallow() {
+        for count in [1, 2, 3, 99, 5000] {
+            let keys = (0..count)
+                .map(|key| Key {
+                    at: f64::from(key) / 5000.0,
+                    value: 0.5,
+                    ease: Ease::LINEAR,
+                })
+                .collect();
+            let expr = volume_expr(&Track::new(keys), 600.0).expect("a ride");
+            let (mut depth, mut deepest) = (0, 0);
+            for c in expr.chars() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                deepest = deepest.max(depth);
+            }
+            assert_eq!(depth, 0, "every bracket closes");
+            assert!(deepest <= 20, "{count} keys nest {deepest} deep");
+        }
     }
 
     /// A clip trimmed into a Program Stream mixes from its first sample,
