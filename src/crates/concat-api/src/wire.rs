@@ -863,6 +863,10 @@ pub struct TextStyle {
     pub background_padding_y: f64,
     /// The plate's corners.
     pub background_radius: f64,
+    /// What the letters wear beyond the fields above: blends, colours in
+    /// turn, more outlines, shadows and glows, depth, how the plate is cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish: Option<concat_host::finish::FinishForm>,
     /// Words with a look of their own.
     pub runs: Vec<TextRun>,
     /// When each word is said, for a caption heard from speech. Left out
@@ -1162,6 +1166,10 @@ impl TextStyle {
             background_padding_x: title.plate_padding_x,
             background_padding_y: title.plate_padding_y,
             background_radius: title.plate_radius,
+            finish: title
+                .finish
+                .as_deref()
+                .map(concat_host::finish::FinishForm::of),
             runs: title
                 .runs
                 .iter()
@@ -1240,6 +1248,12 @@ impl TextStyle {
             plate_padding_x: self.background_padding_x,
             plate_padding_y: self.background_padding_y,
             plate_radius: self.background_radius,
+            finish: self
+                .finish
+                .as_ref()
+                .map(concat_host::finish::FinishForm::doc)
+                .transpose()?
+                .map(Box::new),
             runs,
             words: self
                 .words
@@ -2220,6 +2234,11 @@ pub enum Command {
         #[serde(default = "duck_fade")]
         fade: f64,
     },
+    CutOut {
+        clip_ids: Vec<String>,
+        /// What goes, as `[from, to]` in seconds on the timeline.
+        spans: Vec<(f64, f64)>,
+    },
     UpdateClip {
         clip_id: String,
         patch: ClipPatch,
@@ -2283,6 +2302,17 @@ pub enum Command {
         value: bool,
     },
     AddTimeline,
+    ExcerptTimeline {
+        timeline_id: String,
+        /// The stretch copied, as `[from, to]` in seconds; none for all.
+        #[serde(default)]
+        span: Option<(f64, f64)>,
+        #[serde(default)]
+        name: String,
+        /// The new frame, as `[width, height]`; none for the same.
+        #[serde(default)]
+        size: Option<(u32, u32)>,
+    },
     RemoveTimeline {
         timeline_id: String,
     },
@@ -3201,6 +3231,13 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
             level: finite(*level, "level")?.clamp(0.0, 1.0),
             fade: floored_distance(fade, "fade")?,
         },
+        W::CutOut { clip_ids, spans } => D::CutOut {
+            items: ids(clip_ids)?,
+            spans: spans
+                .iter()
+                .map(|(from, to)| Ok((place(*from, "spans")?, place(*to, "spans")?)))
+                .collect::<Result<_, String>>()?,
+        },
         W::UpdateClip { clip_id, patch: p } => {
             let (item_id, it) = item(model, clip_id)?;
             D::UpdateClip {
@@ -3299,6 +3336,27 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
             value: *value,
         },
         W::AddTimeline => D::AddTimeline,
+        W::ExcerptTimeline {
+            timeline_id,
+            span,
+            name,
+            size,
+        } => D::ExcerptTimeline {
+            sequence: id(timeline_id)?,
+            span: match span {
+                Some((from, to)) => Some((place(*from, "span")?, place(*to, "span")?)),
+                None => None,
+            },
+            name: name.clone(),
+            size: match size {
+                Some((width, height)) => Some((
+                    std::num::NonZeroU32::new(*width).ok_or("a frame is at least a pixel wide")?,
+                    std::num::NonZeroU32::new(*height).ok_or("a frame is at least a pixel tall")?,
+                )),
+                None => None,
+            },
+            captions: None,
+        },
         W::RemoveTimeline { timeline_id } => D::RemoveTimeline {
             sequence: id(timeline_id)?,
         },

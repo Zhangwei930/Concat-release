@@ -393,7 +393,6 @@ fn spec(doc: &Doc, at: f64, size: (u32, u32), moving: bool) -> concat_host::prev
         width: size.0,
         height: size.1,
         moving,
-        proxy: false,
         color_space: concat_export::ColorSpace::of(&doc.frame.color),
         canvas: [canvas.r, canvas.g, canvas.b, canvas.a],
         nearest: false,
@@ -682,6 +681,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
                         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                             label: Some("concat spike"),
                             required_limits: adapter.limits(),
+                            memory_hints: concat_render::memory::hints(),
                             ..Default::default()
                         }))
                         .map_err(|error| format!("no device: {error}"))?;

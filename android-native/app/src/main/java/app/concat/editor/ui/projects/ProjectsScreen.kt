@@ -5,9 +5,11 @@ package app.concat.editor.ui.projects
 
 import android.app.Application
 import app.concat.editor.R
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import android.graphics.BitmapFactory
 import android.text.format.DateUtils
+import android.text.format.Formatter
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -59,6 +61,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,8 +92,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-/** One project's card: its recents entry, its frame and its length when the editor left them. */
-data class ProjectCard(val info: ProjectInfo, val thumbnail: ImageBitmap?, val duration: Double?)
+/** One project's card: its recents entry, its frame and its length when the editor left them, and what its folder takes on the phone. */
+data class ProjectCard(val info: ProjectInfo, val thumbnail: ImageBitmap?, val duration: Double?, val bytes: Long)
 
 data class ProjectsUi(
     val projects: List<ProjectCard> = emptyList(),
@@ -152,7 +155,8 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
         } catch (_: Exception) {
             null
         }
-        return ProjectCard(info, image, duration)
+        val bytes = folder.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        return ProjectCard(info, image, duration, bytes)
     }
 
     fun create(name: String, aspect: Aspect, onOpen: (String) -> Unit) {
@@ -247,6 +251,10 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
     fun dismissMessage() = _ui.update { it.copy(message = null) }
 }
 
+/** Two project cards beside each other on a phone held upright, more as the window is wider. */
+@Composable
+private fun tileColumns() = (LocalConfiguration.current.screenWidthDp / 200).coerceAtLeast(2)
+
 /**
  * Home: a big New project card, quick actions, and the projects as a grid
  * of cards with their frames, lengths and dates. A long press on a card
@@ -269,7 +277,7 @@ fun ProjectsScreen(
     val shown = ui.projects.filter { query.isBlank() || it.info.name.contains(query.trim(), ignoreCase = true) }
 
     LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
+        columns = GridCells.Fixed(tileColumns()),
         modifier = Modifier.fillMaxSize().background(ConcatColors.page).safeDrawingPadding(),
         contentPadding = PaddingValues(horizontal = Spacing.lg, vertical = Spacing.md),
         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
@@ -482,7 +490,7 @@ private fun ProjectTile(card: ProjectCard, onOpen: () -> Unit, onRename: () -> U
                 )
             }
             Text(
-                "${project.width}x${project.height}",
+                Formatter.formatShortFileSize(LocalContext.current, card.bytes),
                 style = ConcatType.badge,
                 color = Color.White.copy(alpha = 0.85f),
                 modifier = Modifier.align(Alignment.TopStart).padding(Spacing.sm)

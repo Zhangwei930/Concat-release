@@ -28,7 +28,7 @@ use concat_worker::{Context, Event, Policy};
 use serde::{Deserialize, Serialize};
 
 use crate::JobStage;
-use crate::transcribe::{HeardSpeech, Segment, TranscribeRequest, Transcriber, speech_in};
+use crate::transcribe::{HeardSpeech, Segment, TranscribeRequest, Transcriber, hear_speech};
 use crate::tts::{SpeakRequest, SpeakResult, Speech};
 
 /// The transcription job, as the worker table names it.
@@ -297,7 +297,7 @@ pub fn hear_in_turn(
         if cancel.load(Ordering::Relaxed) {
             return Err(Halt::Cancelled);
         }
-        heard.push(speech_in(
+        heard.push(hear_speech(
             dirs,
             &stretch.path,
             stretch.stream,

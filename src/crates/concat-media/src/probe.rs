@@ -53,6 +53,11 @@ pub struct VideoStream {
     /// B-frames. A scrub reads them to find the nearest picture it can
     /// show at once; see `ReaderPool::frame_nearest`.
     pub keyframes: std::sync::Arc<[Rational]>,
+    /// The picture has an alpha channel: a WebM track's alpha layer, or a
+    /// pixel format with one - ProRes 4444's, a PNG's, QuickTime
+    /// Animation's. A proxy, which has none, would draw its clear parts
+    /// opaque over the lanes below.
+    pub alpha: bool,
 }
 
 /// What an audio stream looks like.
@@ -111,7 +116,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<MediaInfo> {
     let path = path.as_ref();
     // An SVG is probed as its drawing, and described as itself; see svg.rs.
     let drawn = crate::svg::readable(path)?;
-    let input = ffmpeg::format::input(&drawn).map_err(|error| ffi::fail("open", path, error))?;
+    let input = crate::ffi::open_file(&drawn).map_err(|error| ffi::fail("open", path, error))?;
 
     let duration = input.duration();
     let duration =
@@ -235,7 +240,31 @@ fn video_stream(
         color_range: ColorRange::from_ffmpeg(ffmpeg::color::Range::from(range)),
         signal,
         keyframes: keyframes(stream, origin),
+        alpha: has_alpha(stream),
     })
+}
+
+/// Whether the stream's picture has an alpha channel; see
+/// [`VideoStream::alpha`]. A WebM alpha layer is a second plane the
+/// stream's own pixel format does not mention, so the track's
+/// `alpha_mode` tag says it; any other alpha is in the pixel format.
+fn has_alpha(stream: &ffmpeg::format::stream::Stream<'_>) -> bool {
+    if stream
+        .metadata()
+        .get("alpha_mode")
+        .is_some_and(|mode| mode.trim() == "1")
+    {
+        return true;
+    }
+    // SAFETY: a live stream's codec parameters; for a video stream
+    // `format` holds an AVPixelFormat. A descriptor points into
+    // libavutil's static table.
+    let format = unsafe { (*stream.parameters().as_ptr()).format };
+    ffmpeg::format::Pixel::from(ffmpeg::sys::AVPixelFormat(format))
+        .descriptor()
+        .is_some_and(|descriptor| unsafe {
+            (*descriptor.as_ptr()).flags & ffmpeg::sys::AV_PIX_FMT_FLAG_ALPHA as u64 != 0
+        })
 }
 
 /// The stream's keyframes from its container's index, in order; see
@@ -289,23 +318,22 @@ fn rational(value: ffmpeg::Rational) -> Option<Rational> {
 /// container can say anything - `1/2147483647` is a rate libavformat will
 /// hand out - and a term past the limit overflowed the first frame time
 /// computed on it, where the document's own rates are checked at the door.
+///
+/// An average past those terms is still the pace: a variable-rate screen
+/// recording states one like `764460000/12487247` beside a base rate of
+/// 90000, the container's clock. Dropping the average for that clock
+/// indexed the file at 90000 fps (#394), so a heavy average is rounded
+/// onto a rate the arithmetic takes ([`FrameRate::approximated`]) and only
+/// counts as missing where nothing near it does. A usable average is never
+/// rounded.
 fn pick_rate(average: Option<Rational>, guess: Option<Rational>) -> Option<Rational> {
-    let usable = |rate: &Option<Rational>| {
-        rate.filter(|rate| FrameRate::checked(rate.numerator(), rate.denominator()).is_some())
+    let usable = |rate: Rational| {
+        FrameRate::checked(rate.numerator(), rate.denominator()).map(FrameRate::fps)
     };
-    // An average the frame arithmetic cannot count in is still the only
-    // statement a variable stream makes about its pace. Rounded to the
-    // closest rate it can count in, it is kept: one screen recording's
-    // average of 764460000/12487247 over 138 seconds came out as
-    // 61219/1000, where taking the base rate instead - its timestamp grid,
-    // 90000/1 - wrote all 8494 frames into a proxy 0.094 seconds long, and
-    // Half and Quarter previews held one frame (#394).
-    let average = usable(&average).or_else(|| {
-        average
-            .and_then(|rate| FrameRate::approximated(rate.as_f64()))
-            .map(|rate| rate.fps())
+    let average = average.and_then(|average| {
+        usable(average).or_else(|| FrameRate::approximated(average.as_f64()).map(FrameRate::fps))
     });
-    match (average, usable(&guess)) {
+    match (average, guess.and_then(usable)) {
         (Some(average), Some(base)) => {
             let (a, b) = (average.as_f64(), base.as_f64());
             let close = ((a - b) / b).abs() <= 0.02;
@@ -331,6 +359,9 @@ fn pick_cadence(rate: Rational, grid: Option<Rational>) -> Rational {
         .filter(|grid| grid.as_f64() <= 240.0 && grid.as_f64() > rate.as_f64() * 1.02)
         .unwrap_or(rate)
 }
+
+#[cfg(test)]
+mod rate_tests;
 
 #[cfg(test)]
 mod tests {
@@ -406,24 +437,6 @@ mod tests {
         assert_eq!(pick_rate(absurd, absurd), None);
         let negative = Some(Rational::new(-25, 1));
         assert_eq!(pick_rate(negative, thirty), thirty);
-    }
-
-    /// A variable-rate recording's average is a fraction whose terms are
-    /// past what a document's rates carry, and the rate beside it in the
-    /// container is the timestamp grid. Keeping the grid gave a 138-second
-    /// screen recording a 90000-fps proxy - 8494 frames in 0.094 seconds -
-    /// and a Half or Quarter preview that held a single frame (#394). The
-    /// average is kept, rounded to the closest rate that fits.
-    #[test]
-    fn a_heavy_average_keeps_its_pace_rather_than_the_timestamp_grid() {
-        let average = Some(Rational::new(764_460_000, 12_487_247));
-        let grid = Some(Rational::from_int(90_000));
-        let picked = pick_rate(average, grid).expect("a rate");
-        assert!(
-            (picked.as_f64() - 61.219_258).abs() < 0.001,
-            "{picked:?} is not the pace the recording was made at"
-        );
-        assert_ne!(picked, Rational::from_int(90_000));
     }
 
     #[test]
@@ -540,5 +553,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(info.audio.is_some(), "the song is heard");
         assert!(info.video.is_none(), "the cover is not the clip's picture");
+    }
+
+    /// A project can say its footage is at a web address: nobody is asked
+    /// for it, on this machine or another.
+    #[test]
+    fn an_address_in_place_of_a_file_is_never_asked() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        server.set_nonblocking(true).expect("does not wait");
+        let at = server.local_addr().expect("an address");
+        for path in [
+            format!("http://{at}/clip.mp4"),
+            format!("tcp://{at}"),
+            format!("concat:http://{at}/a.ts|http://{at}/b.ts"),
+        ] {
+            assert!(probe(&path).is_err(), "{path}");
+        }
+        let scratch = std::env::temp_dir().join(format!("concat-list-{}.m3u8", std::process::id()));
+        std::fs::write(
+            &scratch,
+            format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nhttp://{at}/a.ts\n#EXT-X-ENDLIST\n"
+            ),
+        )
+        .expect("a playlist");
+        let _ = probe(&scratch);
+        let _ = std::fs::remove_file(&scratch);
+        assert!(server.accept().is_err(), "nothing connected");
     }
 }

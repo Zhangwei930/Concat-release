@@ -28,8 +28,8 @@ impl Studio {
             self.edit_targets()
         };
         // A batch of sounds takes the level alone; see `batch_volume`.
-        let batch_volume = ids.is_empty() && field == ClipField::Volume;
-        if batch_volume {
+        let level_only = ids.is_empty() && field == ClipField::Volume;
+        if level_only {
             ids = self.volume_targets();
         }
         if ids.is_empty() {
@@ -85,7 +85,7 @@ impl Studio {
             // The clip as the document has it, for a batch level: a drag's
             // every step is read against where it started, not against
             // the last step, so a ride's shape is not worn down on the way.
-            let original = batch_volume
+            let original = level_only
                 .then(|| doc_view::item_by(self.committed(), &id).cloned())
                 .flatten();
             self.echo_edit(&id, |clip| {
@@ -186,13 +186,10 @@ fn text_style_field(field: ClipField) -> bool {
             | ClipField::TextCase
             | ClipField::TextOpacity
             | ClipField::Align
-            | ClipField::StrokeWidth
-            | ClipField::Shadow
             | ClipField::LineHeight
             | ClipField::Tracking
             | ClipField::TextWidth
             | ClipField::TextHeight
-            | ClipField::StrokeOpacity
             | ClipField::BackgroundOpacity
             | ClipField::BackgroundRadius
             | ClipField::BackgroundPaddingX
@@ -478,22 +475,37 @@ fn set_motion(motion: &mut model::Motion, field: ClipField, value: f64) {
     }
 }
 
+/// The letter case the Text tab's number stands for: 1 upper, 2 lower, 3
+/// sentence, anything else as typed.
+fn case_of(number: i32) -> model::TextCase {
+    match number {
+        1 => model::TextCase::Upper,
+        2 => model::TextCase::Lower,
+        3 => model::TextCase::Sentence,
+        _ => model::TextCase::Original,
+    }
+}
+
+/// The Text tab's number for a letter case, the one [`case_of`] reads
+/// back; a case this build does not know shows as typed.
+pub(super) fn case_number(case: &model::TextCase) -> i32 {
+    match case {
+        model::TextCase::Upper => 1,
+        model::TextCase::Lower => 2,
+        model::TextCase::Sentence => 3,
+        model::TextCase::Original | model::TextCase::Unknown(_) => 0,
+    }
+}
+
 /// One of the Text tab's numbers onto a title's look.
 fn set_title(text: &mut Title, field: ClipField, value: f64) {
     match field {
-        ClipField::FontSize => text.font_size = value.clamp(0.01, 0.5),
+        ClipField::FontSize => concat_host::look_parts::resize(text, value.clamp(0.01, 0.5)),
         ClipField::FontWeight => text.font_weight = value.clamp(100.0, 900.0),
         ClipField::Italic => text.italic = value != 0.0,
         ClipField::Underline => text.underline = value != 0.0,
         ClipField::Strikethrough => text.strikethrough = value != 0.0,
-        ClipField::TextCase => {
-            text.case = match value as i32 {
-                1 => model::TextCase::Upper,
-                2 => model::TextCase::Lower,
-                3 => model::TextCase::Sentence,
-                _ => model::TextCase::Original,
-            };
-        }
+        ClipField::TextCase => text.case = case_of(value as i32),
         ClipField::TextOpacity => text.opacity = value.clamp(0.0, 1.0),
         ClipField::Align => {
             text.align = match value as i32 {
@@ -502,17 +514,11 @@ fn set_title(text: &mut Title, field: ClipField, value: f64) {
                 _ => TextAlign::Center,
             }
         }
-        ClipField::StrokeWidth => text.stroke_width = value.clamp(0.0, 0.15),
-        ClipField::Shadow => text.shadow = value != 0.0,
         ClipField::LineHeight => text.line_height = value.clamp(0.7, 2.5),
         ClipField::Tracking => text.tracking = value.clamp(-0.05, 0.3),
         ClipField::TextWidth => text.max_width = value.clamp(0.0, 2.0),
         ClipField::TextHeight => text.max_height = value.clamp(0.0, 2.0),
-        // The outline's opacity is its colour's alpha.
-        ClipField::StrokeOpacity => {
-            text.stroke_color.a = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-        // The plate's opacity is its colour's alpha the same way, never zero
+        // The plate's opacity is its colour's alpha, never zero
         // from the dial: the switch is what takes the plate away.
         ClipField::BackgroundOpacity => {
             let plate = text.plate.unwrap_or(model::Color {
@@ -745,6 +751,16 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_case_and_its_number_read_back_as_each_other() {
+        for number in 0..=3 {
+            assert_eq!(case_number(&case_of(number)), number);
+        }
+        assert_eq!(case_of(7), model::TextCase::Original);
+        let unknown = model::TextCase::Unknown("smallCaps".into());
+        assert_eq!(case_number(&unknown), 0, "shown as typed");
+    }
+
+    #[test]
     fn a_crop_keeps_some_picture_and_none_is_no_crop() {
         let none = model::Crop {
             left: 0.0,
@@ -760,5 +776,27 @@ mod tests {
         })
         .expect("a crop");
         assert!(tight.left + tight.right <= 0.95 + 1e-9);
+    }
+
+    /// Bigger letters have the outline, the spacing and the plate they
+    /// had, bigger by as much.
+    #[test]
+    fn a_look_keeps_its_shape_in_another_size() {
+        let mut text = Title {
+            font_size: 0.1,
+            stroke_width: 0.01,
+            tracking: 0.004,
+            plate_radius: 0.02,
+            ..Title::default()
+        };
+        set_title(&mut text, ClipField::FontSize, 0.2);
+        for (is, want) in [
+            (text.font_size, 0.2),
+            (text.stroke_width, 0.02),
+            (text.tracking, 0.008),
+            (text.plate_radius, 0.04),
+        ] {
+            assert!((is - want).abs() < 1e-9, "{is} is not {want}");
+        }
     }
 }

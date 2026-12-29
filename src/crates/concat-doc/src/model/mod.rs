@@ -224,6 +224,7 @@ pub mod item;
 pub mod look;
 pub mod media;
 pub mod sequence;
+mod words;
 
 use crate::document::{ChangePart, ChangeSet, Changed, Schema};
 use crate::id::{AnyId, RawId, TypedId};
@@ -234,8 +235,8 @@ pub use animated::{Animated, Ease, Key};
 pub use check::{Rule, Violation};
 pub use effect::{Effect, Mask, MaskMode, MaskShape, MaskSource, Param};
 pub use ids::{
-    Derived, EffectId, Entry, HeldId, ItemId, LaneId, MarkerId, MaskId, MediaId, Raw, Residual,
-    SequenceId,
+    Derived, EffectId, Entry, FolderId, HeldId, ItemId, LaneId, MarkerId, MaskId, MediaId, Raw,
+    Residual, SequenceId,
 };
 pub use index::{Derive, Indexed, ItemIndex, Items, LaneIndex, Lanes, SequenceIndex, Sequences};
 pub use item::{
@@ -244,12 +245,13 @@ pub use item::{
     VoiceKind, VoiceMix,
 };
 pub use look::{
-    CaptionLook, Gradient, LineHead, ShapeKind, ShapeShadow, ShapeStyle, StrokeAlign, StrokeDash,
-    TextAlign, TextCase, TextRun, TimedWord, Title, VarietyOrder, WordLook, WordLooks, WordMotion,
-    WordMotionKind, WordTime, WordVariety, realign_words, tidy_words, word_by_word, word_spans,
+    BlendStop, CaptionLook, Finish, Gradient, LineHead, PlateCut, ShapeKind, ShapeShadow,
+    ShapeStyle, StrokeAlign, StrokeDash, TextAlign, TextBlend, TextCase, TextDepth, TextOutline,
+    TextRun, TextShadow, TimedWord, Title, VarietyOrder, WordLook, WordLooks, WordMotion,
+    WordMotionKind, WordTime, WordVariety, realign_words, tidy_words, whole_words, word_by_word,
 };
 pub use media::{
-    BeatMarks, ColorRange, ColorSpace, Media, MediaKind, MediaOrigin, Size, SoundStream,
+    BeatMarks, ColorRange, ColorSpace, Folder, Media, MediaKind, MediaOrigin, Size, SoundStream,
 };
 pub use order::{NotAnOrderKey, OrderKey};
 pub use sequence::{Background, Color, Cover, Font, Frame, Held, Lane, Marker, Sequence, View};
@@ -257,6 +259,7 @@ pub use timing::{
     FASTEST, GraphFault, SLOWEST, Speed, SpeedGraph, SpeedPoint, TICK_LIMIT, TimeCurve, TimeMap,
     TimePoint, dur_in_range, len_in_range, tick_in_range,
 };
+pub use words::{columns, join_words, spaced, word_spans};
 
 /// A table of rows, as the comparison reads it: a plain one, or one that
 /// keeps an index.
@@ -379,6 +382,8 @@ model! {
     tables {
         /// The bin.
         media: Table<MediaId, Media> => (MediaId, Media), check::media;
+        /// The folders the bin's files are in.
+        folders: Table<FolderId, Folder> => (FolderId, Folder), check::folders;
         /// Every sequence, shown as a tab or nested.
         sequences: Sequences => (SequenceId, Sequence), check::sequences;
         /// Every lane of every sequence.
@@ -404,6 +409,33 @@ model! {
 }
 
 impl Model {
+    /// The ids of the packages the document's items use, each once.
+    pub fn packages(&self) -> std::collections::BTreeSet<&str> {
+        self.items
+            .iter()
+            .flat_map(|(_, item)| item.packages())
+            .collect()
+    }
+
+    /// The folders from the bin's own floor down to `folder`, itself last:
+    /// the way to it. Nothing for a folder that is not there.
+    pub fn way_to(&self, folder: FolderId) -> Vec<FolderId> {
+        let mut way = Vec::new();
+        let mut at = Some(folder);
+        while let Some(id) = at {
+            let Some(held) = self.folders.get(id) else {
+                break;
+            };
+            if way.contains(&id) {
+                break;
+            }
+            way.push(id);
+            at = held.parent;
+        }
+        way.reverse();
+        way
+    }
+
     /// Where a sequence ends: where the last item on any of its lanes
     /// does. Zero for a sequence with nothing on it.
     pub fn end_of(&self, sequence: SequenceId) -> Tick {

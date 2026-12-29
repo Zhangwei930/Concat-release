@@ -12,8 +12,8 @@
 
 use concat_doc::commands::{Command, Cue, played_at};
 use concat_doc::model::{
-    CaptionLook, Content, Item, ItemId, LaneId, Model, SequenceId, TimedWord, Title, realign_words,
-    word_by_word, word_spans,
+    CaptionLook, Content, Item, ItemId, LaneId, Model, SequenceId, TimedWord, Title, join_words,
+    realign_words, whole_words, word_by_word, word_spans,
 };
 use concat_doc::{Tick, TickLen};
 
@@ -40,7 +40,8 @@ const CUT_KEPT: f64 = 0.5;
 /// long for a line has a line to itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
-    /// Characters a line holds, about.
+    /// Characters a line holds, about: a Chinese, Japanese or Korean one
+    /// counts as two, being as wide.
     pub chars_per_line: u32,
     /// Lines a screen holds.
     pub lines: u32,
@@ -263,8 +264,8 @@ pub fn heard_cues(
 
 /// A stretch's words timed from `cue_start` on the timeline, each moment
 /// where `at` plays it, over the characters of `text`: the words as
-/// heard, laid end to end with a space between, moved onto `text` where
-/// it was corrected. With a `window` of the timeline, in seconds, only
+/// heard, laid end to end as their script is written, moved onto `text`
+/// where it was corrected. With a `window` of the timeline, in seconds, only
 /// the words the clip shows there: one that ends before it starts, or
 /// starts at or after it ends, was trimmed away.
 fn timed(
@@ -274,41 +275,37 @@ fn timed(
     cue_start: f64,
     window: Option<(f64, f64)>,
 ) -> Vec<TimedWord> {
-    let mut joined = String::new();
-    let mut words = Vec::with_capacity(stretch.words.len());
-    let mut said_words: Vec<&str> = Vec::with_capacity(stretch.words.len());
-    let mut count = 0u32;
+    let mut said: Vec<&str> = Vec::with_capacity(stretch.words.len());
+    let mut times: Vec<(f64, f64, bool)> = Vec::with_capacity(stretch.words.len());
     for word in &stretch.words {
-        let said = word.text.trim();
-        if said.is_empty() || !word.start.is_finite() || !word.end.is_finite() {
+        let text = word.text.trim();
+        if text.is_empty() || !word.start.is_finite() || !word.end.is_finite() {
             continue;
         }
         let (Some(from), Some(to)) = (at(word.start), at(word.end)) else {
             continue;
         };
-        if !joined.is_empty() {
-            joined.push(' ');
-            count += 1;
-        }
-        let first = count;
-        joined.push_str(said);
-        said_words.push(said);
-        count += said.chars().count() as u32;
-        // From the cue's start, before it too: a word the clip no longer
-        // shows is found in the text like the rest, and left out after.
-        words.push(TimedWord {
-            start: from.min(to) - cue_start,
-            end: from.max(to) - cue_start,
-            from: first,
-            to: count,
-            keyword: word.keyword,
-        });
+        said.push(text);
+        times.push((from.min(to), from.max(to), word.keyword));
     }
-    debug_assert_eq!(joined, said_words.join(" "));
+    let (_, spans) = join_words(said.iter().copied());
+    // From the cue's start, before it too: a word the clip no longer
+    // shows is found in the text like the rest, and left out after.
+    let words: Vec<TimedWord> = times
+        .into_iter()
+        .zip(spans)
+        .map(|((start, end, keyword), (from, to))| TimedWord {
+            start: start - cue_start,
+            end: end - cue_start,
+            from,
+            to,
+            keyword,
+        })
+        .collect();
     // Each word found where it is in the text first - "go go now" with
     // the first "go" trimmed away keeps the second's place - then those
     // the window no longer shows left out.
-    words_onto(&said_words, &words, text)
+    words_onto(&said, &words, text)
         .into_iter()
         .filter(|word| {
             window.is_none_or(|(first, last)| {
@@ -328,13 +325,13 @@ fn timed(
 }
 
 /// Words heard - `said`, each timed by its `words` entry over the
-/// characters of `said` joined with a space between - moved onto
+/// characters of `said` as [`join_words`] writes them - moved onto
 /// `text`, a timed word to each of its words (see [`word_spans`]).
 /// Where `text` is the words as heard, spaced or not (Chinese and
 /// Japanese run their words together), each keeps its times on its own
 /// characters; where it was corrected, the words still there keep
 /// theirs ([`realign_words`]). A word heard over several of the text's
-/// words - "大家", two words of Chinese - shares its time among them by
+/// words - "大家好", two words of Chinese - shares its time among them by
 /// where in it they are.
 pub fn words_onto(said: &[&str], words: &[TimedWord], text: &str) -> Vec<TimedWord> {
     let moved = match words_in_order(said, text) {
@@ -343,7 +340,7 @@ pub fn words_onto(said: &[&str], words: &[TimedWord], text: &str) -> Vec<TimedWo
             .zip(spans)
             .map(|(word, (from, to))| TimedWord { from, to, ..*word })
             .collect(),
-        None => realign_words(&said.join(" "), words, text),
+        None => realign_words(&join_words(said.iter().copied()).0, words, text),
     };
     word_by_word(text, &moved)
 }
@@ -424,7 +421,7 @@ pub struct CaptionRow {
     pub end: f64,
     /// What it says.
     pub text: String,
-    /// Its words, as whitespace parts them, in order.
+    /// Its words, in order.
     pub words: Vec<CaptionWord>,
     /// The clip it was heard in, which it stays with; none for one placed
     /// by hand, from a script or from a file.
@@ -466,8 +463,9 @@ pub fn caption_rows(model: &Model, sequence: SequenceId, lane: Option<LaneId>) -
                 continue;
             };
             let zero = (item.start.get() - item.offset.get()) as f64 / TICKS as f64;
-            // A word each, a caption saved with several timed as one too.
-            let timed_words = word_by_word(&title.content, &title.words);
+            // A word each, a caption saved with several timed as one, or
+            // with one timed in pieces, too.
+            let timed_words = whole_words(&title.content, &title.words);
             let words = word_spans(&title.content)
                 .into_iter()
                 .map(|(text, from, _)| {
@@ -707,8 +705,22 @@ mod tests {
             text: "大家号".to_owned(),
             ..stretch
         };
+        let cues = heard_cues(
+            std::slice::from_ref(&stretch),
+            None,
+            &steady(0.0, 1.0),
+            None,
+        );
+        assert_eq!(spans(&cues), [(0.0, 0.5, 0, 2)]);
+        // Heard as one word, it is two: "大家" and "好" share its time by
+        // their length.
+        let stretch = Heard {
+            words: vec![word(1.0, 1.75, "大家好")],
+            text: "大家好".to_owned(),
+            ..stretch
+        };
         let cues = heard_cues(&[stretch], None, &steady(0.0, 1.0), None);
-        assert_eq!(spans(&cues), [(0.0, 0.25, 0, 1), (0.25, 0.5, 1, 2)]);
+        assert_eq!(spans(&cues), [(0.0, 0.5, 0, 2), (0.5, 0.75, 2, 3)]);
     }
 
     /// Over a clip trimmed to 5.3-7.07 s, what it shows is captioned: a

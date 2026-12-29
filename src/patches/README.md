@@ -37,6 +37,16 @@ And one for Android, marked the same way:
   opened. On Android the wgpu surface is tried first and OpenGL ES after
   it, the way `create_default_surface` falls back on every other platform.
 
+And one for Linux, marked the same way:
+
+- `font_cache.rs`, `typeface_maker`: the cache's font manager only makes
+  typefaces from bytes the text layout has already read, but on Linux
+  making the system manager lists every family of every installed font
+  through fontconfig, on the thread drawing the window's first frame. With
+  a few thousand fonts the window never appeared (jub0t/concat#1009). On
+  Linux the cache takes the manager with no fonts of its own, which makes
+  the same typefaces and lists nothing.
+
 Nothing else differs from the published crate.
 
 ## whisper-rs-sys 0.15.0
@@ -117,3 +127,20 @@ Textures, buffers the GPU alone uses, readback buffers and Direct3D 12 are
 gated exactly as published. Nothing else differs from the published crate;
 `Cargo.lock` and the registry metadata files are left out. Drop the copy
 once wgpu's own gate follows the allocator's fallback.
+
+## wgpu-core 30.0.1
+
+A wait with a time limit reads how far the device has got, then tidies up
+what is done and learns whether the queue is empty. When the wait timed out
+and another thread retires the last of the work between the two, the
+published crate finds an empty queue short of what was waited for and
+asserts, which ends the process. Concat waits in looks of a few
+milliseconds (`WAIT_SLICE` in concat-render's gpu.rs) on a device the
+monitor, the effect cards and an export share, so it can meet this on any
+slow frame.
+
+One change, marked `Concat:` in `src/device/resource.rs`
+(`Device::maintain`): whether the wait got there is kept, and an empty
+queue after a wait that did not is answered as the timeout it was. wgpu 31
+does the same. Nothing else differs from the published crate; `Cargo.lock`
+and the registry metadata files are left out. Drop the copy with wgpu 31.

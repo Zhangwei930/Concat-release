@@ -161,17 +161,87 @@ pub fn get(
     trust: Trust,
     prepare: &dyn Fn(ureq::Request) -> ureq::Request,
 ) -> Result<ureq::Response, Box<Failure>> {
-    let send = |route: Option<&Route>| {
+    through(url, &|route| {
         prepare(agent(route, connect, read, trust).get(url))
             .call()
-            .map_err(|error| {
-                let cause = classify(&error, route.is_some());
-                Box::new(Failure {
-                    error,
-                    cause,
-                    proxy: route.map(|route| route.shown.clone()),
-                })
+            .map_err(Box::new)
+    })
+}
+
+/// [`get`], over connections that are kept: for many small files from one
+/// host, where opening a connection for each takes longer than the file.
+/// `at_once` is how many are asked for side by side, and so how many
+/// connections are worth keeping.
+pub fn get_kept(
+    url: &str,
+    connect: Duration,
+    read: Duration,
+    trust: Trust,
+    at_once: usize,
+    prepare: &dyn Fn(ureq::Request) -> ureq::Request,
+) -> Result<ureq::Response, Box<Failure>> {
+    type Kept = (String, Duration, Duration, Trust, ureq::Agent);
+    static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+
+    through(url, &|route| {
+        let by = route.map(|route| route.shown.clone()).unwrap_or_default();
+        let agent = {
+            let mut kept = KEPT.lock().unwrap_or_else(|held| held.into_inner());
+            let found = kept
+                .iter()
+                .find(|(way, c, r, t, _)| (way, *c, *r, *t) == (&by, connect, read, trust))
+                .map(|(.., agent)| agent.clone());
+            found.unwrap_or_else(|| {
+                let agent = builder(route, connect, read, trust)
+                    .max_idle_connections(at_once)
+                    .max_idle_connections_per_host(at_once)
+                    .build();
+                kept.push((by, connect, read, trust, agent.clone()));
+                agent
             })
+        };
+        prepare(agent.get(url)).call().map_err(Box::new)
+    })
+}
+
+/// A POST of `body` as JSON to `url`, routed and retried as [`get`] is. A
+/// request sent twice, once through a proxy that dropped it and once
+/// directly, has to be one the server can take twice.
+pub fn post_json(
+    url: &str,
+    connect: Duration,
+    read: Duration,
+    trust: Trust,
+    prepare: &dyn Fn(ureq::Request) -> ureq::Request,
+    body: &str,
+) -> Result<ureq::Response, Box<Failure>> {
+    through(url, &|route| {
+        prepare(agent(route, connect, read, trust).post(url))
+            .set("Content-Type", "application/json")
+            .send_string(body)
+            .map_err(Box::new)
+    })
+}
+
+/// What one try at a request gave. The error is boxed: it carries a whole
+/// response, and every good answer would be moved about at its size.
+type Answer = Result<ureq::Response, Box<ureq::Error>>;
+
+/// `send` through the proxy named for `url`, and directly when there is
+/// none or it cannot carry the request.
+fn through(
+    url: &str,
+    send: &dyn Fn(Option<&Route>) -> Answer,
+) -> Result<ureq::Response, Box<Failure>> {
+    let send = |route: Option<&Route>| {
+        send(route).map_err(|error| {
+            let cause = classify(&error, route.is_some());
+            Box::new(Failure {
+                error: *error,
+                cause,
+                proxy: route.map(|route| route.shown.clone()),
+            })
+        })
     };
     let Some(route) = crate::route::for_url(url) else {
         return send(None);
@@ -192,6 +262,15 @@ pub fn get(
 
 /// An agent with these timeouts, through `route` when there is one.
 fn agent(route: Option<&Route>, connect: Duration, read: Duration, trust: Trust) -> ureq::Agent {
+    builder(route, connect, read, trust).build()
+}
+
+fn builder(
+    route: Option<&Route>,
+    connect: Duration,
+    read: Duration,
+    trust: Trust,
+) -> ureq::AgentBuilder {
     let tls = match trust {
         Trust::System => tls(),
         Trust::Shipped => shipped_tls(),
@@ -203,7 +282,7 @@ fn agent(route: Option<&Route>, connect: Duration, read: Duration, trust: Trust)
     if let Some(route) = route {
         builder = builder.proxy(route.proxy.clone());
     }
-    builder.build()
+    builder
 }
 
 /// The class `error` falls in. `proxied` because a connection refused or a

@@ -4,7 +4,7 @@
 
 use concat_core::Halt;
 use concat_doc::commands::MaskNumber;
-use concat_doc::model::{Ease, Key, Title};
+use concat_doc::model::{Ease, Key};
 
 use super::*;
 
@@ -46,13 +46,13 @@ impl Studio {
     /// the playhead crosses it. Points are synced row by row, so a point
     /// under the pointer is not dropped when the graph is published again.
     pub(super) fn publish_speed_ramp(&self, app: &App, models: &Models) {
-        let ramp = app.global::<SpeedRamp>();
         let id = self.speed_clip();
         let clip = id.as_deref().and_then(|id| self.clip(id));
         let points = id
             .as_deref()
             .and_then(|id| self.speed_points(id))
             .unwrap_or_default();
+        let ramp = app.global::<SpeedRamp>();
         ramp.set_usable(clip.is_some());
         ramp.set_has_curve(!points.is_empty());
         // No curve shows as smooth: a curve begins smooth.
@@ -1121,13 +1121,15 @@ impl Studio {
     }
 
     pub(super) fn selected(&self) -> SelectedClipData {
-        // Titles share their styling controls; a sound batch exposes volume
-        // alone, using the first unlocked clip as the displayed reference.
-        let mut targets = self.edit_targets();
-        let batch_volume = targets.is_empty();
-        if batch_volume {
-            targets = self.volume_targets();
-        }
+        // The knobs' own targets first; only when there are none, a batch
+        // of sounds of different kinds, whose level alone the panel shows.
+        let own = self.edit_targets();
+        let level_only = own.is_empty();
+        let targets = if level_only {
+            self.volume_targets()
+        } else {
+            own
+        };
         let Some(id) = targets.first() else {
             return SelectedClipData::default();
         };
@@ -1170,7 +1172,6 @@ impl Studio {
                 .any(|run| (run.start as usize) < *end && *start < run.end as usize)
         });
         let fill = doc_view::to_slint(look.color.unwrap_or(text.color));
-        let stroke = doc_view::to_slint(text.stroke_color);
         let plate = doc_view::to_slint(text.plate.unwrap_or(model::Color {
             r: 0,
             g: 0,
@@ -1190,7 +1191,7 @@ impl Studio {
         let shape = doc_view::shape(clip).cloned().unwrap_or_default();
         let steady = self.stabilize_readout(clip);
         let enhance_preview = enhance.preview.is_some();
-        let (enhance_before, enhance_after, (estimate_total, estimate_frames, estimate_per_frame)) =
+        let (enhance_before, enhance_after, enhance_estimate) =
             enhance.preview.take().unwrap_or_default();
         let current_mask = self.current_mask(clip);
         let fresh_mask = doc_view::mask_of(
@@ -1213,7 +1214,8 @@ impl Studio {
         SelectedClipData {
             present: true,
             batch: targets.len() as i32,
-            batch_volume,
+            level_only,
+            treatments: ModelRc::new(VecModel::from(self.treatment_states())),
             has_sound: self.clip_has_sound(clip),
             frame_width: self.output_size().0 as i32,
             frame_height: self.output_size().1 as i32,
@@ -1314,23 +1316,11 @@ impl Studio {
             strikethrough: look.strikethrough.unwrap_or(text.strikethrough),
             styling_words: words.is_some(),
             words_styled,
-            text_case: match text.case {
-                model::TextCase::Upper => 1,
-                model::TextCase::Lower => 2,
-                model::TextCase::Sentence => 3,
-                model::TextCase::Original | model::TextCase::Unknown(_) => 0,
-            },
+            text_case: inspector::case_number(&text.case),
             fill,
-            fill_hex: hex_of(fill).into(),
             align: align_of(&text.align),
             text_opacity: text.opacity as f32,
-            stroke_width: text.stroke_width as f32,
-            stroke,
-            stroke_hex: hex_of(stroke).into(),
-            stroke_opacity: f32::from(stroke.alpha()) / 255.0,
-            shadow: text.shadow,
             plate,
-            plate_hex: hex_of(plate).into(),
             plated: plate.alpha() > 0,
             plate_opacity: f32::from(plate.alpha()) / 255.0,
             plate_radius: text.plate_radius as f32,
@@ -1395,7 +1385,7 @@ impl Studio {
                 .is_some_and(|(fetching, _)| *fetching),
             reverse_progress: self.reverse_jobs.get(id).copied().unwrap_or(-1.0),
             enhance_linked: enhanced.is_some(),
-            enhance_on: self.enhance_ticked(clip),
+            enhance_on: enhanced.is_some_and(|enhanced| enhanced.on),
             enhance_busy: !self.enhance_jobs.is_empty() || self.enhance_previewing.is_some(),
             enhance_scale: enhance.scale,
             shape_kind: doc_view::SHAPE_KINDS
@@ -1455,8 +1445,6 @@ impl Studio {
             shape_shadow_blur: shadow.as_ref().map_or(0.02, |s| s.blur) as f32,
             shape_shadow_distance: shadow.as_ref().map_or(0.012, |s| s.distance) as f32,
             shape_shadow_angle: shadow.as_ref().map_or(90.0, |s| s.angle) as f32,
-            enhance_auto: self.enhance_scale <= 0.0,
-            enhance_auto_scale: enhance.auto_scale,
             enhance_max_scale: enhance.max_scale,
             enhance_source_size: enhance.source.into(),
             enhance_output_size: enhance.output.into(),
@@ -1475,9 +1463,9 @@ impl Studio {
             enhance_preview,
             enhance_before,
             enhance_after,
-            enhance_estimate_total: estimate_total.into(),
-            enhance_estimate_frames: estimate_frames.into(),
-            enhance_estimate_per_frame: estimate_per_frame.into(),
+            enhance_estimate: enhance_estimate.into(),
+            enhance_ready: enhance.ready && enhanced.is_none(),
+            enhance_model_mb: enhance.model_mb,
         }
     }
 
@@ -1496,7 +1484,6 @@ impl Studio {
         // The row shows what will happen: an ask this file cannot take as
         // the scale it is held to.
         readout.scale = scale;
-        readout.auto_scale = concat_vision::enhance::auto_scale(width, height);
         readout.max_scale = concat_vision::enhance::max_scale(width, height);
         if width > 0 && height > 0 {
             let (ow, oh) = concat_vision::enhance::size_at(width, height, scale);
@@ -1508,6 +1495,24 @@ impl Studio {
         } else {
             String::new()
         };
+        let installed = self.host.enhancers.installed();
+        readout.model_mb = if installed {
+            0
+        } else {
+            let bytes = concat_vision::models::ModelId::Enhance.spec().bytes;
+            (bytes as f64 / 1e6).ceil() as i32
+        };
+        readout.ready = installed
+            && !self.playing
+            && media.size.is_some()
+            && self.enhance_jobs.is_empty()
+            && self.enhance_previewing.is_none()
+            && !self.host.enhancers.is_busy()
+            && self.enhance_preview_for(id, &media_id, scale).is_none()
+            && self
+                .enhance_tried
+                .as_ref()
+                .is_none_or(|(tried, at)| tried != id || (at - scale).abs() > 1e-4);
         let still = self.kind(clip) == Kind::Image;
         readout.preview = self
             .enhance_preview_for(id, &media_id.to_string(), scale)
@@ -1524,24 +1529,16 @@ impl Studio {
                     let rate = media.rate.map_or(30.0, |rate| rate.display_per_second());
                     span.min(length) * rate
                 };
-                let per_frame = preview.tile_seconds * preview.tiles_per_frame as f64;
                 let total = concat_host::enhance::estimate_seconds(
                     preview.tile_seconds,
                     preview.tiles_per_frame,
                     frames,
                 );
-                // The time, and for a video what it is made of: the frames
-                // and each one's time. A still is one frame, said once.
-                let estimate = if still {
-                    (crate::format::span(total), String::new(), String::new())
-                } else {
-                    (
-                        crate::format::span(total),
-                        format!("{:.0}", frames.max(1.0)),
-                        format!("{per_frame:.1} s"),
-                    )
-                };
-                (preview.before.clone(), preview.after.clone(), estimate)
+                (
+                    preview.before.clone(),
+                    preview.after.clone(),
+                    crate::format::span(total),
+                )
             });
         readout
     }
@@ -1714,6 +1711,7 @@ impl Studio {
         let stamp = ShelfStamp {
             catalogue: std::ptr::from_ref(Catalogue::builtin()) as usize,
             cards: self.cards_drawn,
+            listed: self.listed.edition(),
             lang: i18n::current(),
             views: self
                 .library
@@ -1733,14 +1731,17 @@ impl Studio {
             // The looks made from tables are the Adjustments page's, not
             // the Filters page's.
             let (groups, entries) = shelves(
+                Some(0),
                 SHELF_KINDS[0],
                 &self.library[0],
                 starred,
                 &self.look_art,
                 &self.card_paths,
+                &self.listed,
                 |package| !is_lut(package),
             );
             sync(&models.filter_groups, groups);
+            self.listed.show(&self.host.dirs, 0, away_among(&entries));
             sync(&models.catalogue_filters, entries);
             // Every one of them, on every shelf: the user's own tables
             // are one short list, browsed whole.
@@ -1749,58 +1750,73 @@ impl Studio {
                 ..LibraryView::default()
             };
             let (_, entries) = shelves(
+                None,
                 SHELF_KINDS[0],
                 &every,
                 starred,
                 &self.look_art,
                 &self.card_paths,
+                &self.listed,
                 is_lut,
             );
             sync(&models.catalogue_luts, entries);
             app.global::<Editor>().set_adjustment_art(
                 Catalogue::builtin()
                     .get(ADJUST_ID)
-                    .map(|package| package_art(package, &self.look_art, &self.card_paths))
+                    .map(|package| {
+                        package_art(package, &self.look_art, &self.card_paths, &self.listed)
+                    })
                     .unwrap_or_default(),
             );
             let (groups, entries) = shelves(
+                Some(1),
                 SHELF_KINDS[1],
                 &self.library[1],
                 starred,
                 &self.look_art,
                 &self.card_paths,
+                &self.listed,
                 |_| true,
             );
             sync(&models.effect_groups, groups);
+            self.listed.show(&self.host.dirs, 1, away_among(&entries));
             sync(&models.catalogue_effects, entries);
             let (groups, entries) = shelves(
+                Some(2),
                 SHELF_KINDS[2],
                 &self.library[2],
                 starred,
                 &self.look_art,
                 &self.card_paths,
+                &self.listed,
                 |_| true,
             );
             sync(&models.audio_groups, groups);
+            self.listed.show(&self.host.dirs, 2, away_among(&entries));
             sync(&models.catalogue_audio, entries);
             let (_, entries) = shelves(
+                None,
                 SHELF_KINDS[2],
                 &self.library[2],
                 starred,
                 &self.look_art,
                 &self.card_paths,
+                &self.listed,
                 |package| !TREATMENTS.contains(&package.manifest.effect.id.as_str()),
             );
             sync(&models.catalogue_audio_library, entries);
             let (groups, entries) = shelves(
+                Some(3),
                 SHELF_KINDS[3],
                 &self.library[3],
                 starred,
                 &self.look_art,
                 &self.card_paths,
+                &self.listed,
                 |_| true,
             );
             sync(&models.transition_groups, groups);
+            self.listed.show(&self.host.dirs, 3, away_among(&entries));
             sync(&models.catalogue_transitions, entries);
             *self.shelf_stamp.borrow_mut() = Some(stamp);
         }
@@ -1830,24 +1846,25 @@ impl Studio {
                 .into_iter()
                 .map(|recent| {
                     let project = &recent.info;
+                    let facts = self.cards.get(&project.path);
                     RecentProjectData {
                         path: project.path.as_str().into(),
                         name: project.name.as_str().into(),
-                        frame: format!("{} × {}", project.width, project.height).into(),
+                        size: facts
+                            .and_then(|facts| facts.bytes)
+                            .map(|count| crate::format::bytes(count as f32))
+                            .unwrap_or_default()
+                            .into(),
                         // When it was last worked on, which is what a
                         // person means by recent; when it was last opened
                         // where the file keeps no time.
                         when: when_phrase(recent.edited_at.unwrap_or(project.opened_at)).into(),
-                        length: self
-                            .lengths
-                            .get(&project.path)
-                            .copied()
-                            .flatten()
+                        length: facts
+                            .and_then(|facts| facts.seconds)
                             .filter(|seconds| *seconds > 0.0)
                             .map(running_time)
                             .unwrap_or_default()
                             .into(),
-                        ratio: project.width as f32 / project.height.max(1) as f32,
                         missing: !recent.present,
                         poster: self.posters.get(&project.path).cloned().unwrap_or_default(),
                     }
@@ -1855,36 +1872,20 @@ impl Studio {
                 .collect(),
         );
 
-        // The Text page's presets: the look each card draws its name in.
-        // Styles has the Latin ones and Languages, under it, the rest.
-        let cards: Vec<TextPresetData> = self.text_presets.iter().map(preset_card).collect();
-        let latin = |card: &TextPresetData| card.language.eq_ignore_ascii_case("latin");
-        sync(
-            &models.style_presets,
-            cards.iter().filter(|card| latin(card)).cloned().collect(),
-        );
-        sync(
-            &models.language_presets,
-            cards.into_iter().filter(|card| !latin(card)).collect(),
-        );
+        self.publish_text_shelf(models);
+        self.publish_listed(app, models);
+        self.publish_look_cards(app, models);
 
         // The bin.
         // The Media shelves count the imports; what the editor made is
         // counted on its own shelf under Generated. See MediaBin::shows.
         let items: Vec<&model::Media> = doc_view::bin(self.doc()).map(|(_, item)| item).collect();
         sync(&models.media, self.media.rows(self));
-        let imported = |kind: Option<model::MediaKind>| {
-            items
-                .iter()
-                .filter(|item| {
-                    item.origin.is_none() && kind.as_ref().is_none_or(|kind| item.kind == *kind)
-                })
-                .count() as i32
-        };
-        editor.set_media_count_all(imported(None));
-        editor.set_media_count_video(imported(Some(model::MediaKind::Video)));
-        editor.set_media_count_audio(imported(Some(model::MediaKind::Audio)));
-        editor.set_media_count_images(imported(Some(model::MediaKind::Image)));
+        let [all, video, audio, images] = self.media.counts(self.committed());
+        editor.set_media_count_all(all);
+        editor.set_media_count_video(video);
+        editor.set_media_count_audio(audio);
+        editor.set_media_count_images(images);
         editor.set_media_count_speech(
             items
                 .iter()
@@ -1901,7 +1902,18 @@ impl Studio {
         editor.set_media_filter(self.media.filter);
         editor.set_media_jump_token(self.media_jump);
         editor.set_captions_jump_token(self.captions_jump);
-        editor.set_importing(false);
+        editor.set_importing(self.media.importing > 0);
+        sync(
+            &models.media_way,
+            self.media
+                .way(self.committed())
+                .into_iter()
+                .map(|(id, name)| crate::ui::MediaCrumb {
+                    id,
+                    name: name.into(),
+                })
+                .collect(),
+        );
 
         let (width, height) = self.output_size();
         editor.set_output_width(width as i32);
@@ -2018,6 +2030,7 @@ impl Studio {
                 list.set_on_caption(on_caption);
             }
         }
+        self.publish_transcript(app, models);
         // The captions' look: the caption styles as cards, built-in and
         // installed, the same list the phone offers.
         let styles = concat_host::caption_styles::all(&self.host.dirs);
@@ -2113,13 +2126,17 @@ impl Studio {
         sync(&models.bar, bar);
         app.set_app_menu_token(self.menu_bar_token);
         app.set_open_menu(self.open_menu);
+
+        app.set_account(self.account.data());
+        app.set_signed_in(self.account.signed_in());
+        app.set_account_avatar(self.account.avatar());
     }
 
     /// Asks the workers for anything the launch screen or the bin is
     /// missing. Separate from `publish` because it mutates.
     pub fn refresh_art(&mut self) {
         // Called after every callback, the pointer stream included. The
-        // scan over every media item - stats for proxies, JPEGs read back,
+        // scan over every media item - JPEGs read back,
         // decodes queued - runs when the document, the screen or what is
         // pending changed, and is one comparison otherwise. The lanes'
         // cell strips follow the view, which moves on that stream, so
@@ -2129,8 +2146,6 @@ impl Studio {
             self.revision,
             self.on_start,
             self.art_pending.len() + self.posters_pending.len(),
-            // Scrub copies switched on in Settings are seen to at once.
-            self.prefs.scrub_copies(),
         );
         if self.art_stamp == Some(stamp) {
             if !self.on_start {
@@ -2213,6 +2228,21 @@ impl Studio {
                 Glyph::Plus,
                 &keymap::label(&self.prefs, "paste"),
                 !self.clipboard.is_empty(),
+            ),
+            rule(),
+            action(
+                "copy-settings",
+                t("studio.copySettings"),
+                Glyph::None,
+                &keymap::label(&self.prefs, "copy-settings"),
+                true,
+            ),
+            action(
+                "paste-settings",
+                t("studio.pasteSettings"),
+                Glyph::None,
+                &keymap::label(&self.prefs, "paste-settings"),
+                self.settings_held.is_some() && !locked,
             ),
             rule(),
             action(
@@ -2393,7 +2423,15 @@ impl Studio {
     /// codec's convention where there is none; see
     /// `concat_media::ColorRange::implied`.
     /// https://github.com/jub0t/Concat/issues/103
+    ///
+    /// A folder's card has its own few, and `id` is empty for the bin's
+    /// floor.
     fn media_menu(&self, id: &str) -> Vec<MenuItemData> {
+        let folder = doc_view::parse::<model::FolderId>(id)
+            .filter(|folder| self.doc().folders.contains(*folder));
+        if id.is_empty() || folder.is_some() {
+            return self.folder_menu(id);
+        }
         let Some(item) =
             doc_view::parse::<MediaId>(id).and_then(|id| doc_view::media(self.doc(), id))
         else {
@@ -2453,17 +2491,153 @@ impl Studio {
             ));
             rows.push(rule());
         }
+        // What the editor made is on a shelf of its own, not in a folder.
+        if item.origin.is_none() {
+            rows.extend(self.folder_rows(id));
+        }
         rows.push(action("remove", t("common.remove"), Glyph::Trash, true));
         rows
+    }
+
+    /// The menu of a folder's card, or of the bin's floor.
+    fn folder_menu(&self, id: &str) -> Vec<MenuItemData> {
+        let row = |id: &str, label: String, glyph: Glyph| MenuItemData {
+            id: id.into(),
+            label: label.into(),
+            kind: MenuRow::Action,
+            glyph,
+            enabled: true,
+            ..Default::default()
+        };
+        let rule = || MenuItemData {
+            kind: MenuRow::Separator,
+            ..Default::default()
+        };
+        if id.is_empty() {
+            return vec![
+                row("folder-new", t("mediaBin.newFolder"), Glyph::FolderPlus),
+                rule(),
+                row("import", t("studio.importMedia"), Glyph::Import),
+                row("import-folder", t("mediaBin.importFolder"), Glyph::Folder),
+            ];
+        }
+        let mut rows = vec![
+            row("folder-open", t("mediaBin.openFolder"), Glyph::Folder),
+            row("add", t("studio.addAtPlayhead"), Glyph::Plus),
+            row("folder-rename", t("phoneCommon.rename"), Glyph::TextMark),
+            rule(),
+        ];
+        rows.extend(self.folder_rows(id));
+        rows.push(MenuItemData {
+            danger: true,
+            ..row("remove", t("mediaBin.deleteFolder"), Glyph::Trash)
+        });
+        rows
+    }
+
+    /// The rows that put a card, and what is selected with it, in a folder:
+    /// a new one, one of those beside it, or out.
+    fn folder_rows(&self, id: &str) -> Vec<MenuItemData> {
+        /// More would run off a small window, and a drag reaches the rest.
+        const MOST: usize = 8;
+        let doc = self.doc();
+        let here = self.media.here(doc);
+        let carried = self.media.carried(id);
+        let row = |id: String, label: String, glyph: Glyph| MenuItemData {
+            id: id.into(),
+            label: label.into(),
+            kind: MenuRow::Action,
+            glyph,
+            enabled: true,
+            ..Default::default()
+        };
+        let mut rows = vec![row(
+            "folder-from".to_owned(),
+            t("mediaBin.folderFromSelection"),
+            Glyph::FolderPlus,
+        )];
+        let mut beside: Vec<(String, String)> = doc
+            .folders
+            .iter()
+            .filter(|(at, held)| held.parent == here && !carried.contains(&at.to_string()))
+            .filter_map(|(at, held)| {
+                let row = self.media.row_of(&at.to_string())?;
+                Some((format!("into-{row}"), held.name.clone()))
+            })
+            .collect();
+        beside.sort_by_key(|(_, name)| name.to_lowercase());
+        beside.truncate(MOST);
+        let up = here.and_then(|here| doc.folders.get(here)).map(|held| {
+            let parent = held.parent.and_then(|up| {
+                let row = self.media.row_of(&up.to_string())?;
+                Some((row, doc.folders.get(up)?.name.clone()))
+            });
+            parent.unwrap_or_else(|| (0, t("mediaPane.allMedia")))
+        });
+        if up.is_some() || !beside.is_empty() {
+            rows.push(MenuItemData {
+                label: t("mediaBin.moveTo").to_uppercase().into(),
+                kind: MenuRow::Label,
+                ..Default::default()
+            });
+        }
+        if let Some((up, name)) = up {
+            rows.push(row(format!("into-{up}"), name, Glyph::ChevronUp));
+        }
+        rows.extend(
+            beside
+                .into_iter()
+                .map(|(id, name)| row(id, name, Glyph::Folder)),
+        );
+        rows.push(MenuItemData {
+            kind: MenuRow::Separator,
+            ..Default::default()
+        });
+        rows
+    }
+
+    /// The rows of the bin's menu that are about folders; whether `action`
+    /// was one. `row` is the card's it was opened on, 0 on the floor.
+    fn folder_action(&mut self, id: &str, row: i32, action: &str) -> bool {
+        use crate::panes::media_bin::MediaMsg;
+        let folder = doc_view::parse::<model::FolderId>(id).is_some();
+        let msg = match action {
+            "folder-new" => MediaMsg::NewFolder {
+                with_selected: false,
+            },
+            "folder-from" => {
+                let carried = self.media.carried(id);
+                self.media.selected = carried.into_iter().collect();
+                MediaMsg::NewFolder {
+                    with_selected: true,
+                }
+            }
+            "folder-open" => MediaMsg::Open(row),
+            "folder-rename" => MediaMsg::Rename(row),
+            "remove" if folder => MediaMsg::Remove(row),
+            "add" if folder => {
+                self.media.selected = std::iter::once(id.to_owned()).collect();
+                MediaMsg::AddSelectedAtPlayhead
+            }
+            _ => {
+                let Some(into) = action.strip_prefix("into-").and_then(|at| at.parse().ok()) else {
+                    return false;
+                };
+                MediaMsg::Move { row, into }
+            }
+        };
+        self.handle(crate::panes::Msg::Media(msg));
+        true
     }
 
     /// A row of a bin card's menu, for the media it was opened on.
     pub fn media_action(&mut self, id: &str, action: &str) {
         log::debug!("media menu: {action} on {id}");
         let _asked = Asked::by("media menu");
-        let Some(row) = self.media.row_of(id) else {
+        let row = self.media.row_of(id).unwrap_or(0);
+        if self.folder_action(id, row, action) || row == 0 {
             return;
-        };
+        }
         let Some(media) = doc_view::parse::<MediaId>(id)
             .filter(|media| doc_view::media(self.doc(), *media).is_some())
         else {
@@ -2558,6 +2732,13 @@ impl Studio {
                     t("studio.importMedia"),
                     Glyph::Import,
                     &keymap::label(&self.prefs, "import"),
+                    true,
+                ),
+                row(
+                    "import-folder",
+                    t("mediaBin.importFolder"),
+                    Glyph::Folder,
+                    "",
                     true,
                 ),
                 row(
@@ -2742,6 +2923,8 @@ impl Studio {
                     checked: self.preview_full(),
                 },
                 rule(),
+                // The bin's order, by its sort number: when added, by name,
+                // by type.
                 check("sort-added", &t("studio.sortAdded"), self.media.sort == 0),
                 check("sort-name", &t("studio.sortName"), self.media.sort == 1),
                 check("sort-kind", &t("studio.sortType"), self.media.sort == 2),
@@ -2775,6 +2958,57 @@ impl Studio {
                     true,
                 ),
             ],
+            // The account button's: who it is, their pages on the Hub, and
+            // the way out.
+            3 => {
+                let Some((name, username)) = self.account.names() else {
+                    return Vec::new();
+                };
+                let who = if name.trim().is_empty() {
+                    username
+                } else {
+                    name
+                };
+                vec![
+                    MenuItemData {
+                        label: who.into(),
+                        kind: MenuRow::Label,
+                        ..Default::default()
+                    },
+                    row(
+                        "account-profile",
+                        t("account.profile"),
+                        Glyph::User,
+                        "",
+                        true,
+                    ),
+                    row(
+                        "account-studio",
+                        t("account.studio"),
+                        Glyph::Sparkle,
+                        "",
+                        true,
+                    ),
+                    row(
+                        "account-settings",
+                        t("account.settings"),
+                        Glyph::Settings,
+                        "",
+                        true,
+                    ),
+                    rule(),
+                    MenuItemData {
+                        danger: true,
+                        ..row(
+                            "account-sign-out",
+                            t("account.signOut"),
+                            Glyph::LogOut,
+                            "",
+                            true,
+                        )
+                    },
+                ]
+            }
             _ => Vec::new(),
         }
     }
@@ -2946,18 +3180,6 @@ impl Studio {
     }
 }
 
-/// A text preset as its card draws it: enough of the look to set its
-/// sample in. The Text page's shelves and the captions' style picker.
-pub(crate) fn preset_card(preset: &TextPreset) -> TextPresetData {
-    look_card(
-        &preset.id,
-        &preset.name,
-        &preset.language,
-        &preset.sample,
-        &preset.style,
-    )
-}
-
 /// A caption style's card: its still, and the frames that play its line
 /// word by word while it is pointed at, painted in `language`.
 fn caption_style_card(
@@ -3023,27 +3245,6 @@ fn caption_style_name(style: &concat_host::caption_styles::CaptionPackage) -> St
     }
 }
 
-fn look_card(id: &str, name: &str, language: &str, sample: &str, style: &Title) -> TextPresetData {
-    let plate = style
-        .plate
-        .map_or(slint::Color::from_argb_u8(0, 0, 0, 0), doc_view::to_slint);
-    TextPresetData {
-        id: id.into(),
-        name: name.into(),
-        language: language.into(),
-        sample: sample.into(),
-        family: style.font_family.trim_matches('"').into(),
-        weight: style.font_weight.round() as i32,
-        italic: style.italic,
-        fill: doc_view::to_slint(style.color),
-        plate,
-        plated: plate.alpha() > 0,
-        stroke: doc_view::to_slint(style.stroke_color),
-        stroke_width: style.stroke_width as f32,
-        align: align_of(&style.align),
-    }
-}
-
 /// Where a move or a loop named `kind` sits in its picker's list; -1 for
 /// none or a name the app does not know.
 fn motion_place(kind: Option<&str>, looping: bool) -> i32 {
@@ -3062,4 +3263,13 @@ fn motion_place(kind: Option<&str>, looping: bool) -> i32 {
         })
     };
     place.map_or(-1, |place| place as i32)
+}
+
+/// The ids of the cards of what is not here.
+fn away_among(entries: &[CatalogueEntryData]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|entry| entry.state != crate::ui::CardState::Here)
+        .map(|entry| entry.id.to_string())
+        .collect()
 }

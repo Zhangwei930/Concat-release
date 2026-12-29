@@ -100,7 +100,8 @@ concat-export.workspace = true
 concat-render = { workspace = true, features = ["gpu"] }
 concat-host = { workspace = true, features = ["gpu"] }
 concat-worker.workspace = true
-concat-speech = { workspace = true, features = ["beats", "chatterbox", "isolate", "kokoro", "parakeet"] }
+concat-footage.workspace = true
+concat-speech = { workspace = true, features = ["beats", "chatterbox", "isolate", "kokoro", "parakeet", "pocket"] }
 # The Settings sheet's Automation page: the Concat API on a socket while the
 # window is open, as JSON-RPC lines.
 concat-server.workspace = true
@@ -124,7 +125,7 @@ serde_json.workspace = true
 toml = "1.1"
 
 # JPEG encoding for the media artwork cache.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [build-dependencies]
 slint-build = "1.19"

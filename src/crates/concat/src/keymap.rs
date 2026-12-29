@@ -89,6 +89,15 @@ pub const ACTIONS: &[Action] = &[
         id: "duplicate",
         defaults: &["ctrl+d"],
     },
+    // One clip's settings onto others: the chords other editors give it.
+    Action {
+        id: "copy-settings",
+        defaults: &["ctrl+alt+c"],
+    },
+    Action {
+        id: "paste-settings",
+        defaults: &["ctrl+alt+v"],
+    },
     Action {
         id: "split",
         defaults: &["ctrl+b"],
@@ -132,6 +141,11 @@ pub const ACTIONS: &[Action] = &[
     Action {
         id: "pan",
         defaults: &["h"],
+    },
+    // C: crop the picture selected, on the monitor.
+    Action {
+        id: "crop",
+        defaults: &["c"],
     },
     // The view.
     Action {
@@ -213,6 +227,8 @@ pub fn name(id: &str) -> String {
         "copy" => i18n::t("common.copy"),
         "paste" => i18n::t("studio.paste"),
         "duplicate" => i18n::t("studio.duplicate"),
+        "copy-settings" => i18n::t("studio.copySettings"),
+        "paste-settings" => i18n::t("studio.pasteSettings"),
         "split" => i18n::t("studio.splitAtPlayhead"),
         "delete" => i18n::t("common.delete"),
         "ripple-delete" => i18n::t("shortcuts.rippleDelete"),
@@ -222,6 +238,7 @@ pub fn name(id: &str) -> String {
         "split-tool" => i18n::t("shortcuts.splitTool"),
         "mute" => i18n::t("studio.mute"),
         "pan" => i18n::t("shortcuts.pan"),
+        "crop" => i18n::t("clipInspector.crop"),
         "snap" => i18n::t("common.snapToEdges"),
         "preview-axis" => i18n::t("shortcuts.previewAxis"),
         "preview-full" => i18n::t("previewPane.fullScreen"),

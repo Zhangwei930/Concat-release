@@ -399,6 +399,7 @@ fn fillers_in(
             .flatten(),
         model_id: model,
         verbatim: true,
+        speech: None,
     };
     let heard = program()
         .and_then(|program| {

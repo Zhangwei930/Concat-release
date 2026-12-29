@@ -54,7 +54,7 @@ pub use start_watch::{window_drew, window_touched};
 mod close_gate_tests;
 mod panes;
 mod prefs;
-mod presets;
+use concat_host::text_presets as presets;
 mod smoke_export;
 mod source;
 mod speed_ramp;
@@ -91,6 +91,7 @@ mod wayland_drop {
 use dock::{Dock, SEAT_MIN_GRAB, SEAT_MIN_H, SEAT_MIN_W};
 use host::{Host, Shell};
 use panes::Msg;
+use panes::account::AccountMsg;
 use panes::ask::AskMsg;
 use panes::captions::CaptionsMsg;
 use panes::export::ExportMsg;
@@ -112,6 +113,24 @@ const IMPORT_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "mts", "m2ts", "mp3", "wav", "aac", "m4a", "flac",
     "ogg", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg",
 ];
+
+/// Asks for files for the bin; see `host::pick_files_then`.
+fn pick_media() {
+    host::pick_files_then(
+        i18n::t("lib.importMedia"),
+        Some((i18n::t("common.media"), IMPORT_MEDIA_EXTENSIONS)),
+        |studio, _, _, paths| studio.handle(Msg::Media(MediaMsg::Import(paths))),
+    );
+}
+
+/// Asks for a folder for the bin, with everything in it.
+fn pick_media_folder() {
+    let title = i18n::t("mediaBin.importFolder");
+    host::after_dialog(
+        move || platform::pick_folder(&title, ""),
+        |studio, _, _, folder| studio.handle(Msg::Media(MediaMsg::Import(vec![folder]))),
+    );
+}
 
 /// Opens this run's log file and makes it where the app writes things down.
 ///
@@ -224,28 +243,44 @@ enum Smoke {
     Export(std::path::PathBuf),
 }
 
-/// Runs one way out of the open project, in the order that keeps the work
-/// safe: `close` writes the project and lets its session go, and `leave` -
-/// hiding the window, quitting the loop, starting a replacement build - runs
-/// only when that write landed.
-///
-/// Every path out goes through this: the title bar's X, the system's close
-/// request, File › Close Window and a version switch. Before it existed, a
-/// save that failed still hid the window and quit, taking whatever the
-/// project held with it; a failure here leaves the session, its running jobs
-/// and the window exactly as they were, and returns the reason.
+/// The gate every way out of the window goes through: `close` lets the
+/// project go, saving it first, and `leave` - hide the window, end the
+/// loop, start another Concat - runs once, after it, only when it
+/// succeeded. A close that failed leaves nothing; its reason comes back as
+/// it was, for the way out to offer quitting without saving.
 pub(crate) fn close_window(
     close: impl FnOnce() -> Result<(), String>,
     leave: impl FnOnce(),
 ) -> Result<(), String> {
-    let result = close();
-    if result.is_ok() {
+    let closed = close();
+    if closed.is_ok() {
         leave();
     } else {
         // Not closing after all: the next way out says itself.
         CLOSING.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    result
+    closed
+}
+
+/// The window's ways out, as one: the layout kept, the project saved and
+/// let go, and `leave` run once that landed - the close button, Close
+/// Window, the system's close, and on a Mac ⌘Q, the Dock's Quit and a
+/// log-out. A save that fails keeps the window and the project, and asks
+/// whether to quit without saving. Returns whether the way out went ahead.
+fn close_or_offer(shell: &Shell, app: &App, leave: impl FnOnce()) -> bool {
+    shell.studio.borrow_mut().save_layout(app.window());
+    let closed = close_window(|| shell.studio.borrow_mut().close_project(), leave);
+    let Err(error) = closed else {
+        return true;
+    };
+    log::debug!("close: not closing, project could not be saved: {error}");
+    {
+        let mut studio = shell.studio.borrow_mut();
+        studio.offer_quit_without_saving(error);
+        studio.refresh_art();
+    }
+    shell.studio.borrow().publish(app, &shell.models);
+    false
 }
 
 /// [`run_with_project`], or [`smoke`] when `smoke` is set.
@@ -334,8 +369,14 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     let (startup_mark, safe) = if smoke == Smoke::No {
         safe_start()
     } else {
-        (None, false)
+        (None, SafeStart::No)
     };
+    // Every frame this process waits too long for on a GPU is written
+    // down as it waits, so one that freezes the machine is known on the
+    // next start (see `concat_host::gpu_hang`, and `safe_start`).
+    if let Ok(dirs) = concat_host::AppDirs::locate() {
+        concat_host::gpu_hang::install(&dirs);
+    }
 
     // The shell doesn't exist yet - it needs the window the backend is about
     // to help create - but `Shell::with` is a no-op until `Shell::install`
@@ -375,25 +416,29 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         // See the handler in platform.rs for why this is a raw event and
         // not a TouchArea.
         || Shell::with(|_, app| app.invoke_blur()),
-        // Back at the front, after Explorer or Finder: a file moved out
-        // from under an open project is noticed here, and the relink
-        // dialog opens on it. See `Studio::check_missing_media`.
+        // Back at the window: what the open project uses is looked for
+        // again on a worker, which publishes only if the Missing Media
+        // dialog changes. With the state held - a native dialog or alert
+        // run from inside a handler, whose loop delivers this - it is
+        // skipped rather than taken twice, and the next return looks.
         || {
-            Shell::with(|shell, app| {
-                let changed = shell.studio.borrow_mut().check_missing_media();
-                if changed {
-                    shell.studio.borrow().publish(&app, &shell.models);
+            Shell::with(|shell, _| {
+                if let Ok(mut studio) = shell.studio.try_borrow_mut() {
+                    studio.look_for_lost_media();
                 }
             });
         },
-        // The loop ending. On a Mac, ⌘Q and the Dock's Quit end it inside
-        // the system's terminate, past every close road, and `run` never
-        // returns: the project is saved here or not at all. Every other way
-        // out has released the session by now, so this does nothing there.
+        // The loop ending. On a Mac, ⌘Q, the Dock's Quit and a log-out end
+        // it inside the system's terminate, and `run` never returns. macOS
+        // asks first (`platform::ask_before_quitting`, below), and that
+        // answer saves and lets the project go - or keeps the window when
+        // the save fails - so by now every way out has released the
+        // session. Should a terminate ever come without asking, the
+        // project is saved here, as the last chance there is.
         // https://github.com/jub0t/Concat/issues/437
         || {
             let terminating = std::cell::Cell::new(false);
-            // Whether the studio was free to borrow: `stop_exports` borrows it.
+            // Whether the studio was free to borrow: `halt_exports` borrows it.
             let free = std::cell::Cell::new(false);
             Shell::with(|shell, _| {
                 let Ok(mut studio) = shell.studio.try_borrow_mut() else {
@@ -417,7 +462,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             });
             // What `run` returning would have done next, had it returned.
             if terminating.get() || (cfg!(target_os = "macos") && free.get()) {
-                stop_exports();
+                halt_exports();
             }
             // On a Mac the process ends here, by every road. Past this
             // hook, ⌘Q's terminate calls `exit`, and `exit` runs the C++
@@ -434,6 +479,33 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         },
     )?;
 
+    // ⌘Q, the Dock's Quit, a log-out or a shut-down: the same gate as the
+    // window's close button, asked before macOS ends the process. A save
+    // that fails keeps Concat open and offers to quit without saving.
+    platform::ask_before_quitting(|| {
+        let mut quit = true;
+        Shell::with(|shell, app| {
+            closing("by Quit");
+            // The studio held by a callback of the window's own, which
+            // only a loop of the system's run inside it could interrupt:
+            // no save can be made now, so nothing is let go either.
+            if shell.studio.try_borrow_mut().is_err() {
+                log::warn!(
+                    "close: asked to quit in the middle of an edit; not quitting, nothing is lost"
+                );
+                CLOSING.store(false, std::sync::atomic::Ordering::Relaxed);
+                quit = false;
+                return;
+            }
+            // macOS ends the process itself once told yes; the loop's
+            // own ending, above, runs on its way.
+            quit = close_or_offer(shell, &app, || {
+                log::debug!("close: project closed, macOS quits");
+            });
+        });
+        quit
+    });
+
     let host = match Host::start(gpu) {
         Ok(host) => host,
         Err(error) => {
@@ -448,15 +520,18 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.set_macos(platform::MACOS);
     // The launch screen's version line.
     app.set_app_version(env!("CARGO_PKG_VERSION").into());
-    app.set_capcut(concat_host::capcut::drafts_folder().is_some());
 
     // The user's own packages - imported looks, and any effect folder they
     // or the community wrote - sit beside the built-ins from the first
     // frame. One that will not load is skipped, and its reason is the
     // first thing the window says.
     let mut studio = Studio::new(host);
-    if safe {
+    if safe == SafeStart::Crashed {
         studio.notify(&i18n::t("start.safeMode"), false);
+    } else if safe == SafeStart::Hung {
+        studio.notify(&i18n::t("start.gpuHung"), false);
+    } else if safe == SafeStart::Chosen {
+        studio.notify(&i18n::t("start.gpuOff"), false);
     } else if platform::no_graphics_driver() {
         // The machine's own state, not a choice: what makes Concat slow
         // here, and what fixes it, said once.
@@ -464,6 +539,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }
     studio.reload_packages(false);
     studio.watch_packages();
+    if safe != SafeStart::Crashed {
+        studio.sync_library();
+    }
     let dark = studio.prefs.dark.unwrap_or(true);
     app.global::<Theme>().set_dark(dark);
     motion_tiles::install(&app);
@@ -518,12 +596,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             }
         }
     }
-    // The interface scale: the row on Settings > Appearance reads the index
-    // off the Theme global, and the window was already made at the scale the
-    // environment asked for above, so this only lines the two up.
-    // https://github.com/jub0t/Concat/issues/320
-    app.global::<Theme>()
-        .set_ui_scale(studio.prefs.scale_index() as i32);
+    // The Scale row shows the remembered size, by its row: the size itself
+    // went to the platform layer before the window was made, and is
+    // applied once the window is up, where a size too big for the screen
+    // is brought down and the row with it.
+    let row = studio.prefs.chosen_row() as i32;
+    app.global::<Theme>().set_size_row(row);
 
     // The window at the size the last session left it, maximised if it
     // was, while Settings > General remembers the layout. A size too big
@@ -587,6 +665,16 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         |_, _, _, ()| {},
     );
 
+    // Who is signed in to the Hub, asked on a worker; the account button
+    // shows the name kept from the last launch meanwhile. Nothing is sent
+    // when nobody is signed in, and a smoke run asks nothing of a network.
+    if smoke == Smoke::No {
+        shell
+            .studio
+            .borrow_mut()
+            .handle(Msg::Account(AccountMsg::Recall));
+    }
+
     // Handed over once, here, and never replaced: a fresh model is a reset,
     // and a reset rebuilds every row that hangs off it.
     {
@@ -599,6 +687,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_stage_items(ModelRc::from(models.stage.clone()));
         editor.set_stage_guides(ModelRc::from(models.guides.clone()));
         editor.set_media(ModelRc::from(models.media.clone()));
+        editor.set_media_way(ModelRc::from(models.media_way.clone()));
         editor.set_video_effects(ModelRc::from(models.video_effects.clone()));
         editor.set_audio_effects(ModelRc::from(models.audio_effects.clone()));
         editor.set_catalogue_effects(ModelRc::from(models.catalogue_effects.clone()));
@@ -635,6 +724,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_key_marks(ModelRc::from(models.key_marks.clone()));
         app.global::<Library>()
             .set_views(ModelRc::from(models.library_views.clone()));
+        app.global::<Library>()
+            .set_away(ModelRc::from(models.library_away.clone()));
         editor.set_menu_items(ModelRc::from(models.menu.clone()));
         app.set_caption_models(ModelRc::from(models.caption_models.clone()));
         app.set_caption_languages(ModelRc::from(models.caption_languages.clone()));
@@ -677,8 +768,15 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_seats(ModelRc::from(models.seats.clone()));
         editor.set_dividers(ModelRc::from(models.dividers.clone()));
         app.set_recents(ModelRc::from(models.recents.clone()));
-        editor.set_style_presets(ModelRc::from(models.style_presets.clone()));
-        editor.set_language_presets(ModelRc::from(models.language_presets.clone()));
+        let shelf = app.global::<crate::ui::TextShelf>();
+        shelf.set_cards(ModelRc::from(models.text_cards.clone()));
+        shelf.set_groups(ModelRc::from(models.text_groups.clone()));
+        let look = app.global::<crate::ui::Look>();
+        look.set_cards(ModelRc::from(models.look_cards.clone()));
+        look.set_palette(ModelRc::from(models.look_palette.clone()));
+        look.set_fill_colours(ModelRc::from(models.look_fill.clone()));
+        look.set_outlines(ModelRc::from(models.look_outlines.clone()));
+        look.set_shadows(ModelRc::from(models.look_shadows.clone()));
         editor.set_font_families(ModelRc::from(models.font_families.clone()));
         app.global::<FontSearch>()
             .set_matches(ModelRc::from(models.font_matches.clone()));
@@ -686,6 +784,10 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         styles.set_cards(ModelRc::from(models.caption_cards.clone()));
         app.global::<crate::ui::CaptionList>()
             .set_rows(ModelRc::from(models.caption_rows.clone()));
+        let transcript = app.global::<crate::ui::Transcript>();
+        transcript.set_lines(ModelRc::from(models.transcript_lines.clone()));
+        transcript.set_shorts(ModelRc::from(models.transcript_shorts.clone()));
+        transcript.set_languages(ModelRc::from(models.caption_languages.clone()));
     }
 
     // Settings > About's block, gathered once: nothing in it changes while
@@ -800,53 +902,28 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_titlebar_close(|| {
         closing("by the window's close button");
         Shell::with(|shell, app| {
-            shell.studio.borrow_mut().save_layout(app.window());
-            let outcome = close_window(
-                || shell.studio.borrow_mut().close_project(),
-                || {
-                    log::debug!("close: project closed, hiding window");
-                    app.window().hide().ok();
-                    slint::quit_event_loop().ok();
-                    log::debug!("close: quit_event_loop called");
-                },
-            );
-            if let Err(error) = outcome {
-                // The save failed and `close_project` left the session
-                // open, so the window stays up. Its notice is published
-                // here or nobody would see it.
-                log::debug!("close: not closing, project could not be saved: {error}");
-                shell.studio.borrow_mut().offer_quit_without_saving(error);
-                shell.studio.borrow_mut().refresh_art();
-                shell.studio.borrow().publish(&app, &shell.models);
-            }
+            close_or_offer(shell, &app, || {
+                log::debug!("close: project closed, hiding window");
+                app.window().hide().ok();
+                slint::quit_event_loop().ok();
+                log::debug!("close: quit_event_loop called");
+            });
         });
     });
-    // System-driven close (Alt+F4, taskbar close): the same road out, and
-    // refused the same way when the project cannot be saved.
+    // Alt+F4, the taskbar, the red button. The window stays up until the
+    // project is saved; with no shell yet there is nothing to save.
     app.window().on_close_requested(|| {
         closing("by the system");
-        let saved = std::cell::Cell::new(true);
+        let mut answer = slint::CloseRequestResponse::HideWindow;
         Shell::with(|shell, app| {
-            shell.studio.borrow_mut().save_layout(app.window());
-            let outcome = close_window(
-                || shell.studio.borrow_mut().close_project(),
-                || {
-                    slint::quit_event_loop().ok();
-                },
-            );
-            if let Err(error) = outcome {
-                saved.set(false);
-                log::debug!("close: not closing, project could not be saved: {error}");
-                shell.studio.borrow_mut().offer_quit_without_saving(error);
-                shell.studio.borrow_mut().refresh_art();
-                shell.studio.borrow().publish(&app, &shell.models);
+            let closed = close_or_offer(shell, &app, || {
+                slint::quit_event_loop().ok();
+            });
+            if !closed {
+                answer = slint::CloseRequestResponse::KeepWindowShown;
             }
         });
-        if saved.get() {
-            slint::CloseRequestResponse::HideWindow
-        } else {
-            slint::CloseRequestResponse::KeepWindowShown
-        }
+        answer
     });
     // Maximised or not is read back on every resize rather than tracked:
     // the platform can maximise the window without us - a drag to the top
@@ -869,11 +946,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // window, the lanes alone (for the handlers a pointer drives directly,
     // which arrive as a stream), or the dock alone (a gutter drag).
     //
-    // The body runs in a closure of its own, so a `return` in it ends the
-    // handler and not the republish after it. Pasted in bare, an early
-    // return skipped the publish and left the window showing the state from
-    // before until the next event republished it: Generate captions from a
-    // clip's menu opened the sheet only at the next click (#433).
+    // A body may leave early. It is called as a function of its own, so
+    // leaving it still publishes what it changed (#433).
+    //
     // Every callback from the window is timed, its three parts apart: one
     // that holds the window's thread past `SLOW_CALLBACK` is said in the
     // log by its first words, so a window that "froze for a moment" is a
@@ -886,8 +961,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                     let began = std::time::Instant::now();
                     {
                         let mut $state = shell.studio.borrow_mut();
-                        #[allow(clippy::redundant_closure_call)]
-                        (|| $body)();
+                        #[allow(unused_mut)]
+                        let mut handle = || $body;
+                        handle();
                     }
                     let handled = began.elapsed();
                     shell.studio.borrow_mut().refresh_art();
@@ -1126,6 +1202,21 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             }));
         }
     ));
+    editor.on_media_open(on_window!(|state, row: i32| {
+        state.handle(Msg::Media(MediaMsg::Open(row)));
+    }));
+    editor.on_media_folder_new(on_window!(|state| {
+        state.handle(Msg::Media(MediaMsg::NewFolder {
+            with_selected: false,
+        }));
+    }));
+    editor.on_media_renamed(on_window!(|state, row: i32, name: SharedString| {
+        let name = name.to_string();
+        state.handle(Msg::Media(MediaMsg::Renamed { row, name }));
+    }));
+    editor.on_media_moved(on_window!(|state, row: i32, into: i32| {
+        state.handle(Msg::Media(MediaMsg::Move { row, into }));
+    }));
     editor.on_media_remove(on_window!(|state, row: i32| {
         state.handle(Msg::Media(MediaMsg::Remove(row)));
     }));
@@ -1138,14 +1229,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // See `host::pick_files_then`.
     editor.on_import_media(|| {
         Shell::with(|shell, _| {
-            if shell.studio.borrow().session.is_none() {
-                return;
+            if shell.studio.borrow().session.is_some() {
+                pick_media();
             }
-            host::pick_files_then(
-                i18n::t("lib.importMedia"),
-                Some((i18n::t("common.media"), IMPORT_MEDIA_EXTENSIONS)),
-                |studio, _, _, paths| studio.handle(Msg::Media(MediaMsg::Import(paths))),
-            );
         });
     });
     // Font files, the way media files come in: the system's picker, and
@@ -1166,7 +1252,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         });
     });
     editor.on_media_activate(on_window!(|state, id: i32| {
-        state.place_at_playhead(&format!("media:{id}"));
+        // A folder opens, and a file goes on the timeline.
+        if state.media.folder_at(state.doc(), id).is_some() {
+            state.handle(Msg::Media(MediaMsg::Open(id)));
+        } else {
+            state.place_at_playhead(&format!("media:{id}"));
+        }
     }));
     editor.on_library_add_text(on_window!(|state, preset: SharedString| {
         state.place_at_playhead(&format!("text:{preset}:Title"));
@@ -1467,6 +1558,17 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             state.clear_adjust_keys(key.as_str());
         }));
     }
+    // The colour panel's two verbs about all of it.
+    {
+        let grade = app.global::<Grade>();
+        grade.on_reset(on_lanes!(|state| {
+            state.adjust_reset();
+            state.clip_commit();
+        }));
+        grade.on_compare(on_window!(|state, on: bool| {
+            state.adjust_compare(on);
+        }));
+    }
     // The background behind the main picture, and Fit and Fill: a global
     // of their own, for the Details panel, the Video panel and the phone.
     {
@@ -1573,8 +1675,77 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // filtering, so the panel only reports what was pressed.
     {
         let library = app.global::<Library>();
+        library.on_ask(on_window!(|state| {
+            state.ask_library();
+        }));
+        library.on_fetch(on_window!(|state, id: SharedString| {
+            state.library_fetch(&id);
+        }));
+        library.on_fetch_all(on_window!(|state, shelf: i32| {
+            state.library_fetch_all(shelf);
+        }));
         library.on_query_changed(on_window!(|state, shelf: i32, text: SharedString| {
             state.library_query(shelf, &text);
+        }));
+        app.global::<crate::ui::TextShelf>()
+            .on_shown(on_window!(|state| {
+                state.show_text_shelf();
+            }));
+        let look = app.global::<crate::ui::Look>();
+        look.on_shown(on_window!(|state| {
+            state.show_text_shelf();
+        }));
+        look.on_search(on_window!(|state, text: SharedString| {
+            state.look_search(&text);
+        }));
+        look.on_take(on_window!(|state, part: i32| {
+            state.look_part(part);
+        }));
+        look.on_wear(on_window!(|state, id: SharedString| {
+            state.look_wear(&id);
+        }));
+        look.on_shuffle(on_window!(|state| {
+            state.look_shuffle();
+        }));
+        look.on_save(on_window!(|state| {
+            state.look_save();
+        }));
+        look.on_forget(on_window!(|state, id: SharedString| {
+            state.look_forget(&id);
+        }));
+        look.on_recolour(on_lanes!(|state, index: i32, value: slint::Color| {
+            state.look_recolour(index, value);
+        }));
+        look.on_set_fill(on_window!(|state, kind: crate::ui::LookFill| {
+            state.look_fill(kind);
+        }));
+        look.on_set_cut(on_window!(|state, cut: i32| {
+            state.look_cut(cut);
+        }));
+        look.on_set(on_lanes!(|state,
+                               field: crate::ui::LookField,
+                               index: i32,
+                               value: f32| {
+            state.look_set(field, index, value);
+        }));
+        look.on_set_colour(on_lanes!(
+            |state, which: crate::ui::LookColour, index: i32, value: slint::Color| {
+                state.look_colour(which, index, value);
+            }
+        ));
+        look.on_add(on_window!(|state, layer: crate::ui::LookLayer| {
+            state.look_add(layer);
+        }));
+        look.on_remove(on_window!(|state,
+                                   layer: crate::ui::LookLayer,
+                                   index: i32| {
+            state.look_remove(layer, index);
+        }));
+        look.on_move(on_window!(|state,
+                                 layer: crate::ui::LookLayer,
+                                 index: i32,
+                                 by: i32| {
+            state.look_move(layer, index, by);
         }));
         library.on_group_changed(on_window!(|state, shelf: i32, index: i32| {
             state.library_group(shelf, index);
@@ -1653,6 +1824,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_talk_duck_under_speech(on_window!(|state| {
         state.duck_under_speech();
     }));
+    editor.on_beats_arrange(on_window!(|state| {
+        state.arrange_on_beats();
+    }));
     editor.on_chain_toggle(on_window!(|state, audio: bool, index: i32| {
         state.chain_toggle(audio, index);
     }));
@@ -1661,6 +1835,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     editor.on_chain_remove(on_window!(|state, audio: bool, index: i32| {
         state.chain_remove(audio, index);
+    }));
+    editor.on_treatment_batch(on_window!(|state, id: SharedString, on: bool| {
+        state.treatment_batch(&id, on);
     }));
     editor.on_chain_set_param(on_lanes!(
         |state, audio: bool, index: i32, key: SharedString, value: f32| {
@@ -1718,6 +1895,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     editor.on_ratio_changed(on_window!(|state, index: i32| {
         state.set_output((index.max(0) as usize).min(OUTPUTS.len() - 1));
+    }));
+    editor.on_crop_shape_changed(on_window!(|state, index: i32| {
+        state.crop_shape_chosen(index);
+    }));
+    editor.on_crop_reset(on_window!(|state| {
+        state.crop_reset();
     }));
     editor.on_quality_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Monitor(MonitorMsg::QualityChanged(index)));
@@ -1785,6 +1968,99 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             if let (Ok(index), Ok(caret)) = (usize::try_from(row), usize::try_from(caret)) {
                 state.handle(Msg::Captions(M::ListKeyword { index, caret }));
             }
+        }));
+    }
+    {
+        use crate::panes::transcript::TranscriptMsg as M;
+        let page = app.global::<crate::ui::Transcript>();
+        page.on_shown(on_window!(|state, on: bool| {
+            state.handle(Msg::Transcript(M::Shown(on)));
+        }));
+        page.on_language_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::Transcript(M::LanguageChanged(index)));
+        }));
+        page.on_download(on_window!(|state| {
+            state.handle(Msg::Transcript(M::Download));
+        }));
+        page.on_listen(on_window!(|state| {
+            state.handle(Msg::Transcript(M::Listen));
+        }));
+        page.on_cancel(on_window!(|state| {
+            state.handle(Msg::Transcript(M::Cancel));
+        }));
+        page.on_shortest_changed(on_window!(|state, seconds: f32| {
+            state.handle(Msg::Transcript(M::ShortestChanged(f64::from(seconds))));
+        }));
+        page.on_find_pauses(on_window!(|state| {
+            state.handle(Msg::Transcript(M::FindPauses));
+        }));
+        page.on_cut_pauses(on_window!(|state| {
+            state.handle(Msg::Transcript(M::CutPauses));
+        }));
+        page.on_kind_toggled(on_window!(|state, kind: i32| {
+            if let Ok(kind) = usize::try_from(kind) {
+                state.handle(Msg::Transcript(M::KindToggled(kind)));
+            }
+        }));
+        page.on_cut_fillers(on_window!(|state| {
+            state.handle(Msg::Transcript(M::CutFillers));
+        }));
+        page.on_pressed(on_window!(|state, line: i32, word: i32, extend: bool| {
+            if let (Ok(line), Ok(word)) = (usize::try_from(line), usize::try_from(word)) {
+                state.handle(Msg::Transcript(M::Pressed { line, word, extend }));
+            }
+        }));
+        page.on_dragged(on_window!(|state, line: i32, word: i32| {
+            if let (Ok(line), Ok(word)) = (usize::try_from(line), usize::try_from(word)) {
+                state.handle(Msg::Transcript(M::Dragged { line, word }));
+            }
+        }));
+        page.on_select_all(on_window!(|state| {
+            state.handle(Msg::Transcript(M::SelectAll));
+        }));
+        page.on_select_none(on_window!(|state| {
+            state.handle(Msg::Transcript(M::SelectNone));
+        }));
+        page.on_cut_selected(on_window!(|state| {
+            state.handle(Msg::Transcript(M::CutSelected));
+        }));
+        page.on_short_length_changed(on_window!(|state, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                state.handle(Msg::Transcript(M::ShortLength(index)));
+            }
+        }));
+        page.on_short_frame_changed(on_window!(|state, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                state.handle(Msg::Transcript(M::ShortFrame(index)));
+            }
+        }));
+        page.on_short_captions_toggled(on_window!(|state| {
+            state.handle(Msg::Transcript(M::ShortCaptions));
+        }));
+        page.on_short_chosen(on_window!(|state, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                state.handle(Msg::Transcript(M::ShortChosen(index)));
+            }
+        }));
+        page.on_make_offered(on_window!(|state, index: i32| {
+            if let Ok(index) = usize::try_from(index) {
+                state.handle(Msg::Transcript(M::MakeOffered(index)));
+            }
+        }));
+        page.on_make_short(on_window!(|state| {
+            state.handle(Msg::Transcript(M::MakeShort));
+        }));
+        page.on_cancel_framing(on_window!(|state| {
+            state.handle(Msg::Transcript(M::CancelFraming));
+        }));
+        page.on_make_shorts(on_window!(|state| {
+            state.handle(Msg::Transcript(M::MakeShorts));
+        }));
+        page.on_find_edited(on_window!(|state, text: SharedString| {
+            state.handle(Msg::Transcript(M::Find(text.to_string())));
+        }));
+        page.on_find_next(on_window!(|state, forward: bool| {
+            state.handle(Msg::Transcript(M::FindNext(forward)));
         }));
     }
     app.global::<crate::ui::CaptionStyles>()
@@ -2009,13 +2285,25 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_media_context(on_window!(|state, row: i32| {
         state.menu_token += 1;
         state.menu_target = None;
-        state.menu_media = state
-            .media
-            .by_row(state.doc(), row)
-            .map(|card| card.id.clone());
+        state.menu_media = if row == 0 {
+            Some(String::new())
+        } else {
+            state.media.id_at(state.doc(), row)
+        };
     }));
     editor.on_menu_selected(on_window!(|state, action: SharedString| {
         if let Some(id) = state.menu_media.clone() {
+            match action.as_str() {
+                "import" => {
+                    pick_media();
+                    return;
+                }
+                "import-folder" => {
+                    pick_media_folder();
+                    return;
+                }
+                _ => {}
+            }
             state.media_action(&id, action.as_str());
             return;
         }
@@ -2047,6 +2335,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // A field that is done being typed into - Enter, Escape - releases the
     // focus the same way, rather than clearing it: a cleared focus is a
     // window where no key reaches anything. See Focus in util.slint.
+    // Published, since a release can land the drag's last move.
+    app.global::<crate::ui::Gesture>()
+        .on_held(on_window!(|state, on: bool| {
+            state.pointer_held(on);
+        }));
     app.global::<Focus>()
         .on_release(|| Shell::with(|_, app| app.invoke_blur()));
     editor.on_shortcut(move |action: SharedString| match action.as_str() {
@@ -2068,6 +2361,17 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // dispatching while a row holds the next key. True means the key
     // was used and the scope keeps it; false lets it go on up, to a
     // popup's Escape or to nothing at all.
+    editor.on_stage_hit(|x, y| {
+        let mut hit = false;
+        Shell::with(|shell, _| {
+            // Asked from inside a press the studio may be handling: no
+            // answer then is "no", and the press pans the view.
+            if let Ok(state) = shell.studio.try_borrow() {
+                hit = state.stage_hit_at(x, y);
+            }
+        });
+        hit
+    });
     editor.on_key_chord(move |text, shift, alt, control, meta, on_start| {
         let chord = keymap::chord(text.as_str(), shift, alt, control, meta);
         let mut handled = false;
@@ -2260,6 +2564,20 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.confirm = None;
     }));
 
+    // ── the account ──
+    app.on_account_sign_in(on_window!(|state| {
+        state.handle(Msg::Account(AccountMsg::SignIn));
+    }));
+    app.on_account_dismissed(on_window!(|state| {
+        state.handle(Msg::Account(AccountMsg::Dismiss));
+    }));
+    app.on_account_open_browser(on_window!(|state| {
+        state.handle(Msg::Account(AccountMsg::OpenBrowser));
+    }));
+    app.on_account_retry(on_window!(|state| {
+        state.handle(Msg::Account(AccountMsg::SignIn));
+    }));
+
     app.on_relink_all(on_window!(|state| {
         state.handle(Msg::Relink(RelinkMsg::RelinkAll));
     }));
@@ -2373,30 +2691,39 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             });
         }
     });
-    // The interface scale is the one appearance choice a property cannot
+    // The interface size is the one setting no property of the tree can
     // express: it is the window's scale factor. The window that is up is
     // rescaled in place to the display's own scale times the choice - the
     // same physical extent laid out again in logical pixels, so the
     // interface grows within the window rather than being clipped by it.
     // Nothing is rebuilt; the window keeps its size on screen. The row
-    // reads its value off the Theme global, so that is set here too.
-    // https://github.com/jub0t/Concat/issues/320
-    app.on_settings_scale_changed({
-        move |index| {
+    // shows the pick and the next launch opens at it. A size too big for
+    // this screen is drawn at the largest that fits, and says so.
+    app.on_settings_size_picked({
+        move |row| {
             Shell::with(|shell, app| {
-                let percent = prefs::Preferences::scale_at(usize::try_from(index).unwrap_or(0));
+                let percent = prefs::Preferences::scale_at(row);
                 match percent {
                     Some(percent) => log::info!("settings: Scale {percent}%"),
                     None => log::info!("settings: Scale System"),
                 }
-                {
-                    let mut studio = shell.studio.borrow_mut();
-                    studio.prefs.ui_scale = percent;
-                    studio.prefs.save(&studio.host.dirs);
-                }
-                app.global::<Theme>().set_ui_scale(index);
+                shell.studio.borrow_mut().remember_size(percent);
+                let shown = prefs::Preferences::scale_row(percent) as i32;
+                app.global::<Theme>().set_size_row(shown);
                 platform::set_ui_scale(percent);
                 platform::apply_ui_scale(app.window());
+                // The dropdown keeps the row it was clicked on, so the size
+                // actually drawn is said rather than shown.
+                if let (Some(picked), Some(drawn)) = (percent, platform::ui_scale_brought_down()) {
+                    shell.studio.borrow_mut().warn(&i18n::tf(
+                        "settings.scaleTooLarge",
+                        &[
+                            &panes::settings::scale_label(Some(picked)),
+                            &panes::settings::scale_label(drawn),
+                        ],
+                    ));
+                    shell.studio.borrow().publish(&app, &shell.models);
+                }
             });
         }
     });
@@ -2479,8 +2806,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_settings_playhead_step_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::PlayheadStepChanged(index)));
     }));
-    app.on_settings_proxies_changed(on_window!(|state, on: bool| {
-        state.handle(Msg::Settings(SettingsMsg::ProxiesChanged(on)));
+    app.on_settings_library_changed(on_window!(|state, on: bool| {
+        state.handle(Msg::Settings(SettingsMsg::LibraryChanged(on)));
     }));
     app.on_settings_remember_layout_changed(on_window!(|state, on: bool| {
         state.handle(Msg::Settings(SettingsMsg::RememberLayoutChanged(on)));
@@ -2662,11 +2989,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_captions_cancel(on_window!(|state| {
         state.handle(Msg::Captions(CaptionsMsg::Cancel));
     }));
-    app.on_captions_import_srt(on_window!(|state| {
-        state.handle(Msg::Captions(CaptionsMsg::ImportSrt));
+    app.on_captions_subtitles_in(on_window!(|state| {
+        state.handle(Msg::Captions(CaptionsMsg::SubtitlesIn));
     }));
-    app.on_captions_export_srt(on_window!(|state| {
-        state.handle(Msg::Captions(CaptionsMsg::ExportSrt));
+    app.on_captions_subtitles_out(on_window!(|state| {
+        state.handle(Msg::Captions(CaptionsMsg::SubtitlesOut));
     }));
     // The same answers from the library's Captions page, on a desk.
     editor.on_captions_shown(on_window!(|state, shown: bool| {
@@ -2696,11 +3023,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_captions_cancel(on_window!(|state| {
         state.handle(Msg::Captions(CaptionsMsg::Cancel));
     }));
-    editor.on_captions_import_srt(on_window!(|state| {
-        state.handle(Msg::Captions(CaptionsMsg::ImportSrt));
+    editor.on_captions_subtitles_in(on_window!(|state| {
+        state.handle(Msg::Captions(CaptionsMsg::SubtitlesIn));
     }));
-    editor.on_captions_export_srt(on_window!(|state| {
-        state.handle(Msg::Captions(CaptionsMsg::ExportSrt));
+    editor.on_captions_subtitles_out(on_window!(|state| {
+        state.handle(Msg::Captions(CaptionsMsg::SubtitlesOut));
     }));
     app.global::<Speech>().on_closed(on_window!(|state| {
         state.handle(Msg::Speech(SpeechMsg::Close));
@@ -2783,17 +3110,16 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                                 studio.handle(Msg::Media(MediaMsg::Import(paths)))
                             },
                         ),
+                        "import-folder" => pick_media_folder(),
                         "export" => state.handle(Msg::Export(ExportMsg::Open)),
                         "template" => state.save_template(),
                         "speech" => state.handle(Msg::Speech(SpeechMsg::Open)),
                         "clear-cache" => state.clear_project_cache(),
                         "settings" => state.handle(Msg::Settings(SettingsMsg::Open)),
-                        "close-project" => {
-                            // Back to the launch screen, not out of the
-                            // app: a failed save keeps the project open and
-                            // the notice below lands it on screen.
-                            let _ = state.close_project();
-                        }
+                        "account-profile" => state.handle(Msg::Account(AccountMsg::OpenProfile)),
+                        "account-studio" => state.handle(Msg::Account(AccountMsg::OpenStudio)),
+                        "account-settings" => state.handle(Msg::Account(AccountMsg::OpenSettings)),
+                        "account-sign-out" => state.handle(Msg::Account(AccountMsg::SignOut)),
                         "undo" => state.undo(),
                         "redo" => state.redo(),
                         "snap" => state.handle(Msg::Timeline(TimelineMsg::SnapToggled)),
@@ -2849,29 +3175,24 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
                             state.split_at(at, true);
                         }
                         "save" => state.save(true),
+                        // Back to the launch screen once saved. A save that
+                        // fails says so in its own notice and keeps the
+                        // project open; there is no window to quit.
+                        "close-project" => {
+                            let _ = state.close_project();
+                        }
                         _ => {}
                     }
                 }
                 if action == "close-window" {
                     closing("by Close Window");
-                    shell.studio.borrow_mut().save_layout(app.window());
-                    let outcome = close_window(
-                        || shell.studio.borrow_mut().close_project(),
-                        || {
-                            app.window().hide().ok();
-                            slint::quit_event_loop().ok();
-                        },
-                    );
-                    if let Err(error) = outcome {
-                        // Unsaved work is worth more than the window: the
-                        // project stays open and the reason is shown.
-                        log::debug!("close: not closing, project could not be saved: {error}");
-                        shell.studio.borrow_mut().offer_quit_without_saving(error);
-                        shell.studio.borrow_mut().refresh_art();
-                        shell.studio.borrow().publish(&app, &shell.models);
-                        return;
+                    let closed = close_or_offer(shell, &app, || {
+                        app.window().hide().ok();
+                        slint::quit_event_loop().ok();
+                    });
+                    if closed {
+                        log::debug!("close: quit_event_loop called (menu)");
                     }
-                    log::debug!("close: quit_event_loop called (menu)");
                     return;
                 }
                 // After any row, not the preview's alone: closing the
@@ -2915,6 +3236,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             .and_then(|seat| seat.parse().ok())
             .unwrap_or(-1)
     });
+    app.global::<Payload>().on_media_row(|text| {
+        text.strip_prefix("media:")
+            .and_then(|row| row.parse().ok())
+            .unwrap_or(0)
+    });
     app.global::<Payload>().on_tab_index(|text| {
         text.strip_prefix("tab:")
             .and_then(|rest| rest.split(':').next())
@@ -2930,6 +3256,29 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             let mut result = slint::Image::default();
             Shell::with(|shell, app| {
                 let theme = app.global::<Theme>();
+                // A folder is drawn each time it is asked for: its name can
+                // change, and its payload does not.
+                {
+                    let studio = shell.studio.borrow();
+                    let row = payload
+                        .strip_prefix("media:")
+                        .and_then(|row| row.parse().ok());
+                    let folder = row.and_then(|row| studio.media.folder_at(studio.doc(), row));
+                    if let Some(held) = folder.and_then(|id| studio.doc().folders.get(id)) {
+                        let chip = chips::drag_chip_svg(
+                            chips::pane_glyph("folder"),
+                            &held.name,
+                            "",
+                            theme.get_accent(),
+                            theme.get_field(),
+                            theme.get_raised(),
+                            theme.get_fg(),
+                        );
+                        result =
+                            slint::Image::load_from_svg_data(chip.as_bytes()).unwrap_or_default();
+                        return;
+                    }
+                }
                 let key = format!("{}{payload}", if theme.get_dark() { 'd' } else { 'l' });
                 if let Some(chip) = chips.borrow().get(&key) {
                     result = chip.clone();
@@ -3118,23 +3467,6 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // Every stall of the window's thread, in the log; see the function.
     let _window_watch = watch_window_thread();
 
-    // The bin's "Preparing" while scrub copies are written: its cards
-    // redrawn twice a second as long as any copy is under way, and once
-    // more after the last, so the words go when the copy is there.
-    let preparing = slint::Timer::default();
-    let was_preparing = std::cell::Cell::new(false);
-    preparing.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(500),
-        move || {
-            let now = concat_host::proxy::any_preparing();
-            let before = was_preparing.replace(now);
-            if now || before {
-                Shell::with(|shell, _| shell.studio.borrow().publish_bin(&shell.models));
-            }
-        },
-    );
-
     let reader_sweep = slint::Timer::default();
     let quiet = std::cell::Cell::new((u64::MAX, false));
     let pressure = std::cell::Cell::new(concat_render::memory::pressure());
@@ -3204,7 +3536,7 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         }
         leave(1);
     }
-    stop_exports();
+    halt_exports();
     drop(startup_mark);
     leave(0);
 }
@@ -3308,55 +3640,78 @@ pub(crate) fn add_pane(state: &mut Studio, kind: PaneKind) {
     state.dock.split_leaf(&path, kind, side);
 }
 
-/// How long a quit waits for an export it cancelled to stop.
-const EXPORT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long quitting waits, in all, for what would outlive the window to
+/// stop: the API's server with its callers' jobs, and the export running,
+/// at its next frame. A render that stops takes its half-written files
+/// with it; one still going after this is left to the process's end.
+const EXPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Ends what is still rendering before the process goes, so a quit in the
-/// middle of an export leaves no half-written `.{name}.concat-*` file
-/// beside the output: the window's export is cancelled, and the API's
-/// server is stopped - its jobs cancelled, the caller of each told
-/// `export.failed`, the callers hung up (#431). A render stops at its next
-/// frame and removes its files on the way out; one that does not stop
-/// within [`EXPORT_PATIENCE`] does not keep the quit from quitting.
-fn stop_exports() {
+/// How often quitting looks whether the export has stopped.
+const EXPORT_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Ends what would outlive the window, before the process goes: the API's
+/// server, its callers told how the jobs it cancelled ended, and the
+/// export running, asked to stop at its next frame. Waits at most
+/// [`EXPORT_GRACE`] in all, then lets the process go whatever is left.
+///
+/// Called once the loop has ended, and from the loop-end hook where the
+/// loop never returns; both may come in one quit. The second finds nothing
+/// to do and returns at once: the first took the server out of the
+/// window's state, and the export is over or given up on.
+fn halt_exports() {
     let mut held = None;
     Shell::with(|shell, _| {
-        let mut studio = shell.studio.borrow_mut();
-        // Before the server stops, so a request of its waiting on this
-        // thread lets go rather than holding the stop up.
-        live::shut(&studio.host.live_door);
-        held = Some((studio.host.exporter.clone(), studio.host.server.take()));
+        if let Ok(mut studio) = shell.studio.try_borrow_mut() {
+            // Before the server stops, so a request of its waiting on this
+            // thread lets go rather than holding the stop up.
+            live::shut(&studio.host.live_door);
+            held = Some((studio.host.server.take(), studio.host.exporter.clone()));
+        }
     });
-    let Some((exporter, server)) = held else {
-        return;
-    };
-    if !exporter.is_busy() && server.is_none() {
-        return;
+    if let Some((server, exporter)) = held {
+        wind_down(server, &exporter, EXPORT_GRACE);
     }
-    let until = std::time::Instant::now() + EXPORT_PATIENCE;
-    // The server first: it cancels its own jobs, so each ends as a cancel
-    // its caller can tell apart from a failure.
+}
+
+/// [`halt_exports`] with what it took from the window: `server` stopped and
+/// `exporter`'s export cancelled, within `patience` together. Whether the
+/// export slot was free by the end.
+fn wind_down(
+    server: Option<concat_server::Server>,
+    exporter: &concat_host::export::Exporter,
+    patience: std::time::Duration,
+) -> bool {
+    // A quit with nothing running is never held up, not even to look.
+    if server.is_none() && !exporter.is_busy() {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + patience;
     if let Some(server) = server {
+        // First, so an export of the API's ends as its caller's job,
+        // cancelled - not as the window's, failed - and that is on the
+        // wire before the process goes.
         log::debug!("close: stopping the API's server");
-        let (stopped, wait) = std::sync::mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("concat server stop".to_owned())
-            .spawn(move || {
-                server.stop();
-                let _ = stopped.send(());
-            });
-        let _ = wait.recv_timeout(EXPORT_PATIENCE);
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !server.stop_within(left) {
+            log::warn!(
+                "close: the API's server had not wound down after {}; whoever was still connected was hung up on regardless",
+                concat_log::span(patience)
+            );
+        }
     }
+    // The window's own export, or one of the API's still going.
     exporter.cancel();
-    while exporter.is_busy() && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    while exporter.is_busy() && std::time::Instant::now() < deadline {
+        std::thread::sleep(EXPORT_LOOK);
     }
     if exporter.is_busy() {
         log::warn!(
             "close: wanted the export stopped before quitting, but it ran on past {}; Concat quits anyway",
-            concat_log::span(EXPORT_PATIENCE)
+            concat_log::span(EXPORT_GRACE)
         );
+        return false;
     }
+    true
 }
 
 /// Safe start: whether this launch draws on the software rasteriser
@@ -3375,21 +3730,38 @@ fn stop_exports() {
 /// Task Manager kill or a crash an update fixed left fast machines drawing
 /// every hover on it (#476). Settings > General's GPU switch goes back
 /// sooner. On Windows and Linux, which have a software rasteriser to draw
-/// on. A Mac draws the window on Skia's own
-/// rasteriser and keeps the compositor on Metal: an Iris Pro or a patched
-/// Radeon whose Metal compiler failed as the device opened never showed a
-/// window at all (#600, #423).
-fn safe_start() -> (Option<concat_host::jobs::Tripwire>, bool) {
+/// on. A Mac has none: there the window draws on Skia's own rasteriser and
+/// the compositor on the CPU, with no Metal device at all - an Iris Pro or
+/// a patched Radeon whose Metal compiler failed as the device opened never
+/// showed a window (#600, #423), and a Radeon that never finished a frame
+/// froze the machine on every start while the compositor stayed on Metal
+/// (#994).
+///
+/// A frame a GPU never finished, on an earlier run, keeps the launch in
+/// software the same way, on every build, until the person turns Hardware
+/// acceleration back on: see `concat_host::gpu_hang`.
+fn safe_start() -> (Option<concat_host::jobs::Tripwire>, SafeStart) {
     if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
-        return (None, false);
+        return (None, SafeStart::No);
     }
     let Ok(dirs) = concat_host::AppDirs::locate() else {
-        return (None, false);
+        return (None, SafeStart::No);
     };
     let mark = dirs.data.join("startup");
     let mut preferences = prefs::Preferences::load(&dirs);
     let died = concat_host::jobs::Tripwire::tripped(&mark);
-    let changed = preferences.settle_start(died, &concat_host::machine::build());
+    let mut changed = preferences.settle_start(died, &concat_host::machine::build());
+    // A frame a GPU never finished since the last start, or a run that
+    // ended waiting for one: the machine froze, or nearly. Kept off for
+    // everything until the person turns the GPU back on (#994).
+    let hung = concat_host::gpu_hang::take_last(&dirs);
+    if let Some(card) = hung.clone() {
+        log::warn!(
+            "start: {card} did not finish a frame last time; Concat keeps off the GPU and draws in software until Hardware acceleration is turned back on"
+        );
+        preferences.gpu_hung = Some(card);
+        changed = true;
+    }
     if changed {
         preferences.save(&dirs);
     }
@@ -3411,12 +3783,17 @@ fn safe_start() -> (Option<concat_host::jobs::Tripwire>, bool) {
                 );
             }
         }
+        Err(_) if preferences.gpu_hung.is_some() => {
+            log::info!(
+                "start: {how} · {} did not finish a frame on an earlier run",
+                preferences.gpu_hung.as_deref().unwrap_or_default()
+            );
+        }
         // The setting does not record who turned it off: the switch in
-        // Settings, `--software`, or Concat 0.2.8, which turned it off for
-        // good after any start that failed. So the line says all three.
+        // Settings, or an earlier build's `--software`. So the line says both.
         Err(_) if preferences.software_gpu => {
             log::info!(
-                "start: {how} · the setting that draws on the GPU is off (turned off in Settings, by --software, or by Concat 0.2.8 after a start that failed)"
+                "start: {how} · the setting that draws on the GPU is off (turned off in Settings, or by --software in an earlier build)"
             );
         }
         // The launch that set it has said so in `settle_start` already.
@@ -3428,19 +3805,50 @@ fn safe_start() -> (Option<concat_host::jobs::Tripwire>, bool) {
     if preferences.draws_in_software() && std::env::var_os("CONCAT_GPU").is_none() {
         // SAFETY: on a desk the process is single-threaded here, as for the
         // scale above.
-        unsafe { std::env::set_var("CONCAT_GPU", "software") };
+        unsafe { concat_host::updates::draw_in_software() };
     }
-    // Said on every launch it holds, not only the first: the person on
-    // the CPU is the one who wants to know why the window is slow.
-    let safe = preferences.software_after_crash.is_some() && !preferences.software_gpu;
+    // A crash while starting is said on every launch it holds, not only
+    // the first: the person on the CPU is the one who wants to know why
+    // the window is slow, and it ends with the next update. A card that
+    // hung is said once, on the launch that keeps off it: it holds until
+    // the person turns the GPU back on, and Settings shows it off.
+    let safe = if preferences.software_gpu {
+        SafeStart::Chosen
+    } else if hung.is_some() {
+        SafeStart::Hung
+    } else if preferences.gpu_hung.is_some() {
+        SafeStart::No
+    } else if preferences.software_after_crash.is_some() {
+        SafeStart::Crashed
+    } else {
+        SafeStart::No
+    };
     (Some(concat_host::jobs::Tripwire::arm(&mark)), safe)
 }
 
-/// `concat --software`: Settings > General's GPU switch turned off before
-/// the window opens, so this launch and every one after it draws in
-/// software - the way into a window that a driver draws as coloured
-/// squares, where the switch itself cannot be seen. The switch turns it
-/// back on. Nothing where [`safe_start`] has no software rasteriser.
+/// Why a launch draws in software by itself, for the notice that says so
+/// once as the window opens; see [`safe_start`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SafeStart {
+    /// Nothing to say: it draws as the person chose, or as it was said
+    /// before.
+    No,
+    /// The GPU switch in Settings is off. Said on every launch: it makes
+    /// everything slower and hotter, and people had it off for months
+    /// without knowing.
+    Chosen,
+    /// The last launch of this build closed while starting.
+    Crashed,
+    /// A frame a GPU never finished, on the run before.
+    Hung,
+}
+
+/// `concat --software`: this launch, and only this one, draws in software -
+/// the way into a window that a driver draws as coloured squares, where
+/// Settings > General's GPU switch cannot be seen. Nothing is saved: it once
+/// turned the switch off for good, and a person who had tried it on one bad
+/// day drew on the CPU from then on. Nothing where [`safe_start`] has no
+/// software rasteriser.
 pub fn draw_in_software() {
     if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         log::warn!(
@@ -3448,15 +3856,8 @@ pub fn draw_in_software() {
         );
         return;
     }
-    let Ok(dirs) = concat_host::AppDirs::locate() else {
-        return;
-    };
-    let mut preferences = prefs::Preferences::load(&dirs);
-    if !preferences.software_gpu {
-        log::warn!("start: drawing in software from now on, as --software asks");
-        preferences.software_gpu = true;
-        preferences.save(&dirs);
-    }
+    // SAFETY: `main` calls this before anything has started a thread.
+    unsafe { concat_host::updates::draw_in_software() };
 }
 
 /// Ends the process with `code`, the log flushed first, and the threads
@@ -3498,10 +3899,10 @@ fn leave(code: i32) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMPORT_MEDIA_EXTENSIONS, close_window};
     use std::cell::{Cell, RefCell};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
+    use super::{CLOSING, IMPORT_MEDIA_EXTENSIONS, close_window};
     use concat_doc::commands::Command;
     use concat_host::session::PendingSave;
     use concat_host::{Session, projects};
@@ -3514,55 +3915,51 @@ mod tests {
         assert!(IMPORT_MEDIA_EXTENSIONS.contains(&"m2ts"));
     }
 
-    /// A scratch folder that removes itself when the test ends, pass, fail or
-    /// panic. Its name carries the process id and the thread's so two tests
-    /// running at once never share one, and it sits under `temp_dir`, which
-    /// the isolated run points into the approved directory.
-    struct Scratch(std::path::PathBuf);
+    /// A folder of one test's own under the temporary folder, removed when
+    /// the test ends however it ends.
+    struct Place(PathBuf);
 
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "concat-close-{tag}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
+    impl Place {
+        fn new(tag: &str) -> Place {
+            let path =
+                std::env::temp_dir().join(format!("concat-window-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("a scratch folder");
-            Self(path)
+            Place(path)
         }
 
-        fn location(&self) -> String {
-            self.0.to_string_lossy().into_owned()
+        /// A new project in it called `name`, open as a session.
+        fn project(&self, name: &str) -> (projects::ProjectInfo, Session) {
+            let info = projects::create(
+                &self.0.to_string_lossy(),
+                name,
+                1920,
+                1080,
+                30,
+                1,
+                [0, 0, 0, 255],
+            )
+            .expect("creates");
+            let session = Session::open_info(&info).expect("opens");
+            (info, session)
         }
     }
 
-    impl Drop for Scratch {
+    impl Drop for Place {
         fn drop(&mut self) {
-            // Best effort: a leftover scratch must not fail a run that its
-            // test already decided.
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    /// Saves the session the slot holds and, only when the write lands, lets
-    /// it go - the contract `Studio::close_project` keeps for every way out.
-    /// The write is `concat_host`'s own, so nothing here fabricates a
-    /// failure or a success.
-    fn save_then_release(slot: &RefCell<Option<Session>>) -> Result<(), String> {
-        let mut slot = slot.borrow_mut();
-        let result = match slot.as_mut() {
-            Some(session) => session.save(None),
-            None => Ok(()),
-        };
-        if result.is_ok() {
-            *slot = None;
-        }
-        result
+    /// How many lanes the timeline showing has.
+    fn lanes(session: &Session) -> usize {
+        crate::doc_view::lanes(&session.document()).len()
     }
 
-    fn tracks(session: &Session) -> usize {
-        crate::doc_view::lanes(&session.document()).len()
+    fn add_lane(session: &mut Session) {
+        session
+            .apply(&Command::AddTrack { bottom: false })
+            .expect("adds a lane");
     }
 
     /// Writes a captured save as the session's own save does, and says
@@ -3578,156 +3975,207 @@ mod tests {
         )
     }
 
-    /// The regression this gate exists for, over a real project on disk: a
-    /// close used to hide the window and quit whatever the save did. The
-    /// write here is `concat_host`'s own - a real [`Session`] saving its
-    /// document and its manifest - and it is made to fail by a file standing
-    /// where the project folder must be, a block at the destination itself,
-    /// so the failure holds whatever the save calls its temporary files. A
-    /// failed write must leave the session open, keep the edit it holds and
-    /// never leave; the retry, unblocked, must land the edit and then leave.
-    ///
-    /// The gate is what is under test, not a Slint handler: there is no
-    /// window, no event loop and no `Studio` here, only the real session and
-    /// the real filesystem.
+    /// Saves the session in `slot` and lets it go only once that landed,
+    /// as closing a project does.
+    fn save_then_let_go(slot: &RefCell<Option<Session>>) -> Result<(), String> {
+        let mut held = slot.borrow_mut();
+        if let Some(session) = held.as_mut() {
+            session.save(None)?;
+        }
+        *held = None;
+        Ok(())
+    }
+
+    /// The manifest cannot be replaced - a folder stands where it goes - so
+    /// the close's save fails: nothing leaves, and the session is kept with
+    /// its edit and the history behind it. Once the way is clear, the next
+    /// close lands the edit and leaves.
     #[test]
-    fn a_failed_save_keeps_the_real_session_and_its_edit() {
-        let scratch = Scratch::new("session");
-        let info = projects::create(
-            &scratch.location(),
-            "Closing",
-            1920,
-            1080,
-            30,
-            1,
-            [0, 0, 0, 255],
-        )
-        .expect("creates the project");
-        let root = Path::new(&info.path).to_path_buf();
+    fn a_close_whose_save_fails_keeps_the_session_and_its_edit() {
+        let place = Place::new("kept");
+        let (info, mut session) = place.project("Kept");
+        session.save(None).expect("a first save");
+        add_lane(&mut session);
+        let edited = lanes(&session);
 
-        // A real session, saved once; then an edit that lives in memory
-        // only, so the disk holds the project without it.
-        let mut session = Session::open_info(&info).expect("opens the session");
-        let unedited = tracks(&session);
-        session.save(None).expect("the baseline write lands");
-        session
-            .apply(&Command::AddTrack { bottom: false })
-            .expect("adds a track");
-        let edited = tracks(&session);
-        assert_eq!(edited, unedited + 1, "the edit really changed the project");
-
-        // Block the destination: the project folder is moved aside and a
-        // file stands where it was. The save can neither make the folder nor
-        // write the document or the manifest inside it, so it fails for real
-        // and leaves nothing half-written.
-        let aside = scratch.0.join("Closing aside");
-        std::fs::rename(&root, &aside).expect("moves the folder aside");
-        std::fs::write(&root, b"in the way").expect("blocks the project folder");
+        let manifest = Path::new(&info.path).join("concat.json");
+        std::fs::remove_file(&manifest).expect("the manifest goes");
+        std::fs::create_dir(&manifest).expect("a folder in its place");
+        std::fs::write(manifest.join("keep"), b"mine").expect("something in it");
 
         let slot = RefCell::new(Some(session));
         let left = Cell::new(false);
-        let outcome = close_window(|| save_then_release(&slot), || left.set(true));
-
-        let failed_at = root.display().to_string();
-        assert!(outcome.is_err(), "a blocked write is a failure");
-        assert!(
-            outcome.as_ref().unwrap_err().contains(failed_at.as_str()),
-            "the failure is the real one from the blocked destination: {outcome:?}"
-        );
-        assert_eq!(
-            std::fs::read(&root).expect("reads the block"),
-            b"in the way",
-            "the block is untouched, nothing landed"
-        );
+        let error = close_window(|| save_then_let_go(&slot), || left.set(true))
+            .expect_err("the save could not land");
+        assert!(error.contains("concat.json"), "{error}");
+        assert!(!left.get(), "nothing left");
         {
             let held = slot.borrow();
-            let session = held.as_ref().expect("the session is kept");
-            assert_eq!(
-                tracks(session),
-                edited,
-                "the kept session still holds the edit"
-            );
+            let session = held.as_ref().expect("the session is still held");
+            assert_eq!(lanes(session), edited, "with its edit");
+            assert!(session.can_undo(), "and the history behind it");
         }
-        assert!(!left.get(), "nothing leaves on a failed save");
+        assert_eq!(std::fs::read(manifest.join("keep")).expect("kept"), b"mine");
 
-        // The folder comes back as the baseline save left it.
-        std::fs::remove_file(&root).expect("clears the block");
-        std::fs::rename(&aside, &root).expect("restores the folder");
-        let reopened = Session::open_info(&info).expect("reopens the old document");
+        std::fs::remove_dir_all(&manifest).expect("the way is clear");
         assert_eq!(
-            tracks(&reopened),
-            unedited,
-            "the failed write saved nothing over the old one"
+            close_window(|| save_then_let_go(&slot), || left.set(true)),
+            Ok(())
         );
-        drop(reopened);
-
-        // The retry, unblocked: the same gate, now landing. Only a landed
-        // save lets the session go and leaves, and the edit is on disk for
-        // the next open.
-        let outcome = close_window(|| save_then_release(&slot), || left.set(true));
-        assert!(outcome.is_ok(), "the retry lands: {outcome:?}");
-        assert!(slot.borrow().is_none(), "a landed save lets the session go");
-        assert!(left.get(), "and only then leaves");
-        let reopened = Session::open_info(&info).expect("reopens the saved project");
-        assert_eq!(
-            tracks(&reopened),
-            edited,
-            "the edit is on disk after the retry"
-        );
-    }
-
-    /// Exercise the capture-before-dispatch contract with real session
-    /// snapshots: a queued autosave must not replace the newer close save,
-    /// even if its worker only starts writing after close has succeeded.
-    #[test]
-    fn a_delayed_autosave_cannot_replace_the_close_snapshot() {
-        let scratch = Scratch::new("ordered-close");
-        let info = projects::create(
-            &scratch.location(),
-            "Ordered",
-            1920,
-            1080,
-            30,
-            1,
-            [0, 0, 0, 255],
-        )
-        .expect("creates the project");
-        let mut session = Session::open_info(&info).expect("opens the session");
-        let old = session.prepare_save(None);
-        session
-            .apply(&Command::AddTrack { bottom: false })
-            .expect("adds the unsaved track");
-        let edited = tracks(&session);
-        let new = session.prepare_save(None);
-
-        let (release, delayed) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            delayed.recv().expect("releases the delayed autosave");
-            write(&old)
-        });
-        let left = Cell::new(false);
-        let outcome = close_window(|| write(&new).map(|_| ()), || left.set(true));
-        // Always release and join the worker before asserting, including
-        // when the close write unexpectedly fails.
-        release.send(()).expect("releases the worker");
-        let late = worker.join().expect("the worker completes");
-        assert!(outcome.is_ok(), "the close save succeeds: {outcome:?}");
         assert!(left.get());
-        assert_eq!(late, Ok(projects::Saved::Superseded));
-        let reopened = Session::open_info(&info).expect("reopens the latest snapshot");
-        assert_eq!(tracks(&reopened), edited, "the last edit survives close");
+        assert!(slot.borrow().is_none(), "let go once saved");
+        assert!(manifest.is_file(), "the manifest is back");
+        let reopened = Session::open_info(&info).expect("reopens");
+        assert_eq!(lanes(&reopened), edited);
     }
 
-    /// The version switch schedules its relaunch inside the leave, so a
-    /// failed save starts no replacement build over the running one.
+    /// An autosave captured before the close, still waiting when the close
+    /// has written, is passed over: what the close saved stays.
     #[test]
-    fn a_failed_save_does_not_schedule_the_relaunch() {
-        let relaunched = Cell::new(false);
-        let outcome = close_window(
-            || Err("could not write the project".to_owned()),
-            || relaunched.set(true),
+    fn an_autosave_captured_before_the_close_never_lands_after_it() {
+        let place = Place::new("ordered");
+        let (info, mut session) = place.project("Ordered");
+        let autosave = session.prepare_save(None);
+        add_lane(&mut session);
+        let edited = lanes(&session);
+        let closing = session.prepare_save(None);
+
+        let left = Cell::new(false);
+        assert_eq!(
+            close_window(|| write(&closing).map(|_| ()), || left.set(true)),
+            Ok(())
         );
-        assert!(outcome.is_err());
-        assert!(!relaunched.get(), "nothing is relaunched on a failed save");
+        assert!(left.get());
+        assert_eq!(write(&autosave), Ok(projects::Saved::Superseded));
+        drop(session);
+        let reopened = Session::open_info(&info).expect("reopens");
+        assert_eq!(lanes(&reopened), edited, "the close's edit is on the disk");
+    }
+
+    /// A version switch or a restart starts the next Concat in the way out:
+    /// with the project folder gone from under it the save fails, the next
+    /// run never starts, and the next way out says itself again. With the
+    /// folder back, the same close saves and starts it.
+    #[test]
+    fn a_relaunch_handed_to_a_close_that_cannot_save_never_starts() {
+        let place = Place::new("relaunch");
+        let (info, mut session) = place.project("Relaunch");
+        add_lane(&mut session);
+        let edited = lanes(&session);
+
+        let root = PathBuf::from(&info.path);
+        let aside = place.0.join("Relaunch aside");
+        std::fs::rename(&root, &aside).expect("moves the folder aside");
+        std::fs::write(&root, b"in the way").expect("a file where the folder was");
+
+        let started = Cell::new(0);
+        super::closing("for a test's relaunch");
+        let outcome = close_window(|| session.save(None), || started.set(started.get() + 1));
+        assert!(outcome.is_err(), "the save could not land");
+        assert_eq!(started.get(), 0, "no second run over this one");
+        assert!(
+            !CLOSING.load(std::sync::atomic::Ordering::Relaxed),
+            "the closing word is taken back"
+        );
+        assert_eq!(std::fs::read(&root).expect("untouched"), b"in the way");
+
+        std::fs::remove_file(&root).expect("the file goes");
+        std::fs::rename(&aside, &root).expect("the folder is back");
+        assert_eq!(
+            close_window(|| session.save(None), || started.set(started.get() + 1)),
+            Ok(())
+        );
+        assert_eq!(started.get(), 1, "started once, after the save");
+        drop(session);
+        let reopened = Session::open_info(&info).expect("reopens");
+        assert_eq!(lanes(&reopened), edited);
+    }
+
+    /// Quitting's wait for what would outlive the window, without one.
+    mod quitting {
+        use std::time::{Duration, Instant};
+
+        use concat_host::export::Exporter;
+
+        use super::Place;
+        use crate::wind_down;
+
+        #[test]
+        fn with_nothing_running_a_quit_returns_at_once() {
+            let started = Instant::now();
+            assert!(wind_down(None, &Exporter::new(), Duration::from_secs(10)));
+            assert!(started.elapsed() < Duration::from_millis(50));
+        }
+
+        #[test]
+        fn a_running_export_is_cancelled_and_waited_for_until_it_stops() {
+            let exporter = Exporter::new();
+            let job = exporter.begin().expect("the slot");
+            // A render that stops at its next frame, a moment after it is
+            // asked.
+            let render = std::thread::spawn(move || {
+                while !job.cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                drop(job);
+            });
+            let started = Instant::now();
+            assert!(wind_down(None, &exporter, Duration::from_secs(10)));
+            let took = started.elapsed();
+            assert!(
+                took >= Duration::from_millis(100) && took < Duration::from_secs(2),
+                "{took:?}"
+            );
+            assert!(!exporter.is_busy());
+            render.join().expect("the render");
+        }
+
+        #[test]
+        fn an_export_that_will_not_stop_is_given_up_on_after_the_patience() {
+            let exporter = Exporter::new();
+            let job = exporter.begin().expect("the slot");
+            let patience = Duration::from_millis(300);
+            let started = Instant::now();
+            assert!(!wind_down(None, &exporter, patience));
+            let took = started.elapsed();
+            assert!(
+                took >= patience && took < patience + Duration::from_secs(1),
+                "{took:?}"
+            );
+            assert!(job.cancelled(), "asked to stop");
+            assert!(exporter.is_busy(), "and still running");
+            drop(job);
+        }
+
+        #[test]
+        fn a_second_quit_finds_nothing_left_to_do() {
+            let place = Place::new("quit-twice");
+            let dirs = concat_host::AppDirs {
+                config: place.0.join("config"),
+                data: place.0.join("data"),
+            };
+            let config = concat_server::Config {
+                json: Some("127.0.0.1:0".parse().expect("an address")),
+                roots: vec![place.0.clone()],
+                ..concat_server::Config::default()
+            };
+            let server = concat_server::Server::start(config, move |events| {
+                Ok(concat_api::Api::with_dirs(dirs, events))
+            })
+            .expect("starts");
+            let address = server.json_addr().expect("listening");
+            let exporter = Exporter::new();
+            // Where the window keeps it, and the first quit takes it from.
+            let mut held = Some(server);
+            assert!(wind_down(held.take(), &exporter, Duration::from_secs(10)));
+            assert!(
+                std::net::TcpListener::bind(address).is_ok(),
+                "the server stopped"
+            );
+            let started = Instant::now();
+            assert!(wind_down(held.take(), &exporter, Duration::from_secs(10)));
+            assert!(started.elapsed() < Duration::from_millis(50));
+        }
     }
 }

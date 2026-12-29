@@ -358,6 +358,7 @@ impl Painter {
             max_width: 0.0,
             max_height: 0.0,
             runs: Vec::new(),
+            finish: None,
         };
         let fonts = concat_text::Fonts::new();
         let rendered = concat_text::render_frame(&fonts, &style, width, height)
@@ -424,10 +425,17 @@ pub fn draw_all(
     // safe start, or the machine without a driver, which starts as one:
     // the cards would be left undrawn on it anyway, so no whole device is
     // opened only to learn that and be thrown away.
+    // On a Mac asked to draw in software there is no adapter to ask at
+    // all, and none is opened: a card was the first frame a Radeon never
+    // finished, and it froze the machine on every start (#994).
     let required = std::env::var_os("CONCAT_REQUIRE_GPU").is_some();
     if compositor.is_none() && !required && WgpuCompositor::rungs().iter().all(|rung| rung.software)
     {
-        log::warn!("cards: a software adapter only; the cards are left undrawn");
+        if concat_render::gpu::software_asked() {
+            log::warn!("cards: drawing in software, as asked; the cards are left undrawn");
+        } else {
+            log::warn!("cards: a software adapter only; the cards are left undrawn");
+        }
         report(Vec::new(), true);
         return;
     }

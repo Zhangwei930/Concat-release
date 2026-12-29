@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::applied::{AppliedFilter, ParamKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::expr::{Expr, Value};
@@ -38,6 +38,62 @@ struct Chain {
 /// look is applied, as a percent. Absent means all of it.
 pub const INTENSITY: &str = "intensity";
 
+/// What an install left out, by where it came from: the user is told of
+/// their own packages that would not load, and the library's are the
+/// app's to put right.
+#[derive(Debug, Default)]
+pub struct Refused {
+    /// From the user's folder.
+    pub imported: Vec<Error>,
+    /// From the library's.
+    pub library: Vec<Error>,
+    /// The ids left out for being recalled, wherever their copy was.
+    pub recalled: Vec<String>,
+}
+
+/// Where an install reads packages from, beside the built-ins.
+#[derive(Clone, Copy, Debug)]
+pub struct Sources<'a> {
+    /// The user's own packages, a folder each. They come first: nothing
+    /// takes their place.
+    pub own: &'a Path,
+    /// The library's packages, fetched and kept by the app: see
+    /// [`Catalogue::load_library`].
+    pub library: &'a Path,
+    /// The copies a project keeps of the packages it uses, so that it
+    /// opens with them on a computer that lacks them: see
+    /// [`Catalogue::load_carried`]. None with no project open.
+    pub carried: Option<&'a Path>,
+    /// What the library has taken back, wherever its copy came from.
+    pub recalled: &'a [Recall],
+}
+
+/// A package the library has taken back: one that must not be offered or
+/// drawn, whether the copy in hand shipped with the app or came from the
+/// library. The user's own packages are theirs, and no recall names them.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Recall {
+    /// The package's id.
+    pub id: String,
+    /// The one version taken back; every version when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+}
+
+impl Recall {
+    /// Whether this takes back the package `id` at `version`.
+    pub fn names(&self, id: &str, version: u32) -> bool {
+        self.id == id && self.version.is_none_or(|recalled| recalled == version)
+    }
+}
+
+impl Refused {
+    /// Every package left out, the user's first.
+    pub fn all(&self) -> impl Iterator<Item = &Error> {
+        self.imported.iter().chain(&self.library)
+    }
+}
+
 /// One effect, ready to use.
 #[derive(Clone, Debug)]
 pub struct Package {
@@ -57,6 +113,13 @@ pub struct Package {
     pub probes: Vec<Probe>,
     /// The folder the package was loaded from; None for a built-in.
     pub folder: Option<std::path::PathBuf>,
+    /// Whether that folder is one the app keeps itself - the library's,
+    /// or a project's copy - and not one of the user's own: see
+    /// [`Package::from_library`].
+    pub library: bool,
+    /// Whether that folder is a project's copy of the package: see
+    /// [`Sources::carried`].
+    pub carried: bool,
     /// The table the manifest's `[lut]` names, read at load.
     lut: Option<Arc<Lut>>,
 }
@@ -296,15 +359,6 @@ impl Package {
                     known.push(name.to_owned());
                     lets.push((name.to_owned(), expr));
                 }
-                // A filter that reads a file reads it with the host's
-                // rights: the only file a chain may name is the package's
-                // own look-up table, and only through `{lut}`.
-                if let Some(option) = names_a_file(&ffmpeg.chain) {
-                    return Err(invalid(format!(
-                        "chain names a file through `{option}`: a package's chain may read \
-                         its own look-up table as `{{lut}}` and no other file"
-                    )));
-                }
                 let template = Template::parse(&ffmpeg.chain)
                     .map_err(|error| invalid(format!("chain: {error}")))?;
                 let mut names = Vec::new();
@@ -329,6 +383,15 @@ impl Package {
                              nothing else"
                         )));
                     }
+                }
+                // A filter that reads a file reads it with the host's
+                // rights: the only file a chain may name is the package's
+                // own look-up table, and only through `{lut}`.
+                if let Some(option) = names_a_file(&ffmpeg.chain) {
+                    return Err(invalid(format!(
+                        "chain names a file through `{option}`: a package's chain may read \
+                         its own look-up table as `{{lut}}` and no other file"
+                    )));
                 }
                 Some(Chain { lets, template })
             }
@@ -394,6 +457,8 @@ impl Package {
             fixtures,
             probes,
             folder,
+            library: false,
+            carried: false,
             lut,
         };
         // Render at every bound now, so a type error in an expression is a
@@ -745,6 +810,20 @@ impl Package {
     /// Loads a package from its folder: the manifest, and beside it the
     /// fixtures, the shader and the table, whichever the manifest names.
     pub fn from_folder(folder: &Path) -> Result<Package, Error> {
+        Self::read_folder(folder, false)
+    }
+
+    /// [`Package::from_folder`] for a folder of the library's: the packs
+    /// the app fetches and keeps beside the user's own packages. These
+    /// are by the built-ins' author, so the name the user's packages may
+    /// not take is theirs to use; which of two packages with one id is
+    /// offered is settled where they are added, not here (see
+    /// [`Catalogue::load_library`]).
+    pub fn from_library(folder: &Path) -> Result<Package, Error> {
+        Self::read_folder(folder, true)
+    }
+
+    fn read_folder(folder: &Path, library: bool) -> Result<Package, Error> {
         let read = |name: &str| {
             std::fs::read_to_string(folder.join(name)).map_err(|error| Error::Io {
                 path: folder.join(name),
@@ -760,6 +839,7 @@ impl Package {
         // with the app, and which won would turn on load order.
         let reserved = std::iter::once(manifest.effect.id.as_str())
             .chain(manifest.effect.aliases.iter().map(String::as_str))
+            .filter(|_| !library)
             .find(|name| {
                 name.split_once('.')
                     .is_some_and(|(author, _)| author == BUILTIN_AUTHOR)
@@ -793,6 +873,7 @@ impl Package {
         if package.folder.is_none() {
             package.folder = Some(folder.to_path_buf());
         }
+        package.library = library;
         Ok(package)
     }
 
@@ -829,7 +910,15 @@ impl Package {
     /// here rather than in someone else's log; its id and aliases are held
     /// against `taken`, the catalogue it would join; and its fixtures run.
     pub fn check_folder(folder: &Path, taken: &Catalogue) -> Vec<String> {
-        let package = match Package::from_folder(folder) {
+        Self::check_folder_as(folder, taken, false)
+    }
+
+    /// [`Package::check_folder`], for a package of the user's own or, with
+    /// `library`, one made for the library: read as
+    /// [`Package::from_library`] reads it, so it may be by the built-ins'
+    /// author.
+    pub fn check_folder_as(folder: &Path, taken: &Catalogue, library: bool) -> Vec<String> {
+        let package = match Self::read_folder(folder, library) {
             Ok(package) => package,
             Err(error) => return vec![error.to_string()],
         };
@@ -850,21 +939,43 @@ impl Package {
     }
 }
 
-/// The option a chain names a file through, if it does: `file=`,
-/// `psfile=` and `filename=` are how FFmpeg's filters take one, and the
-/// only value a package may give is its own table, `{lut}`.
-fn names_a_file(chain: &str) -> Option<&'static str> {
-    const OPTIONS: [&str; 3] = ["file=", "psfile=", "filename="];
-    for option in OPTIONS {
-        let mut rest = chain;
-        while let Some(at) = rest.find(option) {
-            let before = rest[..at].chars().next_back();
-            let value = &rest[at + option.len()..];
-            let named = before.is_none_or(|c| !c.is_alphanumeric() && c != '_');
-            if named && !value.starts_with("{lut}") {
-                return Some(option);
+/// The option a chain names a file through, if it does. FFmpeg's filters
+/// read and write files through options of many names - `file`, `psfile`,
+/// `filename`, `dumpfile`, `stats_file`, `plot` - so any that ends in
+/// `file` is one, whatever comes before it, and the only value a package
+/// may give is its own table, `{lut}`. FFmpeg drops quotes, backslashes and
+/// the space around a name before it reads one, so they are dropped here
+/// too. A value given by its place and not its name could be any option's,
+/// so the filters that have such an option take one that way only first,
+/// where it is none of these; and `/name=` is FFmpeg's way to read any
+/// option's value out of a file.
+fn names_a_file(chain: &str) -> Option<String> {
+    let bare: String = chain
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\\' | '\''))
+        .collect();
+    for filter in bare.split([',', ';', '[', ']']) {
+        let Some((name, options)) = filter.split_once('=') else {
+            continue;
+        };
+        let name = name.split('@').next().unwrap_or(name);
+        let table = matches!(name, "lut1d" | "lut3d");
+        let by_place = !matches!(name, "curves" | "loudnorm") && !table;
+        for (at, option) in options.split(':').enumerate() {
+            match option.split_once('=') {
+                Some((key, value)) => {
+                    let key = key.to_ascii_lowercase();
+                    if key.starts_with('/') {
+                        return Some(format!("{key}="));
+                    }
+                    let file = key.ends_with("file") || key.ends_with("filename");
+                    if (file && key != "profile" || key == "plot") && value != "{lut}" {
+                        return Some(format!("{key}="));
+                    }
+                }
+                None if by_place || option == "{lut}" || (at == 0 && !table) => {}
+                None => return Some(format!("{name}=")),
             }
-            rest = &rest[at + option.len()..];
         }
     }
     None
@@ -971,13 +1082,16 @@ impl Catalogue {
         built
     }
 
-    /// Makes the packages under `dir` part of the catalogue, beside the
-    /// built-ins, and reports the ones that would not load. Called at
-    /// start and again after an import; each call builds the catalogue
-    /// afresh and leaks the last one, which is a few kilobytes a time and
-    /// what keeps every caller's `&'static` honest.
-    pub fn install(dir: &Path) -> Vec<Error> {
-        Self::install_with(dir, &mut |_| Ok(()))
+    /// Makes the packages under `dir`, the user's own, and under
+    /// `library`, the library's, part of the catalogue, beside the
+    /// built-ins, and reports the ones that would not load. The packages
+    /// `recalled` names are left out, the built-ins among them. Called at
+    /// start and again after an import or a change to the library; each
+    /// call builds the catalogue afresh and leaks the last one, which is a
+    /// few kilobytes a time and what keeps every caller's `&'static`
+    /// honest.
+    pub fn install(sources: &Sources<'_>) -> Refused {
+        Self::install_with(sources, &mut |_| Ok(()))
     }
 
     /// [`Catalogue::install`], with every package the folder holds put to
@@ -987,28 +1101,96 @@ impl Catalogue {
     /// that hangs the device is found at install, not on the first frame
     /// that asks for it (audit 2026-09-23, #7).
     pub fn install_with(
-        dir: &Path,
+        sources: &Sources<'_>,
         vet: &mut dyn FnMut(&Package) -> Result<(), String>,
-    ) -> Vec<Error> {
+    ) -> Refused {
+        let (catalogue, refused) = Self::assemble(sources, vet);
+        let built: &'static Catalogue = Box::leak(Box::new(catalogue));
+        *CURRENT.write().expect("catalogue lock") = Some(built);
+        refused
+    }
+
+    /// The catalogue [`Catalogue::install_with`] puts in place, and what
+    /// it left out, made without putting it anywhere.
+    pub fn assemble(
+        sources: &Sources<'_>,
+        vet: &mut dyn FnMut(&Package) -> Result<(), String>,
+    ) -> (Catalogue, Refused) {
+        let Sources {
+            own: dir,
+            library,
+            carried,
+            recalled,
+        } = *sources;
         let mut catalogue = Catalogue::compiled_in();
-        let mut errors = if dir.is_dir() {
+        // A built-in that is recalled goes before the library is read, so
+        // a version of it the library holds that is not recalled can take
+        // its place.
+        let mut gone: Vec<String> = catalogue
+            .packages
+            .iter()
+            .filter(|package| {
+                recalled
+                    .iter()
+                    .any(|recall| recall.names(package.id(), package.manifest.effect.version))
+            })
+            .map(|package| package.id().to_owned())
+            .collect();
+        for id in &gone {
+            catalogue.remove(id);
+        }
+        let imported = if dir.is_dir() {
             catalogue.load_dir(dir)
         } else {
             Vec::new()
         };
-        let refused: Vec<(String, String)> = catalogue
+        let mut library = catalogue.load_library(library, recalled, &mut gone);
+        if let Some(carried) = carried {
+            library.extend(catalogue.load_carried(carried, recalled, &mut gone));
+        }
+        gone.sort();
+        gone.dedup();
+        gone.retain(|id| catalogue.get(id).is_none());
+        let mut refused = Refused {
+            imported,
+            library,
+            recalled: gone,
+        };
+        let failed: Vec<(String, String, bool)> = catalogue
             .packages
             .iter()
             .filter(|package| package.folder.is_some())
-            .filter_map(|package| vet(package).err().map(|why| (package.id().to_owned(), why)))
+            .filter_map(|package| {
+                let why = vet(package).err()?;
+                Some((package.id().to_owned(), why, package.library))
+            })
             .collect();
-        for (id, message) in refused {
+        for (id, message, library) in failed {
             catalogue.remove(&id);
-            errors.push(Error::Invalid { id, message });
+            // A library copy that stood in for a built-in and failed its
+            // trial gives the built-in back, unless that is recalled too:
+            // an effect put right on the server must never take the one
+            // that shipped away with it.
+            if library
+                && let Some(builtin) = Catalogue::compiled_one(&id).filter(|builtin| {
+                    !recalled
+                        .iter()
+                        .any(|recall| recall.names(builtin.id(), builtin.manifest.effect.version))
+                })
+            {
+                catalogue
+                    .add(builtin)
+                    .expect("a built-in goes back where its stand-in was");
+                catalogue.sort();
+            }
+            let error = Error::Invalid { id, message };
+            if library {
+                refused.library.push(error);
+            } else {
+                refused.imported.push(error);
+            }
         }
-        let built: &'static Catalogue = Box::leak(Box::new(catalogue));
-        *CURRENT.write().expect("catalogue lock") = Some(built);
-        errors
+        (catalogue, refused)
     }
 
     /// Takes a package out, by id, and reindexes what is left.
@@ -1021,6 +1203,28 @@ impl Catalogue {
                 self.by_id.insert(alias.clone(), index);
             }
         }
+    }
+
+    /// The version the package `id` ships with the app at; None for one that
+    /// does not ship with it.
+    pub fn shipped_version(id: &str) -> Option<u32> {
+        static VERSIONS: std::sync::LazyLock<HashMap<String, u32>> =
+            std::sync::LazyLock::new(|| {
+                Catalogue::compiled_in()
+                    .packages
+                    .iter()
+                    .map(|package| (package.id().to_owned(), package.manifest.effect.version))
+                    .collect()
+            });
+        VERSIONS.get(id).copied()
+    }
+
+    /// The built-in package `id`, read afresh from what is compiled in.
+    fn compiled_one(id: &str) -> Option<Package> {
+        let (_, manifest, fixtures, shader) = crate::builtins::BUILTIN_SOURCES
+            .iter()
+            .find(|(folder, ..)| *folder == id)?;
+        Package::from_sources(manifest, *fixtures, *shader).ok()
     }
 
     /// The packages compiled into the binary, and nothing else.
@@ -1122,6 +1326,105 @@ impl Catalogue {
             match Package::from_folder(&folder).and_then(|p| self.add(p)) {
                 Ok(()) => {}
                 Err(error) => errors.push(error),
+            }
+        }
+        self.sort();
+        errors
+    }
+
+    /// Loads every package folder directly under `dir` as the library's:
+    /// [`Catalogue::load_dir`] for the folder the app keeps the fetched
+    /// packs in, which may not be there yet. A package `recalled` names
+    /// is left where it lies, its id put in `gone`.
+    ///
+    /// The library's copy of a package that ships with the app takes the
+    /// built-in's place when its version is the higher: that is how an
+    /// effect is put right without a new build. At the same version or a
+    /// lower one the built-in stays, so a build that ships a later version
+    /// than the library holds is not taken back to it. Anything else whose
+    /// id or alias one already here has is passed over without a word: the
+    /// user's own packages come first.
+    pub fn load_library(
+        &mut self,
+        dir: &Path,
+        recalled: &[Recall],
+        gone: &mut Vec<String>,
+    ) -> Vec<Error> {
+        self.load_kept(dir, recalled, gone, false)
+    }
+
+    /// Loads the copies a project keeps of the packages it uses, the
+    /// folder [`Sources::carried`] names, as [`Catalogue::load_library`]
+    /// loads the library's: a copy stands in for the one in hand - shipped
+    /// with the app or the library's - when its version is the higher, and
+    /// otherwise only for a package this computer does not have. So a
+    /// project opens with every effect it was made with, or a later
+    /// version of it, and never takes the place of the user's own.
+    pub fn load_carried(
+        &mut self,
+        dir: &Path,
+        recalled: &[Recall],
+        gone: &mut Vec<String>,
+    ) -> Vec<Error> {
+        self.load_kept(dir, recalled, gone, true)
+    }
+
+    fn load_kept(
+        &mut self,
+        dir: &Path,
+        recalled: &[Recall],
+        gone: &mut Vec<String>,
+        carried: bool,
+    ) -> Vec<Error> {
+        let Ok(folders) = package_folders(dir) else {
+            return Vec::new();
+        };
+        let mut errors = Vec::new();
+        for folder in folders {
+            let mut package = match Package::from_library(&folder) {
+                Ok(package) => package,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
+            package.carried = carried;
+            let version = package.manifest.effect.version;
+            if recalled
+                .iter()
+                .any(|recall| recall.names(package.id(), version))
+            {
+                gone.push(package.id().to_owned());
+                continue;
+            }
+            // The one of the same id at a lower version that the app keeps
+            // itself - a built-in, or the library's - which this one stands
+            // in for. The user's own is never stood in for.
+            let older = self
+                .get(package.id())
+                .filter(|held| {
+                    (held.folder.is_none() || held.library)
+                        && held.id() == package.id()
+                        && held.manifest.effect.version < version
+                })
+                .cloned();
+            if let Some(older) = older {
+                self.remove(older.id());
+                if let Err(error) = self.add(package) {
+                    self.add(older)
+                        .expect("a built-in goes back where it was taken from");
+                    errors.push(error);
+                }
+                continue;
+            }
+            let taken = std::iter::once(package.id())
+                .chain(package.manifest.effect.aliases.iter().map(String::as_str))
+                .any(|name| self.by_id.contains_key(name));
+            if taken {
+                continue;
+            }
+            if let Err(error) = self.add(package) {
+                errors.push(error);
             }
         }
         self.sort();
@@ -1301,6 +1604,257 @@ impl Catalogue {
 mod tests {
     use super::*;
     use concat_core::animate::Ease as KeyEase;
+
+    /// Writes a library package `id` at `version` under `library`, named
+    /// `name`, with a shader that passes the sample through.
+    fn library_package(library: &Path, id: &str, version: u32, name: &str) {
+        let folder = library.join(id);
+        std::fs::create_dir_all(&folder).expect("folder");
+        let manifest = format!(
+            "format = {}\n\n[effect]\nid = \"{id}\"\nname = \"{name}\"\nkind = \"filter\"\ncategory = \"Mono\"\nversion = {version}\n\n[wgsl]\nentry = \"effect.wgsl\"\n",
+            crate::FORMAT
+        );
+        std::fs::write(folder.join("effect.toml"), manifest).expect("manifest");
+        std::fs::write(
+            folder.join("effect.wgsl"),
+            "fn effect(uv: vec2<f32>) -> vec4<f32> { return sample(uv); }",
+        )
+        .expect("shader");
+    }
+
+    fn sources<'a>(
+        user: &'a tempfile::TempDir,
+        library: &'a tempfile::TempDir,
+        carried: Option<&'a Path>,
+        recalled: &'a [Recall],
+    ) -> Sources<'a> {
+        Sources {
+            own: user.path(),
+            library: library.path(),
+            carried,
+            recalled,
+        }
+    }
+
+    fn recall(id: &str, version: Option<u32>) -> Recall {
+        Recall {
+            id: id.to_owned(),
+            version,
+        }
+    }
+
+    /// A project's copy of a package is used when this computer lacks
+    /// it, or holds an older version of one the app keeps itself; it never
+    /// takes the place of the user's own, nor of a version as new or newer,
+    /// and a recall reaches it as it reaches any other copy.
+    #[test]
+    fn a_project_brings_the_effects_it_was_made_with() {
+        let shipped = Catalogue::compiled_one("concat.mono").expect("built in");
+        let version = shipped.manifest.effect.version;
+        let vintage = Catalogue::compiled_one("concat.vintage").expect("built in");
+        let user = tempfile::tempdir().expect("a folder");
+        let library = tempfile::tempdir().expect("a folder");
+        let carried = tempfile::tempdir().expect("a folder");
+        library_package(
+            library.path(),
+            "concat.mono",
+            version + 1,
+            "Mono, the library's",
+        );
+        library_package(
+            carried.path(),
+            "concat.mono",
+            version + 2,
+            "Mono, the project's",
+        );
+        library_package(
+            carried.path(),
+            "concat.vintage",
+            vintage.manifest.effect.version,
+            "Vintage, the project's",
+        );
+        library_package(
+            carried.path(),
+            "concat.only-in-the-project",
+            1,
+            "Only there",
+        );
+        library_package(carried.path(), "me.mine", 9, "Mine, the project's");
+        // The user's own, by hand: an author of their own.
+        let mine = user.path().join("me.mine");
+        std::fs::create_dir_all(&mine).expect("folder");
+        std::fs::write(
+            mine.join("effect.toml"),
+            format!(
+                "format = {}\n\n[effect]\nid = \"me.mine\"\nname = \"Mine\"\nkind = \"filter\"\ncategory = \"Mono\"\n\n[wgsl]\nentry = \"effect.wgsl\"\n",
+                crate::FORMAT
+            ),
+        )
+        .expect("manifest");
+        std::fs::write(
+            mine.join("effect.wgsl"),
+            "fn effect(uv: vec2<f32>) -> vec4<f32> { return sample(uv); }",
+        )
+        .expect("shader");
+        let pass = &mut |_: &Package| Ok(());
+
+        let (catalogue, refused) =
+            Catalogue::assemble(&sources(&user, &library, Some(carried.path()), &[]), pass);
+        assert!(
+            refused.all().next().is_none(),
+            "{:?}",
+            refused.all().collect::<Vec<_>>()
+        );
+        let mono = catalogue.get("concat.mono").expect("there");
+        assert_eq!(mono.manifest.effect.name, "Mono, the project's");
+        assert!(mono.carried && mono.library);
+        assert!(
+            catalogue
+                .get("concat.vintage")
+                .expect("there")
+                .folder
+                .is_none(),
+            "the same version: the shipped one stays"
+        );
+        let only = catalogue
+            .get("concat.only-in-the-project")
+            .expect("brought");
+        assert!(only.carried);
+        let mine = catalogue.get("me.mine").expect("there");
+        assert_eq!(mine.manifest.effect.name, "Mine", "the user's own stays");
+        assert!(!mine.carried && !mine.library);
+
+        let (catalogue, refused) = Catalogue::assemble(
+            &sources(
+                &user,
+                &library,
+                Some(carried.path()),
+                &[recall("concat.only-in-the-project", None)],
+            ),
+            pass,
+        );
+        assert!(catalogue.get("concat.only-in-the-project").is_none());
+        assert_eq!(refused.recalled, ["concat.only-in-the-project"]);
+
+        // With no project open, the library's stands.
+        let (catalogue, _) = Catalogue::assemble(&sources(&user, &library, None, &[]), pass);
+        assert_eq!(
+            catalogue
+                .get("concat.mono")
+                .expect("there")
+                .manifest
+                .effect
+                .name,
+            "Mono, the library's"
+        );
+    }
+
+    /// The library's copy of a built-in at a higher version takes its
+    /// place, and one at the same version does not; a recall takes a
+    /// built-in out, or just the one version of it it names, and a
+    /// recalled library copy is left where it lies; and a stand-in that
+    /// fails its trial gives the built-in back.
+    #[test]
+    fn the_library_puts_a_built_in_right_and_a_recall_takes_it_back() {
+        let shipped = Catalogue::compiled_one("concat.mono").expect("built in");
+        let version = shipped.manifest.effect.version;
+        let user = tempfile::tempdir().expect("a folder");
+        let library = tempfile::tempdir().expect("a folder");
+        library_package(
+            library.path(),
+            "concat.mono",
+            version + 1,
+            "Mono, put right",
+        );
+        let vintage = Catalogue::compiled_one("concat.vintage").expect("built in");
+        library_package(
+            library.path(),
+            "concat.vintage",
+            vintage.manifest.effect.version,
+            "Vintage, same",
+        );
+        library_package(library.path(), "concat.library-only", 1, "Only here");
+        let pass = &mut |_: &Package| Ok(());
+
+        let (catalogue, refused) = Catalogue::assemble(&sources(&user, &library, None, &[]), pass);
+        assert!(refused.all().next().is_none() && refused.recalled.is_empty());
+        let mono = catalogue.get("concat.mono").expect("there");
+        assert_eq!(mono.manifest.effect.name, "Mono, put right");
+        assert!(mono.library, "the library's copy stands in");
+        let vintage = catalogue.get("concat.vintage").expect("there");
+        assert!(vintage.folder.is_none(), "same version: the built-in stays");
+
+        // A recall of every version: the built-in and the library's copy
+        // both go.
+        let (catalogue, refused) = Catalogue::assemble(
+            &sources(&user, &library, None, &[recall("concat.mono", None)]),
+            pass,
+        );
+        assert!(catalogue.get("concat.mono").is_none());
+        assert_eq!(refused.recalled, ["concat.mono"]);
+
+        // A recall of the shipped version alone: the library's later one
+        // takes its place, and nothing is said to be gone.
+        let (catalogue, refused) = Catalogue::assemble(
+            &sources(
+                &user,
+                &library,
+                None,
+                &[recall("concat.mono", Some(version))],
+            ),
+            pass,
+        );
+        assert_eq!(
+            catalogue
+                .get("concat.mono")
+                .expect("there")
+                .manifest
+                .effect
+                .version,
+            version + 1
+        );
+        assert!(refused.recalled.is_empty());
+
+        // A recall of the library's version alone: the shipped one stays.
+        let (catalogue, _) = Catalogue::assemble(
+            &sources(
+                &user,
+                &library,
+                None,
+                &[recall("concat.mono", Some(version + 1))],
+            ),
+            pass,
+        );
+        let mono = catalogue.get("concat.mono").expect("there");
+        assert!(
+            mono.folder.is_none(),
+            "the built-in, the library's passed over"
+        );
+        let (catalogue, refused) = Catalogue::assemble(
+            &sources(
+                &user,
+                &library,
+                None,
+                &[recall("concat.library-only", None)],
+            ),
+            pass,
+        );
+        assert!(catalogue.get("concat.library-only").is_none());
+        assert_eq!(refused.recalled, ["concat.library-only"]);
+
+        // The stand-in fails its trial: the built-in is back.
+        let (catalogue, refused) =
+            Catalogue::assemble(&sources(&user, &library, None, &[]), &mut |package| {
+                if package.id() == "concat.mono" {
+                    Err("its shader failed its trial".to_owned())
+                } else {
+                    Ok(())
+                }
+            });
+        let mono = catalogue.get("concat.mono").expect("given back");
+        assert!(mono.folder.is_none());
+        assert_eq!(refused.library.len(), 1);
+    }
 
     /// A link to a retired key or blur opens as its stand-in, its knobs
     /// carried over as the `[[replaces]]` table says - the screen's colour,
@@ -1541,13 +2095,54 @@ mod tests {
     fn a_chain_that_names_a_file_is_refused() {
         assert_eq!(names_a_file("lut3d=file={lut}:interp=tetrahedral"), None);
         assert_eq!(names_a_file("hue=h=10,eq=brightness=0.1"), None);
-        assert_eq!(names_a_file("lut3d=file=/etc/passwd"), Some("file="));
-        assert_eq!(names_a_file("curves=psfile=/tmp/x.acv"), Some("psfile="));
-        assert_eq!(names_a_file("lut1d=filename=x.cube"), Some("filename="));
+        assert_eq!(
+            names_a_file("lut3d=file=/etc/passwd"),
+            Some("file=".to_owned())
+        );
+        assert_eq!(
+            names_a_file("curves=psfile=/tmp/x.acv"),
+            Some("psfile=".to_owned())
+        );
+        assert_eq!(
+            names_a_file("lut1d=filename=x.cube"),
+            Some("filename=".to_owned())
+        );
         assert_eq!(
             names_a_file("scale=profile=1"),
             None,
             "an option that merely ends in the word"
         );
+    }
+
+    #[test]
+    fn no_spelling_of_a_file_gets_past_the_chain_check() {
+        for chain in [
+            "lut3d=file=/etc/passwd",
+            "loudnorm=I=-23:stats_file=../../notes.txt",
+            "loudnorm=stats_file=notes.txt:I=-23",
+            "loudnorm@a=print_format=json:stats_file=x",
+            "loudnorm=-23:7:-2:0:0:0:0:0:true:false:none:x",
+            "volume=1,curves=plot=x",
+            "curves=psfile=x",
+            "curves=vintage:0/0:0/0",
+            "lut3d=x.cube",
+            "lut3d=fi\\le=x",
+            "lut3d='file'=x",
+            "lut3d= file =x",
+            "volume=/volume=x",
+            "[a]lut1d=interp=linear:file=x[b]",
+        ] {
+            assert!(names_a_file(chain).is_some(), "{chain}");
+        }
+        for chain in [
+            "lut3d=file={lut}",
+            "lut3d={lut}:interp=trilinear",
+            "loudnorm=I={fixed(target, 1)}:TP=-1.5:LRA=11",
+            "curves=vintage",
+            "curves=r='0/0 0.5/0.6 1/1':b='0/0 1/1'",
+            "split[a][b];[a]hue=s=0[c];[c][b]blend=all_mode=screen",
+        ] {
+            assert_eq!(names_a_file(chain), None, "{chain}");
+        }
     }
 }

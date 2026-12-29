@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use concat_core::Halt;
+use concat_doc::model::{spaced, word_spans};
 use concat_host::{AppDirs, SingleFlight};
 use concat_media::{AudioDecoder, AudioOptions, SampleFormat};
 use serde::{Deserialize, Serialize};
@@ -375,6 +376,13 @@ fn whisper_gpu() -> Result<String, String> {
     use whisper_rs::whisper_rs_sys as sys;
 
     fn ask() -> Result<String, String> {
+        // Drawing in software - the person's choice, or a start after the
+        // GPU hung or killed a launch - keeps every GPU out of the app,
+        // whisper's too: the device that froze the machine is the one it
+        // would run on.
+        if std::env::var("CONCAT_GPU").is_ok_and(|v| v.trim().eq_ignore_ascii_case("software")) {
+            return Err("Concat draws in software, which keeps the GPU out of it".to_owned());
+        }
         // SAFETY: lookups in ggml's registry of devices, which ggml guards
         // itself; descriptions are C strings ggml owns for the life of the
         // process.
@@ -551,7 +559,7 @@ const LEVEL_FRAME: usize = 320;
 /// seconds or to its end, of its audio stream `stream` (the first when
 /// none). Silero's spans, and the loud ones beside them, each in seconds
 /// from `from`. A sound with no audio is heard as nothing.
-pub fn speech_in(
+pub fn hear_speech(
     dirs: &AppDirs,
     path: &str,
     stream: Option<u32>,
@@ -637,6 +645,20 @@ fn loud_beside(samples: &[f32], speech: &[(f64, f64)]) -> Vec<(f64, f64)> {
             )
         })
         .collect()
+}
+
+/// Where somebody speaks in `samples`, 16 kHz mono: stretches in seconds
+/// from their start, in order. What the footage store keeps of a file.
+pub fn speech_in(dirs: &AppDirs, samples: &[f32]) -> Result<Vec<(f64, f64)>, String> {
+    cpu_backend()?;
+    speech_spans(dirs, samples, voice_threads())
+        .ok_or_else(|| "the voice detector did not run; the log says why".to_owned())
+}
+
+/// Threads the voice detector is given: it hears a thirtieth of a second
+/// at a time, and more threads than a few only wait for one another.
+fn voice_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |count| count.get().clamp(1, 4))
 }
 
 /// What whisper is given to hear: the speech of the sound, cut out and
@@ -1028,6 +1050,10 @@ pub struct TranscribeRequest {
     /// has some.
     #[serde(default)]
     pub verbatim: bool,
+    /// Where somebody speaks in the window, in seconds from its start, when
+    /// that was found before: it is then not looked for again.
+    #[serde(default)]
+    pub speech: Option<Vec<(f64, f64)>>,
 }
 
 /// What whisper is told before English speech heard verbatim: a line
@@ -1323,7 +1349,14 @@ impl Transcriber {
         // whisper hears the whole of the sound. A clip that is silence
         // throughout has nothing to caption: whisper given silence alone is
         // where "thanks for watching" came from.
-        let (reel, speech) = hear(&samples, speech_spans(dirs, &samples, threads), recipe);
+        let (reel, speech) = hear(
+            &samples,
+            request
+                .speech
+                .clone()
+                .or_else(|| speech_spans(dirs, &samples, threads)),
+            recipe,
+        );
         if reel.samples.is_empty() {
             return Ok(Vec::new());
         }
@@ -1720,6 +1753,21 @@ fn fast_hears(dirs: &AppDirs, fast_chosen: bool, language: Option<&str>) -> bool
     }
 }
 
+/// Which model will hear a run that asks for `model` in `language`, and
+/// whether its words are timed well enough to cut by: the fast model times
+/// each word to a few hundredths of a second. Whisper times a line well
+/// and its words roughly - on a test line it gave four words no length at
+/// all - which a caption forgives and a cut does not.
+pub fn hearing(dirs: &AppDirs, model: &str, language: Option<&str>) -> (String, bool) {
+    let language = language.filter(|code| !code.is_empty() && *code != "auto");
+    #[cfg(feature = "parakeet")]
+    if fast_hears(dirs, is_fast(model), language) {
+        return (crate::parakeet::ID.to_owned(), true);
+    }
+    let _ = (dirs, language);
+    (model.to_owned(), false)
+}
+
 /// The fast model's row in Settings, where the build has it.
 fn fast_model_status(dirs: &AppDirs) -> Option<ModelStatus> {
     #[cfg(feature = "parakeet")]
@@ -1810,67 +1858,32 @@ struct HeardToken {
 
 /// Whisper's tokens as words: a token that starts with a space starts a
 /// word, and one that does not goes on with the word before - the pieces
-/// of a long word, and the punctuation after one. Chinese and Japanese
-/// have no spaces to start a word with, so there a token that begins a
-/// character of theirs starts a word of its own, and so does a letter or
-/// digit straight after one ("做smart"): each keeps its own time, which is
-/// what lets a caption of theirs meet the mouth. A word runs from its
-/// first token's start to its last's end, in seconds of what whisper
-/// heard, as sure as its tokens were on average; its bytes are read as
-/// text once whole, so a character split over two tokens is one again. A
-/// word with no letter or digit in it ("-", "...", "，") goes with the
-/// word before it.
+/// of a long word, and the punctuation after one. A run of them in a
+/// script written without spaces is then parted into its own words (see
+/// [`word_spans`]). A word runs from its first token's start to its last's
+/// end, in seconds of what whisper heard, as sure as its tokens were on
+/// average; its bytes are read as text once whole, so a character split
+/// over two tokens is one again. A word with no letter or digit in it
+/// ("-", "...") goes with the word before it.
 fn token_words(tokens: &[HeardToken]) -> Vec<Word> {
-    // (bytes, start, end, sum of p, tokens)
-    let mut pieces: Vec<(Vec<u8>, i64, i64, f32, u32)> = Vec::new();
+    let mut runs: Vec<Vec<&HeardToken>> = Vec::new();
     for token in tokens {
-        let spaced = token
+        let starts = token
             .bytes
             .first()
             .is_some_and(|byte| byte.is_ascii_whitespace());
-        // A token that begins in the middle of a character goes on with it.
-        let whole = token.bytes.first().is_some_and(|byte| byte & 0xC0 != 0x80);
-        let after_tight = pieces
-            .last()
-            .is_some_and(|piece| ends_tight_letter(&piece.0));
-        let first = String::from_utf8_lossy(&token.bytes).chars().next();
-        let starts = spaced
-            || (whole
-                && (begins_tight_letter(&token.bytes)
-                    || (after_tight && first.is_some_and(char::is_alphanumeric))));
-        match pieces.last_mut() {
-            Some(piece) if !starts => {
-                piece.0.extend_from_slice(&token.bytes);
-                piece.2 = piece.2.max(token.t1);
-                piece.3 += token.p;
-                piece.4 += 1;
-            }
-            _ => pieces.push((
-                token.bytes.clone(),
-                token.t0,
-                token.t1.max(token.t0),
-                token.p,
-                1,
-            )),
+        match runs.last_mut() {
+            Some(run) if !starts => run.push(token),
+            _ => runs.push(vec![token]),
         }
     }
-    let mut words: Vec<Word> = Vec::with_capacity(pieces.len());
-    for (bytes, t0, t1, p, count) in pieces {
-        let text = String::from_utf8_lossy(&bytes).trim().to_owned();
-        if text.is_empty() {
-            continue;
-        }
-        let word = Word {
-            start: t0 as f64 / 100.0,
-            end: t1 as f64 / 100.0,
-            text,
-            confidence: (p / count as f32).clamp(0.0, 1.0),
-            keyword: false,
-        };
+    let mut words: Vec<Word> = Vec::with_capacity(runs.len());
+    for word in runs.iter().flat_map(|run| run_words(run)) {
         match words.last_mut() {
             Some(last) if !word.text.chars().any(char::is_alphanumeric) => {
-                let between = crate::words::gap(&last.text, &word.text);
-                last.text.push_str(between);
+                if spaced(&last.text, &word.text) {
+                    last.text.push(' ');
+                }
                 last.text.push_str(&word.text);
                 last.end = last.end.max(word.end);
             }
@@ -1880,71 +1893,68 @@ fn token_words(tokens: &[HeardToken]) -> Vec<Word> {
     words
 }
 
-/// Whether a token's bytes begin a letter of a script written without
-/// spaces ([`crate::words::tight`]), punctuation not counted: read from
-/// the character where the token holds all of it, and from its first byte
-/// where whisper split it over tokens - an ideograph's three bytes lead
-/// with 0xE4 to 0xE9, kana's and extension A's with 0xE3 and more, the
-/// supplementary planes' with 0xF0.
-fn begins_tight_letter(bytes: &[u8]) -> bool {
-    match String::from_utf8_lossy(bytes).chars().next() {
-        Some(c) if c != char::REPLACEMENT_CHARACTER => {
-            crate::words::tight(c) && c.is_alphanumeric()
-        }
-        _ => match bytes {
-            [0xE4..=0xE9, ..] | [0xF0, ..] => true,
-            [0xE3, second, ..] => *second >= 0x81,
-            _ => false,
-        },
-    }
-}
-
-/// Whether the bytes so far end in a whole letter of a script written
-/// without spaces: what a letter or digit after them starts a word from.
-fn ends_tight_letter(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).ok().is_some_and(|text| {
-        text.chars()
-            .next_back()
-            .is_some_and(|c| crate::words::tight(c) && c.is_alphanumeric())
-    })
-}
-
-/// A line's words, as a reader would split them: at spaces, and in
-/// Chinese and Japanese, which have none, at every character, the
-/// punctuation after one kept with it and a run of letters or digits
-/// among them ("smart", "2027") kept whole.
-fn split_words(line: &str) -> Vec<String> {
-    let tight_letter = |c: char| crate::words::tight(c) && c.is_alphanumeric();
-    let mut out = Vec::new();
-    for piece in line.split_whitespace() {
-        let mut word = String::new();
-        for c in piece.chars() {
-            let after_tight = word.chars().next_back().is_some_and(tight_letter);
-            let starts =
-                !word.is_empty() && (tight_letter(c) || (after_tight && c.is_alphanumeric()));
-            if starts {
-                out.push(std::mem::take(&mut word));
+/// The words of a run of tokens with no space between them: one, or in a
+/// script written without spaces as many as a dictionary finds in it, each
+/// timed by the tokens its characters came in.
+fn run_words(run: &[&HeardToken]) -> Vec<Word> {
+    let bytes: Vec<u8> = run.iter().flat_map(|token| token.bytes.clone()).collect();
+    let text = String::from_utf8_lossy(&bytes);
+    let spans = word_spans(&text);
+    // Where each character starts, as a share of the text's bytes: the
+    // bytes as read, which are the tokens' own but for a broken character.
+    let starts: Vec<usize> = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain([text.len()])
+        .collect();
+    let whole = spans.len() == 1;
+    spans
+        .into_iter()
+        .map(|(word, from, to)| {
+            let (from, to) = (starts[from as usize], starts[to as usize]);
+            let (mut start, mut end) = (f64::INFINITY, 0.0_f64);
+            let (mut sure, mut count) = (0.0, 0);
+            let mut at = 0;
+            for token in run {
+                let next = at + token.bytes.len();
+                if whole || (at < to && next > from) {
+                    // The part of the token that is this word's.
+                    let (t0, t1) = (token.t0 as f64, token.t1.max(token.t0) as f64);
+                    let share = |byte: usize| {
+                        let into = byte.saturating_sub(at) as f64;
+                        t0 + (t1 - t0) * (into / token.bytes.len().max(1) as f64).min(1.0)
+                    };
+                    let (first, last) = if whole {
+                        (t0, t1)
+                    } else {
+                        (share(from), share(to))
+                    };
+                    start = start.min(first);
+                    end = end.max(last);
+                    sure += token.p;
+                    count += 1;
+                }
+                at = next;
             }
-            word.push(c);
-        }
-        if !word.is_empty() {
-            out.push(word);
-        }
-    }
-    out
+            let start = if start.is_finite() { start } else { end };
+            Word {
+                start: start / 100.0,
+                end: end.max(start) / 100.0,
+                text: word,
+                confidence: (sure / count.max(1) as f32).clamp(0.0, 1.0),
+                keyword: false,
+            }
+        })
+        .collect()
 }
 
 /// Whether `words` are the line's words, timed in order: each starting no
 /// earlier than the one before, and not all at one moment. The words are
 /// compared without their spacing, which Chinese and Japanese do not have.
 fn timed_well(words: &[Word], line: &str) -> bool {
-    let squeezed = |text: &str| {
-        text.chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-    };
-    let joined: String = words.iter().map(|word| word.text.as_str()).collect();
-    let same = squeezed(&joined) == squeezed(line);
+    let dense = |text: &str| -> String { text.split_whitespace().collect() };
+    let said: String = words.iter().map(|word| dense(&word.text)).collect();
+    let same = said == dense(line);
     let ordered = words.windows(2).all(|pair| pair[1].start >= pair[0].start);
     let spread = match (words.first(), words.last()) {
         (Some(first), Some(last)) => last.end > first.start,
@@ -1957,18 +1967,18 @@ fn timed_well(words: &[Word], line: &str) -> bool {
 /// by their length, one after the other. For a line whose words whisper
 /// did not time.
 fn spread(start: f64, end: f64, line: &str) -> Vec<Word> {
-    let words = split_words(line);
-    let total: usize = words.iter().map(|word| word.chars().count()).sum();
+    let words = word_spans(line);
+    let total: u32 = words.iter().map(|(_, from, to)| to - from).sum();
     let span = (end - start).max(0.0);
     let mut at = start;
     let mut out: Vec<Word> = words
-        .iter()
-        .map(|word| {
-            let share = span * word.chars().count() as f64 / total.max(1) as f64;
+        .into_iter()
+        .map(|(text, from, to)| {
+            let share = span * f64::from(to - from) / f64::from(total.max(1));
             let timed = Word {
                 start: at,
                 end: at + share,
-                text: word.clone(),
+                text,
                 confidence: 0.5,
                 keyword: false,
             };
@@ -2241,7 +2251,7 @@ mod tests {
         let dirs = AppDirs::under(&scratch);
         let path = file.to_string_lossy().into_owned();
 
-        let heard = speech_in(&dirs, &path, None, 0.0, None).expect("heard");
+        let heard = hear_speech(&dirs, &path, None, 0.0, None).expect("heard");
         assert!((heard.seconds - 14.0).abs() < 0.01, "{}", heard.seconds);
         let (first, last) = (heard.speech[0], *heard.speech.last().unwrap());
         assert!(first.0 >= 1.9 && first.0 < 3.0, "{:?}", heard.speech);
@@ -2249,7 +2259,7 @@ mod tests {
         let between = |(a, b): &(f64, f64)| *a < 8.8 && *b > 6.3;
         assert!(!heard.sounding().iter().any(between), "{heard:?}");
 
-        let later = speech_in(&dirs, &path, None, 9.0, Some(5.0)).expect("heard");
+        let later = hear_speech(&dirs, &path, None, 9.0, Some(5.0)).expect("heard");
         assert!((later.seconds - 5.0).abs() < 0.01);
         assert!(later.speech[0].0 < 1.0, "{:?}", later.speech);
         let _ = std::fs::remove_dir_all(&scratch);
@@ -2294,11 +2304,10 @@ mod tests {
         }
     }
 
-    /// Chinese has no spaces for a token to start a word with: each of its
-    /// characters is a word of its own, timed by its own token - what lets
-    /// its captions meet the mouth - the punctuation after one kept with it,
-    /// a character whisper split over two tokens one again, and a run of
-    /// letters straight after one a word too.
+    /// A word of Chinese is timed by its own tokens - what lets its
+    /// captions meet the mouth - with the punctuation after it, a character
+    /// whisper split over two tokens one again, and a run of letters
+    /// straight after one a word too.
     #[test]
     fn chinese_tokens_are_timed_words_of_their_own() {
         let zhen = "真".as_bytes();
@@ -2326,12 +2335,28 @@ mod tests {
             !timed_well(&words, "大家好，我是做smart housing"),
             "other words"
         );
-        assert_eq!(
-            split_words("同时，我们做smart housing 2027年"),
-            [
-                "同", "时，", "我", "们", "做", "smart", "housing", "2027", "年"
-            ]
-        );
+    }
+
+    /// Chinese has no spaces for a token to start with: a run of tokens is
+    /// parted into its words, each timed by the tokens it came in.
+    #[test]
+    fn a_run_without_spaces_is_words_timed_by_their_tokens() {
+        let words = token_words(&[
+            token("今天".as_bytes(), 0, 40),
+            token("天气很好".as_bytes(), 40, 120),
+            token("，".as_bytes(), 120, 130),
+            token("我们去".as_bytes(), 130, 190),
+            token("公园".as_bytes(), 190, 240),
+            token("。".as_bytes(), 240, 250),
+        ]);
+        let text: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(text, ["今天", "天气", "很好，", "我们", "去", "公园。"]);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(words[0].end, 0.4) && near(words[1].start, 0.4));
+        assert!(near(words[1].end, 0.8), "half way through its token");
+        assert!(near(words[2].end, 1.3), "its comma is part of it");
+        assert!(near(words[5].start, 1.9) && near(words[5].end, 2.5));
+        assert!(timed_well(&words, "今天天气很好，我们去公园。"));
     }
 
     /// A word is its tokens, from the first's start to the last's end: the
@@ -2417,6 +2442,7 @@ mod tests {
                     model_id,
                     language: std::env::var("CONCAT_CAPTION_LANGUAGE").ok(),
                     verbatim: false,
+                    speech: None,
                 },
                 |_| {},
             )
@@ -2525,6 +2551,7 @@ mod tests {
             model_id: model.to_owned(),
             language: None,
             verbatim: false,
+            speech: None,
         };
         (scratch, dirs, request)
     }
@@ -2992,6 +3019,7 @@ mod accuracy {
                         model_id: model.to_owned(),
                         language,
                         verbatim: false,
+                        speech: None,
                     };
                     // The model's load is timed apart from the work: it is
                     // paid once per session, not per run.
@@ -3008,7 +3036,7 @@ mod accuracy {
                                         *end = Some(Instant::now());
                                     }
                                 }
-                                JobStage::Reading => {}
+                                JobStage::Reading | JobStage::Fetching { .. } => {}
                             }
                         })
                         .expect("transcribes");
@@ -3092,6 +3120,7 @@ mod real_audio {
                 .unwrap_or_else(|_| "tiny.en".to_owned()),
             language: None,
             verbatim: false,
+            speech: None,
         };
         let started = std::time::Instant::now();
         // CONCAT_TRANSCRIBE_CPU keeps whisper off the GPU, as it runs on

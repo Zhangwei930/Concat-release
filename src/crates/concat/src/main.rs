@@ -54,6 +54,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // the window copies into its own, and its answers on standard output.
     if let Launch::Worker(job) = &launch {
         let _ = concat_host::logs::open_console(None);
+        // An export's frames are waited for here, on a GPU that may hang:
+        // written down as the window's are (see `concat_host::gpu_hang`).
+        if let Ok(dirs) = concat_host::AppDirs::locate() {
+            concat_host::gpu_hang::install(&dirs);
+        }
         let table = [
             concat_worker::entry::<concat_host::export_apart::Export>(),
             concat_worker::entry::<concat_speech::apart::Transcribe>(),
@@ -102,8 +107,14 @@ fn main() -> Result<(), slint::PlatformError> {
         // Without the window's shader trial, which needs its device; a
         // package that hangs here hangs this server, not an editor.
         if let Ok(dirs) = concat_host::AppDirs::locate() {
-            for error in concat_effects::Catalogue::install(&dirs.effects()) {
-                log::warn!("effects: an imported package was not loaded: {error}");
+            let refused = concat_effects::Catalogue::install(&concat_effects::Sources {
+                own: &dirs.effects(),
+                library: &concat_host::packs::effects(&dirs),
+                carried: None,
+                recalled: &concat_host::packs::recalled(&dirs),
+            });
+            for error in refused.all() {
+                log::warn!("effects: a package was not loaded: {error}");
             }
         }
         let served = concat_mcp::run(mode).map_err(|error| {

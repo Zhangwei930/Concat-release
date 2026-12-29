@@ -34,6 +34,8 @@ pub mod kokoro;
 pub mod mac_voice;
 #[cfg(feature = "parakeet")]
 pub mod parakeet;
+#[cfg(feature = "pocket")]
+pub mod pocket;
 pub mod transcribe;
 pub mod tts;
 #[cfg(feature = "isolate")]
@@ -58,6 +60,15 @@ pub enum JobStage {
     /// Loading the model. Not reported when it is still loaded from the
     /// run before.
     Loading,
+    /// Downloading what the run needs and the machine does not have yet:
+    /// a language of a voice that fetches each one the first time it is
+    /// read in. Bytes, so the bar can be the download's own.
+    Fetching {
+        /// Bytes in so far.
+        received: u64,
+        /// Bytes in all.
+        total: u64,
+    },
     /// The work itself.
     Working {
         /// How much of it is finished, `0..=1`.

@@ -24,8 +24,16 @@
 //! the line in traditional characters ([`PROMPT_TRADITIONAL`]) and left in
 //! them; its punctuation is full width all the same.
 
+use concat_doc::model::spaced;
+
 use crate::hans_table::HANS;
-use crate::words::{Word, tight};
+use crate::words::Word;
+
+/// Whether `c` is of a script written without spaces, so none is written
+/// beside it.
+fn tight(c: char) -> bool {
+    !spaced(c.encode_utf8(&mut [0; 4]), "a")
+}
 
 /// What whisper is told before Chinese speech: "What follows is
 /// sentences in Mandarin", in simplified characters and with Chinese

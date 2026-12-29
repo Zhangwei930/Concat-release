@@ -10,7 +10,7 @@ import {
     CurveData, CurveGroupData, WheelData, WheelGroupData,
 } from "inspector/grading.slint";
 import {
-    MediaFilter, MediaItemData, TemplateCardData, TextPresetData,
+    MediaCrumb, MediaFilter, MediaItemData, TemplateCardData,
 } from "workspace/media-pane.slint";
 import { CaptionsSheetData } from "dialogs/captions.slint";
 import { DockDivider, DockSide, SeatBox } from "dock.slint";
@@ -75,6 +75,9 @@ export global Editor {
     // ── the library ──
     in-out property <[MediaItemData]> media;
     in-out property <[TemplateCardData]> templates;
+    /// The way to the folder that is open in the bin, it last; empty at
+    /// all media.
+    in-out property <[MediaCrumb]> media-way;
     in-out property <int> media-count-all;
     in-out property <int> media-count-video;
     in-out property <int> media-count-audio;
@@ -102,6 +105,13 @@ export global Editor {
     /// panel resolves the geometry and Rust only maps cells back to rows.
     callback media-band-selected(columns: int, from-col: int, to-col: int,
         from-row: int, to-row: int, additive: bool);
+    /// A folder of the bin opened; 0 is all media.
+    callback media-open(id: int);
+    /// A new folder where the bin is open.
+    callback media-folder-new();
+    callback media-renamed(id: int, name: string);
+    /// A card dropped on a folder, or on a part of the way to it.
+    callback media-moved(id: int, into: int);
     callback media-remove(id: int);
     callback media-remove-selected();
     callback media-activate(id: int);
@@ -110,10 +120,6 @@ export global Editor {
     callback media-context(id: int);
 
     // library catalogue pages
-    /// The Latin presets, for the desktop's Styles shelf.
-    in-out property <[TextPresetData]> style-presets;
-    /// The presets for other writing, for its Languages shelf.
-    in-out property <[TextPresetData]> language-presets;
     /// A title placed at the playhead in the look `preset` names;
     /// "default" is the plain title.
     callback library-add-text(preset: string);
@@ -223,6 +229,7 @@ export global Editor {
     callback talk-remove-pauses();
     callback talk-duck-changed(index: int);
     callback talk-duck-under-speech();
+    callback beats-arrange();
     /// The Library's sound-effect shelf: `catalogue-audio` less the three
     /// treatments, which live as switches under Basic > Treatments.
     in-out property <[CatalogueEntryData]> catalogue-audio-library;
@@ -279,6 +286,8 @@ export global Editor {
     callback chain-move-by(audio: bool, index: int, delta: int);
     callback chain-remove(audio: bool, index: int);
     callback chain-set-param(audio: bool, index: int, key: string, value: float);
+    /// One treatment on or off for every clip of a batch of sounds (#1022).
+    callback treatment-batch(id: string, on: bool);
 
     in-out property <[EffectData]> video-effects;
     in-out property <[EffectData]> audio-effects;
@@ -326,6 +335,10 @@ export global Editor {
     /// A double-click on the stage, where `stage-pressed` is. On a title
     /// Rust changes `words-edit-token`; on anything else it does nothing.
     callback stage-double-pressed(x: float, y: float);
+    /// Whether a point off the frame, in fractions of it, is on a picture
+    /// a press there would take: one that is selected, since off the frame
+    /// only a selected picture's outline is there to be seen.
+    pure callback stage-hit(x: float, y: float) -> bool;
     /// A title was double-clicked on the stage: the inspector turns to its
     /// words and the field takes the caret, so the next key types into the
     /// title. The token changes with every such double-click.
@@ -412,6 +425,25 @@ export global Editor {
     /// strip goes, and the monitor draws without its header. Rust owns it;
     /// `shortcut("preview-full")` flips it.
     in-out property <bool> preview-full;
+    /// A picture is being cropped on the monitor, and whether the one
+    /// thing selected is a picture that can be. Rust owns both;
+    /// `shortcut("crop")` flips the first.
+    in property <bool> stage-cropping;
+    in property <bool> stage-croppable;
+    /// The shape the crop frame is held to, as the monitor lists them:
+    /// free first, then the source's own, then the set ones. Rust's to
+    /// set; in-out only so the list that shows it can be bound both ways
+    /// and still hear Rust put it back to free.
+    in-out property <int> stage-crop-shape;
+    callback crop-shape-changed(index: int);
+    /// The crop taken off: the whole source back around what is shown.
+    callback crop-reset();
+    /// The platform's command key - Ctrl, or ⌘ on a Mac - is down: a
+    /// picture's grips on the monitor trim while it is, and its frame says
+    /// so. Kept by the window's key handler, and put right by the monitor
+    /// from the pointer, since a key let go in another window is never
+    /// heard here.
+    in-out property <bool> command-held;
     /// The preview axis: the monitor shows the frame under the pointer as
     /// it crosses the lanes, the playhead staying put. A remembered
     /// preference, which Rust owns; `preview-axis-audio` is whether the
@@ -425,6 +457,8 @@ export global Editor {
     in-out property <bool> can-undo;
     in-out property <bool> can-redo;
     in-out property <string> merge-blocked-because;
+    /// Merge's own words: what it does, or how far a running one has got
+    /// and that pressing it again stops it.
     in-out property <string> merge-label;
     /// What the selection offers the tray's sound and word tools: one clip
     /// with sound for Captions to start on, one title for Speak to read.
@@ -504,8 +538,8 @@ export global Editor {
     callback captions-split-changed(index: int);
     callback captions-begin();
     callback captions-cancel();
-    callback captions-import-srt();
-    callback captions-export-srt();
+    callback captions-subtitles-in();
+    callback captions-subtitles-out();
     in-out property <bool> speech-open;
     in-out property <bool> voiceover-open;
     /// The microphone while the voiceover panel is open, as positions

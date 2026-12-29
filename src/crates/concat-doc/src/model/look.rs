@@ -10,6 +10,7 @@
 
 use super::ids::Raw;
 use super::sequence::Color;
+use super::words::{unspaced, word_spans};
 
 /// A title: its words and their look.
 #[derive(Clone, PartialEq, Debug)]
@@ -61,6 +62,10 @@ pub struct Title {
     pub plate_padding_y: f64,
     /// The plate's corner radius; not below zero.
     pub plate_radius: f64,
+    /// What the letters wear beyond the fields above, or none. Boxed: few
+    /// titles have one, and every item is as large as the largest thing
+    /// it can show.
+    pub finish: Option<Box<Finish>>,
     /// Stretches of the words with a look of their own, in order, apart
     /// and inside the words.
     pub runs: Vec<TextRun>,
@@ -100,11 +105,109 @@ impl Default for Title {
             plate_padding_x: 0.0315,
             plate_padding_y: 0.018,
             plate_radius: 0.0135,
+            finish: None,
             runs: Vec::new(),
             words: Vec::new(),
             word_looks: None,
         }
     }
+}
+
+/// What a title's letters wear beyond one colour, one outline and the
+/// plain shadow. Every length is a multiple of the title's `font_size`, so
+/// a look keeps its proportions at any size. From the back: the plate, the
+/// `shadows` in order, the title's plain shadow, the `depth`, the outlines
+/// from the widest in, the fill.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Finish {
+    /// The fill as a blend, for letters whose run gives no colour.
+    pub blend: Option<TextBlend>,
+    /// Colours the letters take in turn, instead of the fill or the blend.
+    pub turns: Vec<Color>,
+    /// The turns go word by word rather than letter by letter.
+    pub turn_words: bool,
+    /// The letters are open: outlines, and what lies behind; no fill.
+    pub hollow: bool,
+    /// Outlines past the title's own, from the inside out, each beyond the
+    /// one before it.
+    pub outlines: Vec<TextOutline>,
+    /// Shadows and glows, the furthest back first.
+    pub shadows: Vec<TextShadow>,
+    /// Sides, as if the letters were cut from something thick.
+    pub depth: Option<TextDepth>,
+    /// How the plate is cut, where the title has one.
+    pub plate: Option<PlateCut>,
+}
+
+/// A fill that runs through colours.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TextBlend {
+    /// The colours in order of where they stand; two at one place are a
+    /// hard edge.
+    pub stops: Vec<BlendStop>,
+    /// Which way it runs, in degrees: 0 left to right, 90 down.
+    pub angle: f64,
+    /// Over the whole block rather than each line by itself.
+    pub whole: bool,
+}
+
+/// One colour of a blend.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct BlendStop {
+    /// Where it stands, 0 to 1.
+    pub at: f64,
+    /// The colour.
+    pub color: Color,
+}
+
+/// One outline of a [`Finish`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextOutline {
+    /// Its colour.
+    pub color: Color,
+    /// How far it reaches past what is inside it; not below zero.
+    pub width: f64,
+}
+
+/// One shadow under a title's letters, or a glow when it has no distance.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextShadow {
+    /// Its colour; the alpha is its strength.
+    pub color: Color,
+    /// Which way it falls, in degrees: 90 straight down.
+    pub angle: f64,
+    /// How far it falls; not below zero.
+    pub distance: f64,
+    /// How soft it is; not below zero.
+    pub blur: f64,
+    /// How much fatter than the letters it is; not below zero.
+    pub spread: f64,
+}
+
+/// The sides of a title's letters.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextDepth {
+    /// Their colour.
+    pub color: Color,
+    /// Which way they run back, in degrees: 90 straight down.
+    pub angle: f64,
+    /// How far back; not below zero.
+    pub distance: f64,
+}
+
+/// How a title's plate is cut.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct PlateCut {
+    /// One for each line, as wide as its words, rather than one block.
+    pub by_line: bool,
+    /// How far its sides lean, as a share of its height, -2 to 2.
+    pub slant: f64,
+    /// How far down its line it starts, 0 to 0.95: a marker's stroke.
+    pub top: f64,
+    /// An edge round it.
+    pub edge: Option<Color>,
+    /// The edge's thickness; not below zero.
+    pub edge_width: f64,
 }
 
 /// How the captions on a caption lane look and where they sit: the one
@@ -127,6 +230,23 @@ pub struct CaptionLook {
 }
 
 impl CaptionLook {
+    /// The look a caption wears, as a lane keeps it: the caption's title
+    /// without its words, the stretches of them styled apart and when each
+    /// is said, and where it sits. The one way a look is read off a
+    /// caption, so a look and a caption's own are told apart by the look
+    /// alone and never by words one of them still carried.
+    pub fn of(title: &Title, offset_y: f64) -> CaptionLook {
+        CaptionLook {
+            title: Title {
+                content: String::new(),
+                runs: Vec::new(),
+                words: Vec::new(),
+                ..title.clone()
+            },
+            offset_y,
+        }
+    }
+
     /// A caption of these words in this look: the look's title, with the
     /// words, the stretches of them styled apart and when each is said.
     pub fn title_for(
@@ -386,10 +506,10 @@ fn mix(seed: u64) -> u64 {
 /// `words`, timed in `old`, moved onto `new`: a word whose text is still
 /// there, in the same order among the others kept, keeps its times on its
 /// new characters; a word changed or gone loses them, and a word added has
-/// none. Words are [`word_spans`]'; a timed word is matched by its own
-/// characters in `old`, word for word or, where that keeps fewer -
-/// a timed word of two characters of Chinese, which are two words -
-/// character by character (see [`by_characters`]).
+/// none. Words are as [`word_spans`] has them; a timed word is matched by
+/// its own characters in `old`, word for word or, where that keeps fewer -
+/// a timed word of Chinese the dictionary parts otherwise beside a
+/// corrected character - character by character (see [`by_characters`]).
 pub fn realign_words(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
     let by_words = by_words(old, words, new);
     let by_characters = by_characters(old, words, new);
@@ -431,11 +551,40 @@ pub fn word_by_word(content: &str, words: &[TimedWord]) -> Vec<TimedWord> {
     out
 }
 
+/// [`word_by_word`], and no more than one to a word: the pieces of a word
+/// timed a piece at a time - "大" and "家" of "大家", as a project saved
+/// when Chinese was timed a character at a time keeps it - are one, over
+/// the time of them all, and a keyword when any of them is.
+pub fn whole_words(content: &str, words: &[TimedWord]) -> Vec<TimedWord> {
+    let spans = word_spans(content);
+    let holding = |word: &TimedWord| {
+        spans
+            .iter()
+            .position(|(_, from, to)| *from <= word.from && word.to <= *to)
+    };
+    let mut out: Vec<(Option<usize>, TimedWord)> = Vec::with_capacity(words.len());
+    for word in word_by_word(content, words) {
+        let of = holding(&word);
+        match out.last_mut() {
+            Some((last, whole)) if of.is_some() && *last == of => {
+                whole.end = whole.end.max(word.end);
+                whole.to = whole.to.max(word.to);
+                whole.keyword |= word.keyword;
+            }
+            _ => out.push((of, word)),
+        }
+    }
+    out.into_iter().map(|(_, word)| word).collect()
+}
+
 /// [`realign_words`] word for word: the longest run of the old words
 /// found in order among the new.
 fn by_words(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
     if words.is_empty() {
         return Vec::new();
+    }
+    if let Some(moved) = respaced(old, words, new) {
+        return moved;
     }
     let old_chars: Vec<char> = old.chars().collect();
     let said: Vec<String> = words
@@ -481,6 +630,34 @@ fn by_words(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
     out
 }
 
+/// `words` on `new` where it is `old` with only its spaces and line breaks
+/// other than they were: every word is still there. None where it is not.
+fn respaced(old: &str, words: &[TimedWord], new: &str) -> Option<Vec<TimedWord>> {
+    let dense = |text: &str| -> Vec<(char, u32)> {
+        (0..)
+            .zip(text.chars())
+            .filter(|(_, c)| !c.is_whitespace())
+            .map(|(at, c)| (c, at))
+            .collect()
+    };
+    let (before, after) = (dense(old), dense(new));
+    let same = before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| a.0 == b.0);
+    if !same {
+        return None;
+    }
+    let moved = words.iter().filter_map(|word| {
+        // Its first character and its last, where each is now.
+        let first = before.iter().position(|(_, at)| *at >= word.from)?;
+        let last = before.iter().rposition(|(_, at)| *at < word.to)?;
+        (first <= last).then(|| TimedWord {
+            from: after[first].1,
+            to: after[last].1 + 1,
+            ..*word
+        })
+    });
+    Some(moved.collect())
+}
+
 /// The first of a title's timed words that breaks their rules - empty,
 /// past the words, overlapping or before the one before it, or timed with
 /// something not a number or ending before it starts - or none.
@@ -517,7 +694,10 @@ pub fn tidy_words(content: &str, words: &[TimedWord]) -> Vec<TimedWord> {
 /// characters of the timed words found in order in `new`, and a word
 /// keeps its times where every character of it is found there, one after
 /// the next, and they are whole words of `new` - "home" in "home!" is a
-/// word changed, and loses them. Whitespace is passed over on both
+/// word changed, and loses them. Between two letters of a script written
+/// without spaces a word may end anywhere: a caption saved when Chinese
+/// was timed a character at a time keeps its times though the dictionary
+/// now reads two of them as one word. Whitespace is passed over on both
 /// sides, so a sentence of Chinese with one character changed keeps the
 /// rest of its words.
 fn by_characters(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
@@ -570,8 +750,14 @@ fn by_characters(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
         }
     }
     let spans = word_spans(new);
+    let new_chars: Vec<char> = new.chars().collect();
+    let inside_unspaced = |at: u32| {
+        let letter = |at: u32| new_chars.get(at as usize).copied().is_some_and(unspaced);
+        at > 0 && letter(at - 1) && letter(at)
+    };
     let whole = |from: u32, to: u32| {
-        spans.iter().any(|(_, f, _)| *f == from) && spans.iter().any(|(_, _, t)| *t == to)
+        (inside_unspaced(from) || spans.iter().any(|(_, f, _)| *f == from))
+            && (inside_unspaced(to) || spans.iter().any(|(_, _, t)| *t == to))
     };
     let mut out = Vec::new();
     for (index, word) in words.iter().enumerate() {
@@ -591,71 +777,6 @@ fn by_characters(old: &str, words: &[TimedWord], new: &str) -> Vec<TimedWord> {
         if places.windows(2).all(|pair| pair[1] == pair[0] + 1) && whole(from, to) {
             out.push(TimedWord { from, to, ..*word });
         }
-    }
-    out
-}
-
-/// Whether `c` is of a script written without spaces between its words:
-/// Chinese and Japanese ideographs, kana, and the full-width forms among
-/// them. Each of its letters is a word of its own in [`word_spans`]. The
-/// same set the speech crate lays captions by (its `words::tight`), which
-/// joins such words with nothing between; the two are kept alike.
-pub fn runs_together(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x3000..=0x303F // CJK punctuation
-            | 0x3040..=0x30FF // kana
-            | 0x3400..=0x4DBF // ideographs, extension A
-            | 0x4E00..=0x9FFF // ideographs
-            | 0xF900..=0xFAFF // compatibility ideographs
-            | 0xFF00..=0xFFEF // full-width forms
-            | 0x20000..=0x2FA1F // ideographs, the supplementary planes
-    )
-}
-
-/// The words of `text`, each with the characters it starts at and ends
-/// one past: what whitespace parts, and in a script written without
-/// spaces (see [`runs_together`]) each letter on its own, the
-/// punctuation after it with it - "大家好，" is three words, "好，" the
-/// last. So a caption of Chinese is timed, highlighted, split and
-/// corrected a character at a time, as one of English is a word at a
-/// time.
-pub fn word_spans(text: &str) -> Vec<(String, u32, u32)> {
-    let mut out: Vec<(String, u32, u32)> = Vec::new();
-    let mut word = String::new();
-    let mut from = 0u32;
-    let mut count = 0u32;
-    // Whether the last word is a letter written without spaces, which
-    // punctuation straight after it joins.
-    let mut after_letter = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !word.is_empty() {
-                out.push((std::mem::take(&mut word), from, count));
-            }
-            after_letter = false;
-        } else if runs_together(c) && c.is_alphanumeric() {
-            if !word.is_empty() {
-                out.push((std::mem::take(&mut word), from, count));
-            }
-            out.push((c.to_string(), count, count + 1));
-            after_letter = true;
-        } else if after_letter && word.is_empty() && !c.is_alphanumeric() {
-            if let Some(last) = out.last_mut() {
-                last.0.push(c);
-                last.2 = count + 1;
-            }
-        } else {
-            if word.is_empty() {
-                from = count;
-            }
-            word.push(c);
-            after_letter = false;
-        }
-        count += 1;
-    }
-    if !word.is_empty() {
-        out.push((word, from, count));
     }
     out
 }
@@ -1004,30 +1125,9 @@ mod tests {
         assert!(realign_words(old, &words, "").is_empty());
     }
 
-    /// Chinese is a word a character, its punctuation with the one before
-    /// it; whitespace still parts the rest.
-    #[test]
-    fn a_script_written_without_spaces_is_a_word_a_character() {
-        let words: Vec<(String, u32, u32)> = word_spans("大家好，我用 Concat 剪辑。");
-        let words: Vec<(&str, u32, u32)> =
-            words.iter().map(|(w, f, t)| (w.as_str(), *f, *t)).collect();
-        assert_eq!(
-            words,
-            [
-                ("大", 0, 1),
-                ("家", 1, 2),
-                ("好，", 2, 4),
-                ("我", 4, 5),
-                ("用", 5, 6),
-                ("Concat", 7, 13),
-                ("剪", 14, 15),
-                ("辑。", 15, 17),
-            ]
-        );
-    }
-
-    /// A character corrected in Chinese leaves the others their times,
-    /// a word heard as two characters too.
+    /// A character corrected in Chinese leaves the others their times: a
+    /// caption timed a word at a time, and one saved timed a character at a
+    /// time, whose characters are no longer words of their own.
     #[test]
     fn a_character_corrected_keeps_the_others_times() {
         let word = |start: f64, from: u32, to: u32| TimedWord {
@@ -1042,6 +1142,34 @@ mod tests {
         assert_eq!(kept, each[..2]);
         let two = [word(0.0, 0, 2), word(0.5, 2, 3)];
         assert_eq!(realign_words("大家好", &two, "大家号"), two[..1]);
+    }
+
+    /// The characters of a word timed one at a time are the word, over the
+    /// time of them all; words timed whole are as they were.
+    #[test]
+    fn the_pieces_of_a_word_are_one_timed_word() {
+        let word = |start: f64, end: f64, from: u32, to: u32, keyword: bool| TimedWord {
+            start,
+            end,
+            from,
+            to,
+            keyword,
+        };
+        let each = [
+            word(0.0, 0.25, 0, 1, false),
+            word(0.25, 0.5, 1, 2, true),
+            word(0.5, 1.0, 2, 3, false),
+        ];
+        let whole = [word(0.0, 0.5, 0, 2, true), word(0.5, 1.0, 2, 3, false)];
+        assert_eq!(whole_words("大家好", &each), whole);
+        assert_eq!(whole_words("大家好", &whole), whole);
+        let run_together = [word(0.0, 0.75, 0, 3, false)];
+        assert_eq!(
+            whole_words("大家好", &run_together),
+            [word(0.0, 0.5, 0, 2, false), word(0.5, 0.75, 2, 3, false)]
+        );
+        let spaced = [word(0.0, 0.4, 0, 2, false), word(0.5, 0.9, 3, 5, false)];
+        assert_eq!(whole_words("so we", &spaced), spaced);
     }
 
     #[test]

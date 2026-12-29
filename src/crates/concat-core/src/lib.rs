@@ -20,7 +20,11 @@
 
 pub mod animate;
 pub mod arena;
+#[cfg(test)]
+mod curve_tidy_tests;
 pub mod frame;
+#[cfg(test)]
+mod frame_rate_tests;
 pub mod halt;
 pub mod mask;
 pub mod motion;

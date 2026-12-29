@@ -1689,6 +1689,7 @@ pub(crate) mod tests {
                 model_id: crate::parakeet::ID.to_owned(),
                 language: Some(code),
                 verbatim: false,
+                speech: None,
             };
             let segments = crate::Transcriber::new()
                 .transcribe(&dirs, &request, |_| {})
@@ -1729,7 +1730,7 @@ pub(crate) mod tests {
              Nobody in the village could remember a night when the light had failed."
         );
         let (mut samples, read) = kokoro
-            .speak_timed(&text, &voice, 1.0, &go, &mut |_| {})
+            .speak_timed(&text, voice, 1.0, &go, &mut |_| {})
             .expect("read");
         // Where the sound of a word after a pause begins, against where
         // the network says it put the word: the edge a listener hears.
@@ -1819,6 +1820,7 @@ pub(crate) mod tests {
                     model_id: model.clone(),
                     language: None,
                     verbatim: false,
+                    speech: None,
                 },
                 |_| {},
             );
